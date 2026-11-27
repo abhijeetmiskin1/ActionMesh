@@ -91,7 +91,14 @@ DANGEROUS_CALLS = {"eval", "exec", "__import__", "compile"}
 #: probe, one outbound HTTPS call in the reviewed model transport, one AF_UNIX connect
 #: in the desktop model bridge, and two fixed-binary OS integrations in the file engine.
 MEMBER_ALLOWLIST: dict[str, set[str]] = {
-    "actionmesh/agent/runner.py": {"asyncio.create_subprocess_exec"},
+    # `create_subprocess_exec` is the package's one spawn primitive. `subprocess.run`
+    # is granted here for the macOS process-identity helper only: an absolute path to
+    # a locally built binary, a fixed argv of "<pid>", `shell` never set, bounded
+    # single-line stdout, stderr discarded, and a timeout. Why it must exist at all is
+    # in native/actionmesh_procident.c: libproc carries microsecond start times, and
+    # ctypes is banned package-wide, so this is the only way to tell a live child from
+    # a reused pid after a restart.
+    "actionmesh/agent/runner.py": {"asyncio.create_subprocess_exec", "subprocess.run"},
     # Loopback liveness probing. Structurally safe because `is_listening` accepts an
     # int port and hardcodes 127.0.0.1 -- there is no host parameter to pass -- but the
     # exemption is still spelled out, so "the agent can open a socket" is a line in a
@@ -157,6 +164,8 @@ IMPORT_ALLOWLIST: dict[str, set[str]] = {
     "actionmesh/agent/files.py": {"subprocess"},
     # Same grant as the member entry above, for the native-app launcher.
     "actionmesh/agent/apps.py": {"subprocess"},
+    # The identity helper needs the name `subprocess` in scope; only `run` is granted.
+    "actionmesh/agent/runner.py": {"subprocess"},
 }
 
 #: Network access by module *import* is still forbidden package-wide, with no
@@ -354,7 +363,9 @@ class DangerousPrimitiveTests(unittest.TestCase):
         self.assertEqual(
             MEMBER_ALLOWLIST,
             {
-                "actionmesh/agent/runner.py": {"asyncio.create_subprocess_exec"},
+                "actionmesh/agent/runner.py": {
+                    "asyncio.create_subprocess_exec", "subprocess.run"
+                },
                 "actionmesh/agent/processes.py": {"asyncio.open_connection", "os.kill"},
                 "actionmesh/voiceos/transport.py": {"asyncio.open_connection"},
                 "actionmesh/voiceos/model_bridge.py": {"socket.socket"},
@@ -370,6 +381,7 @@ class DangerousPrimitiveTests(unittest.TestCase):
                 "actionmesh/voiceos/model_bridge.py": {"socket"},
                 "actionmesh/agent/files.py": {"subprocess"},
                 "actionmesh/agent/apps.py": {"subprocess"},
+                "actionmesh/agent/runner.py": {"subprocess"},
             },
             "changing this line is a security decision, not a convenience",
         )

@@ -39,7 +39,7 @@ from typing import Any, cast
 
 from actionmesh.agent.commands import CommandDecision
 from actionmesh.agent.errors import ProcessError
-from actionmesh.agent.runner import CommandRunner
+from actionmesh.agent.runner import CommandRunner, read_process_facts
 
 #: Live children this agent will hold. Beyond this, starting another is refused rather
 #: than queued: a queue hides how many processes are already running.
@@ -83,41 +83,116 @@ def _linux_identity(pid: int) -> str | None:
         return None
 
 
+def _darwin_identity_from(facts: dict[str, str]) -> str | None:
+    start_sec = facts.get("start_sec") or ""
+    start_usec = facts.get("start_usec") or ""
+    if not start_sec or not start_usec:
+        return None
+    return f"darwin:{facts.get('uid', '')}:{start_sec}.{start_usec}:{facts.get('status', '?')}"
+
+
+def _darwin_identity(pid: int) -> str | None:
+    """macOS: the kernel's creation instant, at microsecond resolution.
+
+    ``pbi_start_tvsec``/``pbi_start_tvusec`` come from libproc and are never reused:
+    two processes cannot share a pid *and* a start instant. ``lstart`` from ``ps`` is
+    deliberately not used -- whole seconds make two same-second children identical,
+    which would let a stale ledger row match an unrelated newcomer.
+
+    The uid is folded in so a token cannot be transplanted across users. The command
+    name is *not* part of the token: a process that renames itself would otherwise
+    report a live child as gone.
+    """
+    facts = read_process_facts(pid)
+    if facts is None or facts.get("zombie"):
+        return None
+    return _darwin_identity_from(facts)
+
+
 def process_identity(pid: int | None) -> str | None:
     """Capture a stable OS process-start token where the platform exposes one."""
     if pid is None:
         return None
     if sys.platform.startswith("linux"):
         return _linux_identity(pid)
-    # macOS exposes process start time through libproc's C ABI, but using ctypes
-    # would violate the repository's explicit unsafe-decoding primitive guard.
-    # Callers must use a live asyncio child handle or report UNKNOWN after restart.
+    if sys.platform == "darwin":
+        return _darwin_identity(pid)
+    # Other platforms (Windows) have their own mechanisms; rather than guess, the
+    # caller is told there is no evidence and must report UNKNOWN.
     return None
 
 
+#: ``pbi_status`` values from libproc's ``struct proc_bsdinfo``. ``SZOMB`` (5) is the
+#: only one that means the work is finished while the entry remains.
+_DARWIN_STATUS_SEXIT = "4"
+_DARWIN_STATUS_SZOMB = "5"
+
+
+def _identity_key(identity: str) -> str:
+    """The part of a token that *is* the process, with volatile state stripped.
+
+    Both platforms append the kernel's current state (Linux ``S``/``Z``, macOS the
+    numeric ``pbi_status``) so a finished process can be recognised. State is not
+    identity: a process that is running and then stopped must keep the same key,
+    and a zombie must read GONE rather than "a different process".
+    """
+    prefix, _, _state = identity.rpartition(":")
+    return prefix or identity
+
+
+def _identity_is_zombie(identity: str) -> bool:
+    _prefix, _, state = identity.rpartition(":")
+    if identity.startswith("darwin:"):
+        return state in (_DARWIN_STATUS_SZOMB, _DARWIN_STATUS_SEXIT)
+    return state.startswith("Z") or state.startswith("z")
+
+
 def observe_process(pid: int | None, identity: str | None) -> str:
-    """Distinguish a live matching process, a gone/reused PID, and weak evidence."""
+    """Distinguish a live matching process, a gone/reused PID, and weak evidence.
+
+    The three answers are not interchangeable. A stale row must read GONE so it can
+    never be signalled; a row whose evidence cannot be read at all must read UNKNOWN
+    so the caller reports "unconfirmed" rather than inventing a verdict. Only a
+    positive match of a never-reused start instant is RUNNING.
+    """
     if pid is None or not identity:
         return ProcessObservation.UNKNOWN
-    observed = process_identity(pid)
+    if sys.platform == "darwin":
+        facts = read_process_facts(pid)
+        if facts is None:
+            return _unreadable(pid)
+        if facts.get("zombie"):
+            # The pid exists but the work is finished. libproc hides these, and
+            # kill(pid, 0) still succeeds on them, so the helper says so explicitly.
+            # GONE, not UNKNOWN: an unreaped child cannot be doing anything.
+            return ProcessObservation.GONE
+        observed = _darwin_identity_from(facts)
+    else:
+        observed = process_identity(pid)
     if observed is not None:
-        same_start = (
-            observed.rsplit(":", 1)[0] == identity.rsplit(":", 1)[0]
-            if observed.startswith("linux:") and identity.startswith("linux:")
-            else observed == identity
-        )
-        if not same_start or observed.endswith(":Z"):
+        if _identity_key(observed) != _identity_key(identity):
+            # The number now belongs to a different process: a reused pid.
+            return ProcessObservation.GONE
+        if _identity_is_zombie(observed):
+            # Still an entry, but the work is finished.
             return ProcessObservation.GONE
         return ProcessObservation.RUNNING
-    # Missing/unreadable proc data is ambiguous. kill(0) can distinguish a missing
-    # PID, but EPERM and transient kernel visibility must remain UNKNOWN.
+    return _unreadable(pid)
+
+
+def _unreadable(pid: int) -> str:
+    """No facts were readable: separated into "does not exist" and "may not inspect".
+
+    ``kill(pid, 0)`` is the only remaining signal, and it is used *here* alone -- not
+    as a liveness check, which it cannot be, but to tell a missing pid from one this
+    process lacks permission to see. A permission failure is not evidence of death,
+    so that case stays UNKNOWN rather than being reported as GONE.
+    """
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return ProcessObservation.GONE
-    except PermissionError:
-        return ProcessObservation.UNKNOWN
-    except OSError:
+    except (PermissionError, OSError):
         return ProcessObservation.UNKNOWN
     return ProcessObservation.UNKNOWN
 

@@ -69,6 +69,63 @@ class TestProcessIdentityObservation(unittest.TestCase):
              patch("actionmesh.agent.processes.os.kill", return_value=None):
             self.assertEqual(observe_process(321, "linux:boot:start:S"), ProcessObservation.UNKNOWN)
 
+class TestDarwinProcessIdentity(unittest.TestCase):
+    """macOS identity is the kernel's start instant, not a pid and not kill(pid, 0).
+
+    These pin the three properties the shared path depends on: two processes started
+    in the same second are still distinct, a zombie reads GONE (kill(0) would say it
+    is alive), and an unreadable record is UNKNOWN rather than an invented verdict.
+    """
+
+    def test_two_processes_in_the_same_second_get_distinct_identities(self) -> None:
+        from actionmesh.agent import processes as module
+
+        same_second = {
+            "uid": "501", "status": "2", "comm": "sh",
+        }
+        first = module._darwin_identity_from({**same_second, "start_sec": "100", "start_usec": "1"})
+        second = module._darwin_identity_from({**same_second, "start_sec": "100", "start_usec": "2"})
+        self.assertNotEqual(first, second, "whole-second resolution reused an identity")
+
+    def test_a_zombie_reads_gone_and_is_never_signalled(self) -> None:
+        from actionmesh.agent.processes import ProcessRecord
+
+        record = ProcessRecord(
+            process_id="proc_z", kind="process", label="z", command="sh",
+            pid=321, pgid=321, identity="darwin:501:100.1:2",
+        )
+        with patch("actionmesh.agent.processes.sys.platform", "darwin"), \
+             patch("actionmesh.agent.processes.read_process_facts",
+                   return_value={"zombie": "1", "pid": "321"}), \
+             patch("actionmesh.agent.processes.os.killpg") as killpg:
+            self.assertEqual(observe_process(321, record.identity), ProcessObservation.GONE)
+            self.assertFalse(stop_group(record, grace_s=0))
+            killpg.assert_not_called()
+
+    def test_the_state_suffix_is_not_part_of_the_identity(self) -> None:
+        from actionmesh.agent import processes as module
+
+        # A process that moves from running (2) to stopped (4) is the same process.
+        self.assertEqual(
+            module._identity_key("darwin:501:100.1:2"),
+            module._identity_key("darwin:501:100.1:4"),
+        )
+        self.assertNotEqual(
+            module._identity_key("darwin:501:100.1:2"),
+            module._identity_key("darwin:501:100.2:2"),
+        )
+
+    def test_a_reused_pid_with_a_different_start_is_gone(self) -> None:
+
+        with patch("actionmesh.agent.processes.sys.platform", "darwin"), \
+             patch("actionmesh.agent.processes.read_process_facts",
+                   return_value={"uid": "501", "status": "2",
+                                 "start_sec": "200", "start_usec": "5"}):
+            self.assertEqual(
+                observe_process(321, "darwin:501:100.1:2"),
+                ProcessObservation.GONE,
+            )
+
 
 class _FakeProcess:
     """Enough of an asyncio subprocess for registry bookkeeping.

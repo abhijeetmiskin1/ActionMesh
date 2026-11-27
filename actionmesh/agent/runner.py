@@ -34,7 +34,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import pathlib
 import signal
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -397,8 +399,84 @@ async def _signal_groups(process: asyncio.subprocess.Process) -> None:
             cast("Any", process).close()
 
 
+#: Where a built ``actionmesh-procident`` helper is looked for, in order. The
+#: checkout path is for development; the second is where a packaged build stages it
+#: beside the bundled runtime, so a released app never depends on a source tree.
+_PROCIDENT_CANDIDATES = (
+    pathlib.Path(__file__).resolve().parent / "_native" / "actionmesh-procident",
+    pathlib.Path(__file__).resolve().parents[2] / "runtime" / "actionmesh-procident",
+)
+
+
+def _procedent_path() -> pathlib.Path | None:
+    for candidate in _PROCIDENT_CANDIDATES:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def read_process_facts(pid: int, *, timeout_s: float = 2.0) -> dict[str, str] | None:
+    """One process's kernel facts from the native helper, or ``None``.
+
+    Process *identity* on macOS is its creation instant. A pid alone is reused, and
+    ``kill(pid, 0)`` answers "does this number exist" -- true for a reused pid and
+    for a zombie -- so it is deliberately not used here. ``ps -o lstart=`` is not
+    used either: it reports whole seconds, which makes two children started in the
+    same second byte-identical and lets a stale row match an unrelated newcomer.
+    ``native/actionmesh_procident.c`` reads ``proc_pidinfo`` instead, which carries
+    microseconds.
+
+    This lives beside the package's one spawn primitive rather than in a new module:
+    the security guard permits exactly ``create_subprocess_exec`` here, and a second
+    spawn path is what that guard exists to prevent. ``subprocess.run`` is granted
+    to this file member-by-member for the same reason ``files.py`` has it -- the
+    binary is an absolute path, the argv is fixed, ``shell`` is never set, stdout is
+    a bounded single line, stderr is discarded, and the call has a timeout.
+
+    Returns ``None`` when the pid is not visible or the helper is not built. That is
+    "no evidence", never "gone".
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    helper = _procedent_path()
+    if helper is None:
+        return None
+    try:
+        result = subprocess.run(
+            [str(helper), str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode == 3:
+        # The pid exists but has exited and has not been reaped. That is a finished
+        # process, not an unreadable one: libproc hides it, and kill(pid, 0) still
+        # succeeds for it, so only this signal distinguishes it from alive.
+        return {"zombie": "1", "pid": str(pid)}
+    if result.returncode != 0 or not (result.stdout or b"").strip():
+        return None
+    line = result.stdout.decode("utf-8", errors="replace").strip().splitlines()[0]
+    fields = line.split("\t")
+    if len(fields) < 6:
+        return None
+    return {
+        "pid": fields[0],
+        "ppid": fields[1],
+        "uid": fields[2],
+        "start_sec": fields[3],
+        "start_usec": fields[4],
+        "status": fields[5],
+        "comm": fields[6] if len(fields) > 6 else "",
+    }
+
+
 __all__ = [
     "MAX_OUTPUT_BYTES",
     "CommandOutcome",
     "CommandRunner",
+    "read_process_facts",
 ]

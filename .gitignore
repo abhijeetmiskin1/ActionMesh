@@ -83,3 +83,7 @@ gradle-home/
 
 # Local repair backups — not source of truth; see the commit message.
 .wip-backup-*/
+
+# Compiled native helper for macOS process identity — built, not committed.
+#   python scripts/build_procident.py
+actionmesh/agent/_native/
