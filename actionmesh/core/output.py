@@ -87,6 +87,11 @@ class OutputPublisher:
         self._retained = 0
         self.truncated = False
 
+    @property
+    def retained_bytes(self) -> int:
+        """Bounded byte count for metadata; the emitted content remains transient."""
+        return self._retained
+
     def emit(self, stream: str, chunk: str) -> None:
         """Publish one output chunk; called by the runner as the process produces it."""
         if not chunk:

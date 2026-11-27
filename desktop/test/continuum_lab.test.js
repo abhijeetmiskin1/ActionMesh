@@ -8,6 +8,7 @@ const test = require('node:test');
 const ui = path.join(__dirname, '..', 'ui');
 const html = fs.readFileSync(path.join(ui, 'index.html'), 'utf8');
 const app = fs.readFileSync(path.join(ui, 'app.js'), 'utf8');
+const main = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
 
 test('Continuum Lab exposes the four live workspaces and retains GoalGuard', () => {
   for (const tab of ['mission', 'chaos', 'proof', 'intent', 'goalguard']) {
@@ -32,8 +33,27 @@ test('ChaosStage and IntentCanvas remain on the existing Continuum action path',
   assert.match(app, /fixed local Continuum service/);
 });
 
-test('ProofLens labels the healthy demo claim as untrusted fixture evidence', () => {
-  assert.match(app, /Controlled dashboard claim/);
-  assert.match(app, /fixed demo fixture claim · not an observer/);
-  assert.match(html, /are not counted as fully independent sources/);
+test('ProofLens selects real project task runs and displays persisted evidence provenance', () => {
+  assert.match(html, /id="proofProject"/);
+  assert.match(html, /id="proofRun"/);
+  assert.match(html, /id="proofGoal"/);
+  assert.match(html, /id="proofGoalEvidence"/);
+  assert.match(html, /Verify selected run/);
+  assert.match(app, /task-runs\?limit=100&offset=0/);
+  assert.match(app, /task-runs\/\$\{encodeURIComponent\(runId\)\}\/evidence/);
+  assert.match(app, /proof\.provenance\?\.sources/);
+  assert.match(app, /api\/v1\/goals\?project_id=/);
+  assert.match(html, /Load older observations/);
+  assert.match(app, /historical \/ stale/);
+  assert.doesNotMatch(app, /fixed demo fixture claim/);
+});
+
+test('packaged Settings reports Electron and authenticated backend profile identities', () => {
+  assert.match(main, /profile_id: activeProfile\.id/);
+  assert.match(main, /profile_path: activeProfile\.path/);
+  assert.match(main, /authenticated_backend_profile_id/);
+  assert.match(main, /authenticated_backend_profile_path/);
+  assert.match(app, /Electron profile ID/);
+  assert.match(app, /Backend profile ID/);
+  assert.match(app, /Authenticated backend identity/);
 });

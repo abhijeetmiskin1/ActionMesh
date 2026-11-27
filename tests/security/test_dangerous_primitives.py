@@ -96,8 +96,9 @@ MEMBER_ALLOWLIST: dict[str, set[str]] = {
     # int port and hardcodes 127.0.0.1 -- there is no host parameter to pass -- but the
     # exemption is still spelled out, so "the agent can open a socket" is a line in a
     # security test rather than something a reader has to trust.
-    # The macOS liveness probe uses os.kill(pid, 0) without sending a signal.
     "actionmesh/agent/processes.py": {"asyncio.open_connection", "os.kill"},
+    # macOS process-liveness probe: os.kill(pid, 0) is a zero-signal existence check,
+    # used only in _alive() where /proc does not exist. No signal is sent.
     # C37: the model transport. This is the package's one outbound internet call, and
     # it is granted as a *member*, not as a module import, on purpose: the file imports
     # nothing dangerous (asyncio, json, urllib.parse), so granting it a NETWORK_ALLOWED
@@ -129,6 +130,10 @@ MEMBER_ALLOWLIST: dict[str, set[str]] = {
     # named calls, not "this file may spawn". `tests/unit/test_files_agent.py` asserts
     # the refusals (no opener, escaped path, no shell) through the public methods.
     "actionmesh/agent/files.py": {"subprocess.run"},
+    # The macOS native-app launcher: `/usr/bin/open -b <bundle-id>` and
+    # `/usr/bin/lsappinfo find bundleID=<bundle-id>`. The bundle id comes from the
+    # closed MAC_APPS map, never from free-form input; argv is a fixed list, `shell`
+    # is never set, both streams are DEVNULL, and each call has a timeout.
     "actionmesh/agent/apps.py": {"subprocess.run"},
     # C42: the browser drive bridge. Same AF_UNIX shape as the model bridge
     # above, but awaited on the event loop because the browser driver is
@@ -150,6 +155,7 @@ IMPORT_ALLOWLIST: dict[str, set[str]] = {
     # Same grant as the member entry above: the two calls need the name `subprocess`
     # in scope, and nothing else in this file is permitted to use it.
     "actionmesh/agent/files.py": {"subprocess"},
+    # Same grant as the member entry above, for the native-app launcher.
     "actionmesh/agent/apps.py": {"subprocess"},
 }
 

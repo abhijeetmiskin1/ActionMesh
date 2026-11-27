@@ -40,9 +40,9 @@ class ProjectGoalStore:
                 "SELECT version FROM project_goal_schema WHERE singleton=1"
             ).fetchone()
             schema_version = int(version_row[0]) if version_row else 0
-            if schema_version > 4:
+            if schema_version > 11:
                 raise sqlite3.DatabaseError("project goal schema is newer than this ActionMesh build")
-        if schema_version < 4 and self._database_preexisted:
+        if schema_version < 8 and self._database_preexisted:
             backup = Path(f"{self.path}.pre-v6-2-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.bak")
             target = sqlite3.connect(str(backup))
             try:
@@ -111,6 +111,87 @@ class ProjectGoalStore:
                 "service_id TEXT NOT NULL REFERENCES managed_services(service_id), "
                 "status TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, execution_id TEXT NOT NULL DEFAULT '', "
                 "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');"
+                "CREATE TABLE IF NOT EXISTS project_tasks ("
+                "task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(project_id), "
+                "name TEXT NOT NULL, category TEXT NOT NULL, command TEXT NOT NULL, arguments_json TEXT NOT NULL, "
+                "working_directory TEXT NOT NULL, timeout_seconds INTEGER NOT NULL, output_limit INTEGER NOT NULL, "
+                "expected_exit_code INTEGER NOT NULL, artifact_path TEXT NOT NULL DEFAULT '', "
+                "expected_sha256 TEXT NOT NULL DEFAULT '', "
+                "service_id TEXT NOT NULL DEFAULT '', "
+                "enabled INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 1, "
+                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(project_id,name));"
+                "CREATE TABLE IF NOT EXISTS project_task_runs ("
+                "run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES project_tasks(task_id), "
+                "project_id TEXT NOT NULL REFERENCES projects(project_id), execution_id TEXT NOT NULL UNIQUE, "
+                "state TEXT NOT NULL, exit_code INTEGER, stdout TEXT NOT NULL DEFAULT '', stderr TEXT NOT NULL DEFAULT '', "
+                "output_digest TEXT NOT NULL DEFAULT '', truncated INTEGER NOT NULL DEFAULT 0, "
+                "verification TEXT NOT NULL DEFAULT 'PENDING', started_at TEXT NOT NULL, finished_at TEXT, error TEXT NOT NULL DEFAULT '', "
+                "task_revision INTEGER NOT NULL DEFAULT 1, actor_id TEXT NOT NULL DEFAULT '', "
+                "authorization TEXT NOT NULL DEFAULT 'UNKNOWN', output_status TEXT NOT NULL DEFAULT 'UNAVAILABLE', "
+                "verification_json TEXT NOT NULL DEFAULT '{}');"
+                "CREATE INDEX IF NOT EXISTS project_task_runs_task_time ON project_task_runs(task_id,started_at DESC);"
+                "CREATE TABLE IF NOT EXISTS project_task_revisions ("
+                "task_id TEXT NOT NULL REFERENCES project_tasks(task_id), revision INTEGER NOT NULL, "
+                "definition_json TEXT NOT NULL, actor_id TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "PRIMARY KEY(task_id,revision));"
+                "CREATE TRIGGER IF NOT EXISTS project_task_revisions_no_update BEFORE UPDATE ON project_task_revisions "
+                "BEGIN SELECT RAISE(ABORT,'task revisions are immutable'); END;"
+                "CREATE TRIGGER IF NOT EXISTS project_task_revisions_no_delete BEFORE DELETE ON project_task_revisions "
+                "BEGIN SELECT RAISE(ABORT,'task revisions are immutable'); END;"
+                "CREATE TABLE IF NOT EXISTS project_workflows ("
+                "workflow_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(project_id), "
+                "actor_id TEXT NOT NULL, request TEXT NOT NULL, definition_revision INTEGER NOT NULL, "
+                "task_id TEXT NOT NULL REFERENCES project_tasks(task_id), task_revision INTEGER NOT NULL, "
+                "run_id TEXT NOT NULL DEFAULT '', execution_id TEXT NOT NULL DEFAULT '', "
+                "idempotency_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS project_workflows_project_time "
+                "ON project_workflows(project_id,created_at DESC);"
+                "CREATE TABLE IF NOT EXISTS project_workflow_events ("
+                "event_id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL "
+                "REFERENCES project_workflows(workflow_id), state TEXT NOT NULL, detail TEXT NOT NULL, "
+                "occurred_at TEXT NOT NULL, execution_id TEXT NOT NULL DEFAULT '');"
+                "CREATE INDEX IF NOT EXISTS project_workflow_events_time "
+                "ON project_workflow_events(workflow_id,event_id);"
+                "CREATE TRIGGER IF NOT EXISTS project_workflow_events_no_update BEFORE UPDATE ON project_workflow_events "
+                "BEGIN SELECT RAISE(ABORT,'workflow history is append-only'); END;"
+                "CREATE TRIGGER IF NOT EXISTS project_workflow_events_no_delete BEFORE DELETE ON project_workflow_events "
+                "BEGIN SELECT RAISE(ABORT,'workflow history is append-only'); END;"
+                "CREATE TABLE IF NOT EXISTS project_verification_evidence ("
+                "evidence_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(project_id), "
+                "task_id TEXT NOT NULL REFERENCES project_tasks(task_id), run_id TEXT NOT NULL REFERENCES project_task_runs(run_id), "
+                "workflow_id TEXT NOT NULL DEFAULT '', execution_id TEXT NOT NULL, actor_id TEXT NOT NULL, "
+                "observer_type TEXT NOT NULL, observer_identity TEXT NOT NULL, observed_at TEXT NOT NULL, "
+                "collected_at TEXT NOT NULL, fresh_until TEXT NOT NULL, expected_json TEXT NOT NULL, "
+                "observed_json TEXT NOT NULL, verdict TEXT NOT NULL, source_ref TEXT NOT NULL DEFAULT '', "
+                "error_category TEXT NOT NULL DEFAULT '', content_digest TEXT NOT NULL DEFAULT '', "
+                "provenance_json TEXT NOT NULL, correlation_id TEXT NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS project_verification_evidence_project_time "
+                "ON project_verification_evidence(project_id,collected_at DESC,evidence_id);"
+                "CREATE INDEX IF NOT EXISTS project_verification_evidence_run_time "
+                "ON project_verification_evidence(run_id,collected_at DESC,evidence_id);"
+                "CREATE TRIGGER IF NOT EXISTS project_verification_evidence_no_update BEFORE UPDATE ON project_verification_evidence "
+                "BEGIN SELECT RAISE(ABORT,'verification evidence is immutable'); END;"
+                "CREATE TRIGGER IF NOT EXISTS project_verification_evidence_no_delete BEFORE DELETE ON project_verification_evidence "
+                "BEGIN SELECT RAISE(ABORT,'verification evidence is immutable'); END;"
+                "CREATE TABLE IF NOT EXISTS parallelworld_previews ("
+                "preview_id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(project_id), "
+                "actor_id TEXT NOT NULL, workspace_identity TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "expires_at TEXT NOT NULL, summary_json TEXT NOT NULL, source_hashes_json TEXT NOT NULL, "
+                "target_paths_json TEXT NOT NULL, review_state TEXT NOT NULL, approval_reference TEXT NOT NULL DEFAULT '', "
+                "execution_id TEXT NOT NULL DEFAULT '', operation_status_json TEXT NOT NULL, "
+                "verification_json TEXT NOT NULL, errors_json TEXT NOT NULL, final_outcome TEXT NOT NULL DEFAULT 'PREVIEWED');"
+                "CREATE INDEX IF NOT EXISTS parallelworld_previews_project_time "
+                "ON parallelworld_previews(project_id,created_at DESC,preview_id);"
+                "CREATE TABLE IF NOT EXISTS parallelworld_preview_events ("
+                "event_id INTEGER PRIMARY KEY AUTOINCREMENT, preview_id TEXT NOT NULL REFERENCES parallelworld_previews(preview_id), "
+                "state TEXT NOT NULL, detail TEXT NOT NULL, occurred_at TEXT NOT NULL, execution_id TEXT NOT NULL DEFAULT '');"
+                "CREATE INDEX IF NOT EXISTS parallelworld_preview_events_time "
+                "ON parallelworld_preview_events(preview_id,event_id);"
+                "CREATE TRIGGER IF NOT EXISTS parallelworld_preview_events_no_update BEFORE UPDATE ON parallelworld_preview_events "
+                "BEGIN SELECT RAISE(ABORT,'ParallelWorld preview history is append-only'); END;"
+                "CREATE TRIGGER IF NOT EXISTS parallelworld_preview_events_no_delete BEFORE DELETE ON parallelworld_preview_events "
+                "BEGIN SELECT RAISE(ABORT,'ParallelWorld preview history is append-only'); END;"
             )
             goal_columns = {
                 str(row[1]) for row in self.db.execute("PRAGMA table_info(goal_contracts)").fetchall()
@@ -126,7 +207,24 @@ class ProjectGoalStore:
                 self.db.execute(
                     "ALTER TABLE managed_services ADD COLUMN timeout_ms INTEGER NOT NULL DEFAULT 1500"
                 )
-            self.db.execute("UPDATE project_goal_schema SET version=4 WHERE singleton=1")
+            run_columns = {str(row[1]) for row in self.db.execute("PRAGMA table_info(project_task_runs)").fetchall()}
+            for name, declaration in (
+                ("task_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("actor_id", "TEXT NOT NULL DEFAULT ''"),
+                ("authorization", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+                ("output_status", "TEXT NOT NULL DEFAULT 'UNAVAILABLE'"),
+                ("verification_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                if name not in run_columns:
+                    self.db.execute(f"ALTER TABLE project_task_runs ADD COLUMN {name} {declaration}")
+            task_columns = {str(row[1]) for row in self.db.execute("PRAGMA table_info(project_tasks)").fetchall()}
+            if "expected_sha256" not in task_columns:
+                self.db.execute("ALTER TABLE project_tasks ADD COLUMN expected_sha256 TEXT NOT NULL DEFAULT ''")
+            if "service_id" not in task_columns:
+                self.db.execute("ALTER TABLE project_tasks ADD COLUMN service_id TEXT NOT NULL DEFAULT ''")
+            self.db.execute("UPDATE project_goal_schema SET version=11 WHERE singleton=1")
+            for task_row in self.db.execute("SELECT * FROM project_tasks").fetchall():
+                self._save_task_revision(self._task(task_row), actor_id="migration")
 
     @staticmethod
     def _project(row: sqlite3.Row) -> dict[str, Any]:
@@ -160,6 +258,301 @@ class ProjectGoalStore:
         row = self.db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
         return self._project(row) if row else None
 
+    def register_task(self, *, project_id: str, name: str, category: str, command: str,
+                      arguments: list[str], working_directory: str, timeout_seconds: int,
+                      output_limit: int, expected_exit_code: int, artifact_path: str = "",
+                      expected_sha256: str = "", service_id: str = "",
+                      actor_id: str = "") -> dict[str, Any]:
+        task_id = uuid.uuid4().hex
+        now = _now()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO project_tasks(task_id,project_id,name,category,command,arguments_json,working_directory,"
+                "timeout_seconds,output_limit,expected_exit_code,artifact_path,expected_sha256,service_id,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, project_id, name, category, command, json.dumps(arguments), working_directory,
+                 timeout_seconds, output_limit, expected_exit_code, artifact_path, expected_sha256, service_id, now, now),
+            )
+            task = self.get_task(task_id)
+            assert task is not None
+            self._save_task_revision(task, actor_id=actor_id)
+        return self.get_task(task_id)  # type: ignore[return-value]
+
+    @staticmethod
+    def _task(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["arguments"] = json.loads(data.pop("arguments_json"))
+        data["enabled"] = bool(data["enabled"])
+        return data
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM project_tasks WHERE task_id=?", (task_id,)).fetchone()
+        return self._task(row) if row else None
+
+    def list_tasks(self, project_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT * FROM project_tasks WHERE project_id=? ORDER BY name COLLATE NOCASE", (project_id,)).fetchall()
+        return [self._task(row) for row in rows]
+
+    @staticmethod
+    def _revision_definition(task: dict[str, Any]) -> dict[str, Any]:
+        fields = ("task_id", "project_id", "name", "category", "command", "arguments",
+                  "working_directory", "timeout_seconds", "output_limit", "expected_exit_code",
+                  "artifact_path", "expected_sha256", "service_id", "enabled", "revision")
+        return {field: task[field] for field in fields}
+
+    def _save_task_revision(self, task: dict[str, Any], *, actor_id: str) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO project_task_revisions(task_id,revision,definition_json,actor_id,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (task["task_id"], task["revision"], json.dumps(self._revision_definition(task), sort_keys=True),
+             actor_id, task["updated_at"]),
+        )
+
+    def get_task_revision(self, task_id: str, revision: int) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM project_task_revisions WHERE task_id=? AND revision=?", (task_id, revision),
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "definition": json.loads(row["definition_json"])}
+
+    def list_task_revisions(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM project_task_revisions WHERE task_id=? ORDER BY revision DESC", (task_id,),
+        ).fetchall()
+        return [{**dict(row), "definition": json.loads(row["definition_json"])} for row in rows]
+
+    def update_task(self, task_id: str, *, expected_revision: int, definition: dict[str, Any],
+                    actor_id: str) -> dict[str, Any] | None:
+        allowed = ("name", "category", "command", "arguments", "working_directory", "timeout_seconds",
+                   "output_limit", "expected_exit_code", "artifact_path", "expected_sha256", "service_id")
+        now = _now()
+        with self.db:
+            values = [definition[field] for field in allowed]
+            cursor = self.db.execute(
+                "UPDATE project_tasks SET name=?,category=?,command=?,arguments_json=?,working_directory=?,"
+                "timeout_seconds=?,output_limit=?,expected_exit_code=?,artifact_path=?,expected_sha256=?,service_id=?,"
+                "revision=revision+1,updated_at=? WHERE task_id=? AND revision=? AND enabled=1",
+                (*[json.dumps(value) if field == "arguments" else value for field, value in zip(allowed, values, strict=True)],
+                 now, task_id, expected_revision),
+            )
+            if cursor.rowcount != 1:
+                return None
+            task = self.get_task(task_id)
+            assert task is not None
+            self._save_task_revision(task, actor_id=actor_id)
+        return self.get_task(task_id)
+
+    def record_task_run(self, *, task_id: str, project_id: str, execution_id: str, state: str,
+                        exit_code: int | None, stdout: str, stderr: str, output_digest: str,
+                        truncated: bool, verification: str, started_at: str, finished_at: str | None,
+                        error: str = "", task_revision: int = 1, actor_id: str = "",
+                        authorization: str = "UNKNOWN", output_status: str = "UNAVAILABLE",
+                        verification_detail: dict[str, Any] | None = None) -> dict[str, Any]:
+        run_id = uuid.uuid4().hex
+        with self.db:
+            if self.get_task_revision(task_id, task_revision) is None:
+                raise ValueError("task run revision is not registered")
+            self.db.execute(
+                "INSERT INTO project_task_runs(run_id,task_id,project_id,execution_id,state,exit_code,stdout,stderr,"
+                "output_digest,truncated,verification,started_at,finished_at,error,task_revision,actor_id,authorization,output_status,verification_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id,task_id,project_id,execution_id,state,exit_code,stdout,stderr,output_digest,int(truncated),
+                 verification,started_at,finished_at,error[:1000],task_revision,actor_id,authorization,output_status,
+                 json.dumps(verification_detail or {}, sort_keys=True)),
+            )
+        return dict(self.db.execute("SELECT * FROM project_task_runs WHERE run_id=?", (run_id,)).fetchone())
+
+    def list_task_runs(self, project_id: str, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT * FROM project_task_runs WHERE project_id=? ORDER BY started_at DESC LIMIT ? OFFSET ?",
+                               (project_id, limit, offset)).fetchall()
+        return [self._task_run(row) for row in rows]
+
+    @staticmethod
+    def _task_run(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["verification_detail"] = json.loads(data.pop("verification_json", "{}"))
+        # Output is served only by the actor-scoped transient endpoint; never put it in listings.
+        data.pop("stdout", None)
+        data.pop("stderr", None)
+        return data
+
+    def update_task_run(self, execution_id: str, *, state: str, exit_code: int | None,
+                        finished_at: str | None, error: str, authorization: str,
+                        verification: str, verification_detail: dict[str, Any], output_digest: str | None = None,
+                        output_status: str | None = None, truncated: bool | None = None) -> dict[str, Any] | None:
+        with self.db:
+            self.db.execute(
+                "UPDATE project_task_runs SET state=?,exit_code=?,finished_at=?,error=?,authorization=?,verification=?,verification_json=?, "
+                "output_digest=COALESCE(?,output_digest),output_status=COALESCE(?,output_status),truncated=COALESCE(?,truncated) "
+                "WHERE execution_id=?",
+                (state, exit_code, finished_at, error[:1000], authorization, verification,
+                 json.dumps(verification_detail, sort_keys=True), output_digest, output_status,
+                 int(truncated) if truncated is not None else None, execution_id),
+            )
+        row = self.db.execute("SELECT * FROM project_task_runs WHERE execution_id=?", (execution_id,)).fetchone()
+        return self._task_run(row) if row else None
+
+    def task_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM project_task_runs WHERE run_id=?", (run_id,)).fetchone()
+        return self._task_run(row) if row else None
+
+    def record_verification_evidence(
+        self, *, project_id: str, task_id: str, run_id: str, workflow_id: str,
+        execution_id: str, actor_id: str, observer_type: str, observer_identity: str,
+        observed_at: str, collected_at: str, fresh_until: str, expected: dict[str, Any],
+        observed: dict[str, Any], verdict: str, source_ref: str, error_category: str,
+        content_digest: str, provenance: dict[str, Any], correlation_id: str,
+    ) -> dict[str, Any]:
+        evidence_id = uuid.uuid4().hex
+        with self.db:
+            self.db.execute(
+                "INSERT INTO project_verification_evidence(evidence_id,project_id,task_id,run_id,workflow_id,"
+                "execution_id,actor_id,observer_type,observer_identity,observed_at,collected_at,fresh_until,"
+                "expected_json,observed_json,verdict,source_ref,error_category,content_digest,provenance_json,correlation_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (evidence_id,project_id,task_id,run_id,workflow_id,execution_id,actor_id,observer_type,
+                 observer_identity,observed_at,collected_at,fresh_until,json.dumps(expected,sort_keys=True),
+                 json.dumps(observed,sort_keys=True),verdict,source_ref,error_category,content_digest,
+                 json.dumps(provenance,sort_keys=True),correlation_id),
+            )
+        return self.get_verification_evidence(evidence_id)  # type: ignore[return-value]
+
+    def get_verification_evidence(self, evidence_id: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM project_verification_evidence WHERE evidence_id=?", (evidence_id,),
+        ).fetchone()
+        return self._verification_evidence(row) if row else None
+
+    def list_verification_evidence(
+        self, project_id: str, *, run_id: str = "", verdict: str = "", observer_type: str = "",
+        since: str = "", until: str = "", limit: int = 50, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses = ["project_id=?"]
+        params: list[Any] = [project_id]
+        for column, value in (("run_id", run_id), ("verdict", verdict),
+                              ("observer_type", observer_type)):
+            if value:
+                clauses.append(f"{column}=?")
+                params.append(value)
+        if since:
+            clauses.append("collected_at>=?")
+            params.append(since)
+        if until:
+            clauses.append("collected_at<=?")
+            params.append(until)
+        params.extend((limit, offset))
+        rows = self.db.execute(
+            "SELECT * FROM project_verification_evidence WHERE " + " AND ".join(clauses) +
+            " ORDER BY collected_at DESC,evidence_id DESC LIMIT ? OFFSET ?", params,
+        ).fetchall()
+        return [self._verification_evidence(row) for row in rows]
+
+    @staticmethod
+    def _verification_evidence(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        for source, target in (("expected_json","expected"),("observed_json","observed"),
+                               ("provenance_json","provenance")):
+            data[target] = json.loads(data.pop(source))
+        return data
+
+    def create_parallelworld_preview(
+        self, *, preview_id: str, project_id: str | None, actor_id: str, workspace_identity: str,
+        created_at: str, expires_at: str, summary: dict[str, Any], source_hashes: dict[str, str],
+        target_paths: list[str], operation_status: list[dict[str, Any]], correlation_id: str,
+    ) -> dict[str, Any]:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO parallelworld_previews(preview_id,project_id,actor_id,workspace_identity,created_at,"
+                "expires_at,summary_json,source_hashes_json,target_paths_json,review_state,approval_reference,"
+                "execution_id,operation_status_json,verification_json,errors_json,final_outcome) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'PREVIEWED','','',?,'{}','[]','PREVIEWED')",
+                (preview_id,project_id,actor_id,workspace_identity,created_at,expires_at,
+                 json.dumps(summary,sort_keys=True),json.dumps(source_hashes,sort_keys=True),
+                 json.dumps(target_paths,sort_keys=True),json.dumps(operation_status,sort_keys=True)),
+            )
+            self.db.execute(
+                "INSERT INTO parallelworld_preview_events(preview_id,state,detail,occurred_at) VALUES(?,?,?,?)",
+                (preview_id,"PREVIEWED",json.dumps({"correlation_id":correlation_id},sort_keys=True),created_at),
+            )
+        return self.get_parallelworld_preview(preview_id)  # type: ignore[return-value]
+
+    def get_parallelworld_preview(self, preview_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM parallelworld_previews WHERE preview_id=?",(preview_id,)).fetchone()
+        return self._parallelworld_preview(row) if row else None
+
+    def list_parallelworld_previews(
+        self, *, project_id: str | None = None, actor_id: str = "", limit: int = 50, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM parallelworld_previews WHERE actor_id=?"
+        params: list[Any] = [actor_id]
+        if project_id is not None:
+            query += " AND project_id=?"
+            params.append(project_id)
+        query += " ORDER BY created_at DESC,preview_id DESC LIMIT ? OFFSET ?"
+        params.extend((limit,offset))
+        return [self._parallelworld_preview(row) for row in self.db.execute(query,params).fetchall()]
+
+    def update_parallelworld_preview(
+        self, preview_id: str, *, review_state: str, execution_id: str, operation_status: list[dict[str, Any]],
+        verification: dict[str, Any], errors: list[str], final_outcome: str, occurred_at: str,
+        approval_reference: str = "",
+    ) -> dict[str, Any] | None:
+        current = self.get_parallelworld_preview(preview_id)
+        if current is None:
+            return None
+        state_changed = current["review_state"] != review_state or current["final_outcome"] != final_outcome
+        with self.db:
+            self.db.execute(
+                "UPDATE parallelworld_previews SET review_state=?,approval_reference=COALESCE(NULLIF(?,''),approval_reference),"
+                "execution_id=COALESCE(NULLIF(?,''),execution_id),operation_status_json=?,verification_json=?,errors_json=?,final_outcome=? "
+                "WHERE preview_id=?",
+                (review_state,approval_reference,execution_id,json.dumps(operation_status,sort_keys=True),
+                 json.dumps(verification,sort_keys=True),json.dumps(errors[:24]),final_outcome,preview_id),
+            )
+            if state_changed:
+                self.db.execute(
+                    "INSERT INTO parallelworld_preview_events(preview_id,state,detail,occurred_at,execution_id) VALUES(?,?,?,?,?)",
+                    (preview_id,review_state,json.dumps({"final_outcome":final_outcome},sort_keys=True),occurred_at,execution_id),
+                )
+        return self.get_parallelworld_preview(preview_id)
+
+    def _parallelworld_preview(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        for source,target in (("summary_json","summary"),("source_hashes_json","source_hashes"),
+                              ("target_paths_json","target_paths"),("operation_status_json","operation_status"),
+                              ("verification_json","verification"),("errors_json","errors")):
+            data[target] = json.loads(data.pop(source))
+        data["events"] = [dict(event) for event in self.db.execute(
+            "SELECT * FROM parallelworld_preview_events WHERE preview_id=? ORDER BY event_id",
+            (data["preview_id"],),
+        ).fetchall()]
+        return data
+
+    def set_task_enabled(self, task_id: str, *, enabled: bool, expected_revision: int,
+                         actor_id: str) -> dict[str, Any] | None:
+        now = _now()
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE project_tasks SET enabled=?,revision=revision+1,updated_at=? "
+                "WHERE task_id=? AND revision=?",
+                (int(enabled), now, task_id, expected_revision),
+            )
+            if cursor.rowcount != 1:
+                return None
+            task = self.get_task(task_id)
+            assert task is not None
+            self._save_task_revision(task, actor_id=actor_id)
+        return self.get_task(task_id)
+
+    def disable_task(self, task_id: str, *, actor_id: str = "") -> dict[str, Any] | None:
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        if not task["enabled"]:
+            return task
+        return self.set_task_enabled(task_id, enabled=False, expected_revision=task["revision"], actor_id=actor_id)
+
     def list_projects(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         query = "SELECT * FROM projects"
         if not include_archived:
@@ -184,6 +577,73 @@ class ProjectGoalStore:
             "WHERE s.selection_id=1 AND p.archived_at IS NULL"
         ).fetchone()
         return self._project(row) if row else None
+
+    def create_project_workflow(
+        self, *, project_id: str, actor_id: str, request: str, task_id: str,
+        task_revision: int, run_id: str, execution_id: str, idempotency_key: str,
+        state: str, detail: str,
+    ) -> dict[str, Any]:
+        now = _now()
+        workflow_id = uuid.uuid4().hex
+        with self.db:
+            self.db.execute(
+                "INSERT INTO project_workflows(workflow_id,project_id,actor_id,request,definition_revision,"
+                "task_id,task_revision,run_id,execution_id,idempotency_key,state,created_at,updated_at) "
+                "VALUES(?,?,?,?,1,?,?,?,?,?,?,?,?)",
+                (workflow_id, project_id, actor_id, request[:500], task_id, task_revision, run_id,
+                 execution_id, idempotency_key, state, now, now),
+            )
+            self.db.execute(
+                "INSERT INTO project_workflow_events(workflow_id,state,detail,occurred_at,execution_id) "
+                "VALUES(?,?,?,?,?)", (workflow_id, state, detail[:1000], now, execution_id),
+            )
+        return self.get_project_workflow(workflow_id)  # type: ignore[return-value]
+
+    def get_project_workflow(self, workflow_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM project_workflows WHERE workflow_id=?", (workflow_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["events"] = [dict(item) for item in self.db.execute(
+            "SELECT * FROM project_workflow_events WHERE workflow_id=? ORDER BY event_id", (workflow_id,),
+        ).fetchall()]
+        return result
+
+    def get_project_workflow_by_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT workflow_id FROM project_workflows WHERE idempotency_key=?", (idempotency_key,),
+        ).fetchone()
+        return self.get_project_workflow(str(row[0])) if row else None
+
+    def list_project_workflows(self, project_id: str, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT workflow_id FROM project_workflows WHERE project_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (project_id, limit, offset),
+        ).fetchall()
+        return [workflow for row in rows if (workflow := self.get_project_workflow(str(row[0]))) is not None]
+
+    def update_project_workflow(self, workflow_id: str, *, state: str, detail: str,
+                                execution_id: str = "", run_id: str = "") -> dict[str, Any] | None:
+        now = _now()
+        with self.db:
+            current = self.db.execute(
+                "SELECT state,execution_id,run_id FROM project_workflows WHERE workflow_id=?", (workflow_id,),
+            ).fetchone()
+            if current is None:
+                return None
+            effective_execution = execution_id or str(current["execution_id"])
+            effective_run = run_id or str(current["run_id"])
+            if current["state"] != state or effective_execution != current["execution_id"] or effective_run != current["run_id"]:
+                self.db.execute(
+                    "UPDATE project_workflows SET state=?,execution_id=?,run_id=?,updated_at=? WHERE workflow_id=?",
+                    (state, effective_execution, effective_run, now, workflow_id),
+                )
+                if current["state"] != state:
+                    self.db.execute(
+                        "INSERT INTO project_workflow_events(workflow_id,state,detail,occurred_at,execution_id) "
+                        "VALUES(?,?,?,?,?)", (workflow_id, state, detail[:1000], now, effective_execution),
+                    )
+        return self.get_project_workflow(workflow_id)
 
     def register_service(
         self, *, project_id: str, name: str, command: str, arguments: list[str],

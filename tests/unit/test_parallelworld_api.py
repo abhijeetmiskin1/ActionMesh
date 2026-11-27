@@ -4,6 +4,7 @@ import hashlib
 
 from fastapi.testclient import TestClient
 
+from actionmesh.agent import parallelworld
 from actionmesh.agent.parallelworld import get_preview
 from actionmesh.api import create_app
 
@@ -48,7 +49,7 @@ def test_parallelworld_preview_apply_through_engine_and_approval(tmp_path, monke
 
         applied = client.post(
             f"/parallelworld/previews/{preview_body['preview_id']}/apply",
-            json={"actor": {"id": "voiceos-local"}},
+            json={"actor": {"id": "voiceos-local"}, "project_id": None},
         )
         assert applied.status_code == 200, applied.text
         run = applied.json()
@@ -74,6 +75,12 @@ def test_parallelworld_preview_apply_through_engine_and_approval(tmp_path, monke
         saved = client.get(f"/parallelworld/previews/{preview_body['preview_id']}").json()
         assert saved["execution"]["state"] == "success"
         assert saved["source_current"]
+        assert saved["final_outcome"] == "VERIFIED"
+        event_count = len(saved["events"])
+        assert any(event["state"] == "PREVIEWED" for event in saved["events"])
+        assert saved["events"][-1]["state"] == "SUCCESS"
+        refreshed = client.get(f"/parallelworld/previews/{preview_body['preview_id']}").json()
+        assert len(refreshed["events"]) == event_count  # reconciliation is idempotent
         assert all(item.get("verified") is True for item in saved["execution"]["results"].values()
                    if item.get("action_type"))
         assert release.read_text(encoding="utf-8") == "ready build\n"
@@ -111,8 +118,89 @@ def test_parallelworld_api_rejects_stale_preview_before_dispatch(tmp_path, monke
         source.write_text("external update", encoding="utf-8")
         stale = client.post(
             f"/parallelworld/previews/{preview_id}/apply",
-            json={"actor": {"id": "voiceos-local"}},
+            json={"actor": {"id": "voiceos-local"}, "project_id": None},
         )
         assert stale.status_code == 409
         assert "stale preview" in stale.json()["detail"]
         assert source.read_text(encoding="utf-8") == "external update"
+
+
+def test_parallelworld_persists_project_metadata_and_requires_fresh_shadow_after_restart(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ACTIONMESH_AGENT", "1")
+    monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("ACTIONMESH_AUDIT_DB", str(tmp_path / "audit.db"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = repo / "plan.txt"
+    source.write_text("before\n", encoding="utf-8")
+    with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
+        project = client.post("/api/v1/projects", json={"path":"repo"}).json()
+        (tmp_path / "other").mkdir()
+        another_project = client.post("/api/v1/projects", json={"path":"other"}).json()
+        _grant(client, "file.read")
+        response = client.post("/parallelworld/previews", json={
+            "actor":{"id":"voiceos-local"}, "project_id":project["project_id"],
+            "operations":[{"op":"edit","path":"plan.txt","find":"before","replace":"after"}],
+        })
+        assert response.status_code == 200, response.text
+        preview_id = response.json()["preview_id"]
+        assert preview_id and source.read_text(encoding="utf-8") == "before\n"
+        metadata = client.get(f"/parallelworld/previews/{preview_id}").json()
+        assert metadata["project_id"] == project["project_id"]
+        assert metadata["target_paths"] == ["repo/plan.txt"]
+        assert metadata["preview_available"] is True
+        assert "content" not in str(metadata)
+        wrong_project = client.post(
+            f"/parallelworld/previews/{preview_id}/apply",
+            json={"actor":{"id":"voiceos-local"}, "project_id":another_project["project_id"]},
+        )
+        assert wrong_project.status_code == 409
+        assert "does not match" in wrong_project.json()["detail"]
+        assert source.read_text(encoding="utf-8") == "before\n"
+        escaped = client.post("/parallelworld/previews", json={
+            "actor":{"id":"voiceos-local"}, "project_id":project["project_id"],
+            "operations":[{"op":"edit","path":"../outside.txt","find":"x","replace":"y"}],
+        })
+        assert escaped.status_code == 422
+    # Simulate loss of the volatile shadow store and initialize a fresh backend from the same DB.
+    with parallelworld._LOCK:
+        parallelworld._PREVIEWS.clear()
+    with TestClient(create_app(), client=("127.0.0.1", 45123)) as restarted:
+        page = restarted.get(f"/parallelworld/previews?project_id={project['project_id']}").json()
+        assert page[0]["preview_id"] == preview_id and page[0]["preview_available"] is False
+        historic = restarted.get(f"/parallelworld/previews/{preview_id}").json()
+        assert historic["requires_new_preview"] is True
+        assert historic["source_current"] is None
+        refused = restarted.post(f"/parallelworld/previews/{preview_id}/apply", json={"actor":{"id":"voiceos-local"}, "project_id":project["project_id"]})
+        assert refused.status_code == 404
+        assert source.read_text(encoding="utf-8") == "before\n"
+
+
+def test_parallelworld_apply_rejects_project_root_change(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ACTIONMESH_AGENT", "1")
+    monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("ACTIONMESH_AUDIT_DB", str(tmp_path / "audit.db"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    source = repo / "plan.txt"
+    source.write_text("before\n", encoding="utf-8")
+    with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
+        project = client.post("/api/v1/projects", json={"path":"repo"}).json()
+        _grant(client, "file.read")
+        preview = client.post("/parallelworld/previews", json={
+            "actor":{"id":"voiceos-local"}, "project_id":project["project_id"],
+            "operations":[{"op":"edit","path":"plan.txt","find":"before","replace":"after"}],
+        })
+        assert preview.status_code == 200, preview.text
+        preview_id = preview.json()["preview_id"]
+        store = client.app.state.project_goal_store
+        with store.db:
+            store.db.execute("UPDATE projects SET root='moved' WHERE project_id=?", (project["project_id"],))
+        refused = client.post(f"/parallelworld/previews/{preview_id}/apply", json={
+            "actor":{"id":"voiceos-local"}, "project_id":project["project_id"],
+        })
+        assert refused.status_code == 409
+        assert "project root changed" in refused.json()["detail"]
+        assert source.read_text(encoding="utf-8") == "before\n"

@@ -22,6 +22,7 @@ const store = {
   notifications: [],
   opened: [],
   menus: [],
+  dialogs: [],
   safeStorageAvailable: true,
   lock: true,
 };
@@ -150,13 +151,15 @@ const app = {
   },
   setName() {},
   setAppUserModelId() {},
-  requestSingleInstanceLock() { return store.lock; },
+  requestSingleInstanceLock(data) { store.lockData = data; return store.lock; },
   whenReady() {
     if (!appState.ready) appState.ready = Promise.resolve();
     return appState.ready;
   },
   quit() { store.quitRequested = true; },
-  on() {},
+  exit(code) { store.exitCode = code; store.quitRequested = true; },
+  on(event, handler) { store.appHandlers = store.appHandlers || {}; store.appHandlers[event] = handler; },
+  setPath(name, value) { if (name === 'userData') store.userData = value; },
 };
 
 const ipcMain = {
@@ -204,6 +207,7 @@ const sessionApi = {
 };
 
 const dialog = {
+  showErrorBox(title, content) { store.dialogs.push({ title, content }); },
   async showOpenDialog() { return { canceled: true, filePaths: [] }; },
 };
 

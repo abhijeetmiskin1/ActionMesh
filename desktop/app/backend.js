@@ -195,8 +195,9 @@ function clearClaim(dirs, pid) {
 }
 
 class Backend {
-  constructor({ dataDir, appRoot, isPackaged, resourcesPath, settings, key, bridge, browserBridge, connectorCredentials }) {
+  constructor({ dataDir, profileId = '', appRoot, isPackaged, resourcesPath, settings, key, bridge, browserBridge, connectorCredentials }) {
     this.dataDir = dataDir;
+    this.profileId = profileId;
     this.appRoot = appRoot;
     this.isPackaged = isPackaged;
     this.resourcesPath = resourcesPath;
@@ -217,6 +218,7 @@ class Backend {
     this.status = 'stopped';
     this.lastError = '';
     this.startedAt = null;
+    this.readyIdentity = null;
     this.dirs = null;
     this.runtime = null;
     // True only while this Electron process holds the data-directory claim.
@@ -233,6 +235,10 @@ class Backend {
       lastError: this.lastError,
       runtimeMode: this.runtime ? this.runtime.mode : 'unknown',
       dataDir: this.dataDir,
+      profileId: this.profileId,
+      backendPid: this.child && this.child.pid ? this.child.pid : null,
+      backendExecutablePath: this.runtime && this.runtime.python ? this.runtime.python : '',
+      authenticatedIdentity: this.readyIdentity,
     };
   }
 
@@ -270,6 +276,8 @@ class Backend {
       ...process.env,
       ACTIONMESH_ENV: 'development',
       ACTIONMESH_HOST: '127.0.0.1',
+      ACTIONMESH_PROFILE_ID: this.profileId,
+      ACTIONMESH_PROFILE_DIR: this.dataDir,
       ACTIONMESH_PORT: String(port),
       ACTIONMESH_API_KEY: this.key,
       ACTIONMESH_DATABASE_URL: `sqlite:///${path.join(this.dirs.db, 'executions.db')}`,
@@ -283,6 +291,10 @@ class Backend {
       // the difference between "your phone stays paired" and "re-pair every launch".
       ACTIONMESH_SECRET_FILE: path.join(this.dirs.db, 'signing.key'),
       PYTHONUNBUFFERED: '1',
+      // Packaged app resources are sealed by the bundle signature. The backend's
+      // imported source tree lives there, so Python must not create __pycache__ or
+      // .pyc files beside those read-only runtime modules on first launch.
+      PYTHONDONTWRITEBYTECODE: '1',
       // Never let a stray PYTHONPATH from the user's shell shadow the app's modules.
       PYTHONPATH: this.appRoot,
       // The system PyGObject directory, if the development runtime found one. It is
@@ -422,7 +434,7 @@ class Backend {
     try {
       // 6: /ready is the gate. It reports the durable store and the audit chain, so
       // "ready" here means the state the app depends on actually answers.
-      await this.waitReady(READY_TIMEOUT_MS);
+      this.readyIdentity = await this.waitReady(READY_TIMEOUT_MS);
       this.status = 'ready';
       this.startedAt = new Date().toISOString();
     } catch (error) {
@@ -436,6 +448,7 @@ class Backend {
 
   async waitReady(timeoutMs) {
     const deadline = Date.now() + timeoutMs;
+    let lastFailure = '';
     while (Date.now() < deadline) {
       if (!this.child) throw new Error(this.lastError || 'backend exited before ready');
       try {
@@ -445,14 +458,30 @@ class Backend {
         });
         if (response.ok) {
           const body = await response.json();
-          if (body && body.status === 'ready') return body;
+          if (body && body.status === 'ready') {
+            if (body.profile_id !== this.profileId || body.profile_dir !== this.dataDir) {
+              const error = new Error('backend profile identity does not match the active Electron profile');
+              error.code = 'PROFILE_IDENTITY_MISMATCH';
+              throw error;
+            }
+            return body;
+          }
+          lastFailure = `readiness endpoint returned HTTP ${response.status} (${body?.status || 'not ready'})`;
+        } else {
+          lastFailure = `readiness endpoint returned HTTP ${response.status}`;
         }
-      } catch {
-        /* not up yet */
+      } catch (error) {
+        if (error && error.code === 'PROFILE_IDENTITY_MISMATCH') throw error;
+        lastFailure = error && error.name === 'TimeoutError'
+          ? 'readiness request timed out'
+          : String(error && error.message || 'readiness request failed').slice(0, 200);
       }
       await new Promise((r) => setTimeout(r, READY_POLL_MS));
     }
-    throw new Error(`backend did not become ready within ${Math.round(timeoutMs / 1000)}s`);
+    throw new Error(
+      `backend did not become ready within ${Math.round(timeoutMs / 1000)}s`
+      + (lastFailure ? `; last check: ${lastFailure}` : ''),
+    );
   }
 
   async stop() {

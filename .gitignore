@@ -77,3 +77,9 @@ pytest-run.txt
 .claude/
 .serena/
 *.local
+
+# Gradle home used by the Android build — downloaded/generated, 1.4 GB.
+gradle-home/
+
+# Local repair backups — not source of truth; see the commit message.
+.wip-backup-*/

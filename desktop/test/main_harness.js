@@ -14,6 +14,12 @@ const { registerHooks } = require('node:module');
 const APP_DIR = path.resolve(__dirname, '..', 'app');
 
 function boot() {
+  // The real Electron profile resolver defaults to the user's normal Application
+  // Support directory. Tests explicitly bind it to their disposable profile before
+  // main.js is loaded so merely booting a mocked shell never touches live app data.
+  if (process.env.ACTIONMESH_TEST_USERDATA) {
+    process.env.ACTIONMESH_PROFILE_DIR = process.env.ACTIONMESH_TEST_USERDATA;
+  }
   const electron = require.resolve('./electron_stub.js');
   const backend = require.resolve('./backend_stub.js');
   const bridge = require.resolve('./provider_bridge_stub.js');

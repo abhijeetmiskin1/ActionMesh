@@ -23,6 +23,7 @@ permitted subcommands.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from actionmesh.agent.runner import CommandRunner
 #: while the laptop is awake, and re-probing on every dashboard poll would spawn a
 #: process per refresh.
 VERSION_CACHE_S = 600.0
+_CODEX_VERSION = re.compile(r"^codex-cli\s+([A-Za-z0-9][A-Za-z0-9.+_-]{0,63})$")
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,11 @@ KNOWN_IDES: tuple[IDESpec, ...] = (
         label="Visual Studio Code",
         binaries=("code", "code-insiders", "codium"),
         commands=("--version", "--help", "--status", "--list-extensions"),
+    ),
+    IDESpec(
+        ide="cursor",
+        label="Cursor",
+        binaries=("cursor",),
     ),
     IDESpec(
         ide="jetbrains",
@@ -201,9 +208,90 @@ class EditorDiscovery:
         return spec, binary, [binary, name, *arguments]
 
 
+@dataclass
+class CodexCliDiscovery:
+    """Discover the Codex coding-agent CLI separately from editor applications.
+
+    Read-only CLI probes use the same confined runner as editor version checks. A
+    binary found on PATH is not run unless the operator already allowlisted it.
+    Discovery never invokes ``codex exec`` without arguments or starts a model run.
+    """
+
+    runner: CommandRunner | None = None
+    policy_for: Callable[[str], CommandPolicy] | None = None
+    permitted: Callable[[str], bool] = lambda _binary: False
+    _cache: tuple[float, dict[str, Any]] | None = None
+
+    async def describe(self) -> dict[str, Any]:
+        """Return a bounded factual report; never include raw CLI output or paths."""
+        binary = find_on_path('codex')
+        result: dict[str, Any] = {
+            'agent': 'codex-cli',
+            'label': 'Codex CLI',
+            'installed': binary is not None,
+            'state': 'not_installed' if binary is None else 'installed_unverified',
+            'version': '',
+            'version_known': False,
+            'exec_help_verified': False,
+            'read_only_sandbox_supported': False,
+            'worktree_supported': False,
+            'json_events_supported': False,
+            'authentication_state': 'not_checked',
+            'model_invocation_performed': False,
+        }
+        if binary is None or self.runner is None or self.policy_for is None or not self.permitted(binary):
+            return result
+        if self._cache is not None and self._cache[0] > time.monotonic():
+            return dict(self._cache[1])
+
+        version = await self._probe(binary, ['--version'])
+        if version is not None:
+            line = version.splitlines()[0].strip()[:80] if version.splitlines() else ''
+            match = _CODEX_VERSION.fullmatch(line)
+            if match:
+                result['version'] = f'codex-cli {match.group(1)}'
+                result['version_known'] = True
+
+        help_text = await self._probe(binary, ['exec', '--help'])
+        if help_text is not None:
+            result['exec_help_verified'] = True
+            result['read_only_sandbox_supported'] = '--sandbox' in help_text and 'read-only' in help_text
+            result['worktree_supported'] = '--worktree' in help_text
+            result['json_events_supported'] = '--json' in help_text
+
+        auth_text = await self._probe(binary, ['login', 'status'])
+        if auth_text is not None:
+            lowered = auth_text.lower()
+            if 'logged in' in lowered:
+                result['authentication_state'] = 'authenticated'
+            elif 'not logged in' in lowered or 'log in' in lowered or 'login required' in lowered:
+                result['authentication_state'] = 'unauthenticated'
+            else:
+                result['authentication_state'] = 'unknown'
+
+        result['state'] = 'probed' if result['version_known'] or result['exec_help_verified'] else 'probe_failed'
+        self._cache = (time.monotonic() + VERSION_CACHE_S, dict(result))
+        return result
+
+    async def _probe(self, binary: str, arguments: list[str]) -> str | None:
+        if self.runner is None or self.policy_for is None:
+            return None
+        try:
+            decision = self.policy_for(binary).evaluate(binary, arguments)
+            if decision.refused:
+                return None
+            outcome = await self.runner.run(decision, timeout_s=5.0)
+        except (AgentError, OSError):
+            return None
+        if outcome.timed_out or outcome.exit_code not in {0, 1}:
+            return None
+        return (outcome.stdout + '\n' + outcome.stderr)[:16_384]
+
+
 __all__ = [
     "KNOWN_IDES",
     "VERSION_CACHE_S",
+    "CodexCliDiscovery",
     "EditorDiscovery",
     "EditorNotFound",
     "IDESpec",

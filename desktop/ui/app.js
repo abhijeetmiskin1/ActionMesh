@@ -164,6 +164,7 @@ const state = {
   voiceSubmitting: false,
   runningTasks: new Set(),
   selectedExecution: null,
+  proofGoalOffset: 0,
   tasks: [],
   executions: [],
   approvals: [],
@@ -191,6 +192,8 @@ const state = {
   automationDraft: null,
   selectedProject: '',
   selectedProjectRoot: '',
+  voiceProjectPreview: null,
+  editingProjectTask: null,
   selectedGoal: '',
   editingGoal: '',
   projectGoalBaseline: null,
@@ -216,6 +219,8 @@ const state = {
   purposeSpecs: {},
   purposeStatuses: {},
 };
+
+let projectHydrationPromise = null;
 
 const IDENTITY = { id: 'voiceos-local' };
 
@@ -2497,10 +2502,16 @@ async function refreshSettings() {
   applyAppState(appState);
   const backend = appState.backend || {};
   replace(byId('backendKv'), [
+    el('dt', { text: 'Electron profile ID' }), el('dd', { text: appState.profileId || 'unknown' }),
+    el('dt', { text: 'Electron profile path' }), el('dd', { text: appState.profilePath || appState.userData || 'unknown' }),
+    el('dt', { text: 'Electron executable' }), el('dd', { text: appState.executablePath || 'unknown' }),
     el('dt', { text: 'Status' }), el('dd', { text: backend.status || 'stopped' }),
     el('dt', { text: 'Port' }), el('dd', { text: backend.port ? `127.0.0.1:${backend.port}` : '—' }),
+    el('dt', { text: 'Backend PID' }), el('dd', { text: backend.backendPid || '—' }),
+    el('dt', { text: 'Backend profile ID' }), el('dd', { text: backend.profileId || 'unknown' }),
     el('dt', { text: 'Runtime' }), el('dd', { text: backend.runtimeMode || '—' }),
-    el('dt', { text: 'Data folder' }), el('dd', { text: backend.dataDir || appState.userData || '—' }),
+    el('dt', { text: 'Backend data folder' }), el('dd', { text: backend.dataDir || 'unknown' }),
+    el('dt', { text: 'Authenticated backend identity' }), el('dd', { text: backend.authenticatedIdentity?.profile_id === appState.profileId && backend.authenticatedIdentity?.profile_dir === appState.profilePath ? 'matched at /ready' : 'not matched' }),
     el('dt', { text: 'Key' }), el('dd', { text: 'minted in memory at launch; never written to disk' }),
     el('dt', { text: 'Last error' }), el('dd', { text: backend.lastError || 'none' }),
   ]);
@@ -4165,6 +4176,91 @@ async function sendVoiceTranscript({ autoRun = true } = {}) {
   return true;
 }
 
+async function refreshVoiceProjectContext() {
+  const select = byId('voiceProjectSelect');
+  const note = byId('voiceProjectContext');
+  if (!select || !note) return;
+  try {
+    const data = await GET('/api/v1/projects');
+    const projects = Array.isArray(data.projects) ? data.projects : [];
+    const selected = data.selected?.project_id || '';
+    state.selectedProject = selected;
+    select.replaceChildren();
+    const prompt = document.createElement('option'); prompt.value = ''; prompt.textContent = 'Select a registered project'; select.append(prompt);
+    for (const project of projects) {
+      const option = document.createElement('option'); option.value = project.project_id;
+      option.textContent = `${project.name} · ${project.kind}`; select.append(option);
+    }
+    select.value = selected;
+    note.textContent = selected
+      ? `Active project: ${projects.find((project) => project.project_id === selected)?.name || selected}. Selection scopes task resolution; it does not grant permissions.`
+      : 'No active project. Select one before previewing a registered task.';
+  } catch (error) {
+    note.textContent = `Active project unavailable: ${error.message}`;
+  }
+}
+
+async function previewVoiceProjectTask() {
+  const host = byId('voiceReply');
+  const button = byId('voiceProjectCommand');
+  const text = String(byId('voiceTranscript').value || '').trim();
+  if (!text) { toast('Enter a supported project task command first.', 'warn'); return; }
+  if (!requireBackend()) return;
+  button.disabled = true;
+  try {
+    const preview = await POST('/voiceos/project-command', { text });
+    state.voiceProjectPreview = preview.state === 'PREVIEW'
+      ? { ...preview, text, idempotencyKey:crypto.randomUUID() } : null;
+    host.replaceChildren(); host.hidden = false;
+    host.append(el('div', { class:'reply-title', text:`Project command · ${preview.state}` }));
+    host.append(el('p', { text:preview.detail || '' }));
+    if (preview.state === 'PREVIEW') {
+      host.append(el('p', { text:`${preview.project_name} / ${preview.task_name} · revision ${preview.task_revision}` }));
+      host.append(el('p', { text:`${preview.command} ${preview.arguments.join(' ')} · cwd ${preview.working_directory} · timeout ${preview.timeout_seconds}s · expected exit ${preview.expected_exit_code}` }));
+      const confirm = el('button', { class:'btn primary small', type:'button', text:'Confirm & submit to ActionMesh' });
+      confirm.addEventListener('click', async () => {
+        confirm.disabled = true;
+        try {
+          const result = await POST('/voiceos/project-command', {
+            text:state.voiceProjectPreview.text, confirm:true,
+            task_id:state.voiceProjectPreview.task_id,
+            task_revision:state.voiceProjectPreview.task_revision,
+            idempotency_key:state.voiceProjectPreview.idempotencyKey,
+          }, { long:true });
+          const workflow = result.workflow;
+          const taskResult = result.task_result;
+          host.replaceChildren(el('div', { class:'reply-title', text:`Project workflow · ${workflow.state}` }));
+          host.append(el('p', { text:`Workflow ${workflow.workflow_id} · project ${workflow.project_id} · task ${workflow.task_id} revision ${workflow.task_revision}` }));
+          if (taskResult) host.append(el('p', { text:`Execution ${taskResult.execution_id || 'not created'} · run ${taskResult.run_id} · ${taskResult.state} · exit ${taskResult.exit_code ?? 'pending'} · verification ${taskResult.verification}` }));
+          if (workflow.state === 'AWAITING_APPROVAL') {
+            const approval = el('button', { class:'btn ghost small', type:'button', text:'Review approval' });
+            approval.addEventListener('click', () => showView('approvals')); host.append(approval);
+          }
+          const refresh = el('button', { class:'btn ghost small', type:'button', text:'Refresh workflow' });
+          refresh.addEventListener('click', async () => {
+            try {
+              const current = await GET(`/voiceos/project-workflows/${encodeURIComponent(workflow.workflow_id)}`);
+              host.querySelector('.reply-title').textContent = `Project workflow · ${current.workflow.state}`;
+              host.append(el('p', { text:`Authoritative state refreshed at ${current.workflow.updated_at}.` }));
+            } catch (error) { host.append(el('p', { text:`Workflow refresh failed: ${error.message}` })); }
+          }); host.append(refresh);
+          state.voiceProjectPreview = null;
+          byId('voiceTranscript').value = '';
+        } catch (error) {
+          host.append(el('p', { text:`Task submission failed: ${error.message}` }));
+          confirm.disabled = false;
+        }
+      });
+      host.append(confirm);
+    }
+    if (preview.state !== 'PREVIEW' && preview.tasks) {
+      for (const task of preview.tasks) host.append(el('p', { text:`${task.name} · task ${task.task_id} · revision ${task.revision}` }));
+    }
+  } catch (error) {
+    host.hidden = false; host.replaceChildren(el('p', { text:`Project command failed: ${error.message}` }));
+  } finally { button.disabled = false; }
+}
+
 async function refreshVoiceResult() {
   const host = byId('voiceTaskResult');
   if (!host) return;
@@ -4339,6 +4435,21 @@ function wireVoice() {
   });
   const send = byId('voiceSend');
   if (send) send.addEventListener('click', sendVoiceTranscript);
+  byId('voiceProjectCommand')?.addEventListener('click', () => void previewVoiceProjectTask());
+  byId('voiceProjectSelect')?.addEventListener('change', async (event) => {
+    const projectId = event.target.value;
+    if (!projectId) return;
+    try {
+      await POST(`/api/v1/projects/${encodeURIComponent(projectId)}/select`);
+      state.selectedProject = projectId;
+      state.voiceProjectPreview = null;
+      await refreshVoiceProjectContext();
+      await refreshProjects();
+    } catch (error) {
+      byId('voiceProjectContext').textContent = `Project selection failed: ${error.message}`;
+      void refreshVoiceProjectContext();
+    }
+  });
   const preview = byId('voicePreviewPlan');
   if (preview) preview.addEventListener('click', () => sendVoiceTranscript({ autoRun: false }));
   const transcript = byId('voiceTranscript');
@@ -4437,7 +4548,7 @@ async function checkVoiceReadiness() {
 async function refreshVoice() {
   await refreshAppState();
   renderVoiceSupport();
-  await Promise.all([refreshVoiceResult(), refreshVoiceModel()]);
+  await Promise.all([refreshVoiceResult(), refreshVoiceModel(), refreshVoiceProjectContext()]);
   if (byId('voiceGuide')?.open) await refreshVoiceGuide();
 }
 
@@ -5244,22 +5355,166 @@ async function refreshChaosStage() {
 }
 
 async function refreshProofLens() {
+  const projectSelect = byId('proofProject');
+  const runSelect = byId('proofRun');
+  if (!projectSelect || !runSelect) return;
   try {
-    const goal = await GET('/continuum');
-    if (!goal) {
-      replace(byId('proofEvidence'), el('p', { class: 'empty', text: 'Create a server health Goal Contract, then run a fresh observation.' }));
-      replace(byId('proofConclusion'), [stateChip('insufficient_evidence'), el('p', { text: 'No conclusion until supported evidence is available.' })]);
+    const data = await GET('/api/v1/projects');
+    const projects = Array.isArray(data.projects) ? data.projects.filter((item) => !item.archived_at) : [];
+    const previousProject = projectSelect.value || state.selectedProject || data.selected?.project_id || '';
+    projectSelect.replaceChildren();
+    for (const project of projects) {
+      const option = document.createElement('option'); option.value = project.project_id;
+      option.textContent = project.name; projectSelect.append(option);
+    }
+    projectSelect.value = projects.some((item) => item.project_id === previousProject)
+      ? previousProject : projects[0]?.project_id || '';
+    if (!projectSelect.value) {
+      runSelect.replaceChildren();
+      replace(byId('proofEvidence'), el('p', { class: 'empty', text: 'Register a project before comparing task evidence.' }));
+      replace(byId('proofConclusion'), stateChip('INSUFFICIENT_EVIDENCE'));
       return;
     }
-    const stale = goal.observed_at && Date.now() - Date.parse(goal.observed_at) > goal.contract.interval * 2000;
-    const actual = goal.observation === 'VERIFIED' ? 'HEALTHY' : goal.observation === 'VIOLATED' ? 'UNHEALTHY' : goal.observation;
-    const conclusion = stale ? 'stale_evidence' : actual === 'UNHEALTHY' ? 'contradicted' : actual === 'HEALTHY' ? 'verified' : 'insufficient_evidence';
+    await loadProofLensProject(projectSelect.value);
+  } catch (error) {
+    byId('proofMessage').textContent = `ProofLens data unavailable: ${error.message}`;
+    replace(byId('proofEvidence'), el('p', { class: 'empty', text: error.message }));
+    replace(byId('proofConclusion'), stateChip('UNAVAILABLE'));
+  }
+}
+
+async function loadProofLensProject(projectId) {
+  const runSelect = byId('proofRun');
+  try {
+    await loadProofLensGoals(projectId, true);
+    const data = await GET(`/api/v1/projects/${encodeURIComponent(projectId)}/task-runs?limit=100&offset=0`);
+    const runs = Array.isArray(data.runs) ? data.runs : [];
+    const priorRun = runSelect.value;
+    runSelect.replaceChildren();
+    for (const run of runs) {
+      const option = document.createElement('option'); option.value = run.run_id;
+      option.textContent = `${run.state} · exit ${run.exit_code ?? 'unknown'} · ${run.run_id.slice(0, 12)}`;
+      runSelect.append(option);
+    }
+    runSelect.value = runs.some((item) => item.run_id === priorRun) ? priorRun : runs[0]?.run_id || '';
+    if (!runSelect.value) {
+      replace(byId('proofEvidence'), el('p', { class: 'empty', text: 'No registered task runs for this project.' }));
+      replace(byId('proofConclusion'), stateChip('INSUFFICIENT_EVIDENCE'));
+      byId('proofMessage').textContent = 'Run a registered task first. Verification remains a separate observation step.';
+      return;
+    }
+    await loadProofLensEvidence(projectId, runSelect.value);
+  } catch (error) {
+    byId('proofMessage').textContent = `Task runs unavailable: ${error.message}`;
+  }
+}
+
+async function loadProofLensGoals(projectId, reset = false) {
+  const select = byId('proofGoal');
+  const container = byId('proofGoalEvidence');
+  if (!select || !container || !projectId) return;
+  try {
+    const prior = reset ? '' : select.value;
+    const data = await GET(`/api/v1/goals?project_id=${encodeURIComponent(projectId)}&limit=100&offset=0`);
+    const goals = Array.isArray(data.goals) ? data.goals.filter((goal) => !goal.archived_at) : [];
+    select.replaceChildren();
+    for (const goal of goals) {
+      const option = document.createElement('option');
+      option.value = goal.goal_id;
+      option.textContent = `${goal.state || goal.observation || 'UNKNOWN'} · ${goal.description || goal.contract?.description || goal.goal_id}`;
+      select.append(option);
+    }
+    select.value = goals.some((goal) => goal.goal_id === prior) ? prior : goals[0]?.goal_id || '';
+    state.proofGoalOffset = 0;
+    if (!select.value) {
+      replace(container, el('p', { class: 'empty', text: 'This project has no active Goal Contracts.' }));
+      byId('proofGoalMessage').textContent = 'Goal observations are independent from task verification.';
+      byId('proofGoalMore').hidden = true;
+      return;
+    }
+    await loadProofLensGoalEvidence(select.value, true);
+  } catch (error) {
+    byId('proofGoalMessage').textContent = `Goal history unavailable: ${error.message}`;
+    replace(container, el('p', { class: 'empty', text: error.message }));
+  }
+}
+
+async function loadProofLensGoalEvidence(goalId, reset = false) {
+  const container = byId('proofGoalEvidence');
+  if (!container || !goalId) return;
+  if (reset) state.proofGoalOffset = 0;
+  const offset = state.proofGoalOffset || 0;
+  try {
+    const data = await GET(`/api/v1/goals/${encodeURIComponent(goalId)}/evidence?limit=50&offset=${offset}`);
+    const observations = Array.isArray(data.observations) ? data.observations : [];
+    const cards = observations.map((observation) => {
+      const stale = observation.fresh_until && Date.now() > Date.parse(observation.fresh_until);
+      const displayedVerdict = stale && observation.verdict === 'VERIFIED' ? 'STALE' : observation.verdict || 'UNKNOWN';
+      const row = el('div', { class: 'evidence-row' }, [
+      el('div', { class: 'card-head' }, [stateChip(displayedVerdict),
+        el('span', { class: 'card-note', text: observation.observed_at || 'timestamp unavailable' })]),
+      el('p', { text: `Observer ${observation.observer || 'unknown'} · ${observation.target_identity || 'resource identity unavailable'} · ${stale ? 'historical / stale' : 'stored observation'}` }),
+      el('pre', { text: JSON.stringify({ expected: observation.expected, observed: observation.observed, evidence_digest: observation.evidence_digest, execution_id: observation.execution_id }, null, 2) }),
+      ]);
+      if (observation.execution_id) {
+        const open = el('button', { class: 'btn ghost small', type: 'button', text: 'Open linked execution' });
+        open.addEventListener('click', () => {
+          state.selectedExecution = observation.execution_id;
+          showView('live');
+          void loadExecution(observation.execution_id);
+        });
+        row.append(open);
+      }
+      return row;
+    });
+    if (reset) replace(container, cards.length ? cards : el('p', { class: 'empty', text: 'No observations recorded for this goal.' }));
+    else for (const card of cards) container.append(card);
+    state.proofGoalOffset = offset + observations.length;
+    byId('proofGoalMore').hidden = observations.length < 50;
+    byId('proofGoalMessage').textContent = `${state.proofGoalOffset} historical observation(s) loaded. Historical results do not establish current health; request a fresh observation in Goals.`;
+  } catch (error) {
+    byId('proofGoalMessage').textContent = `Goal observations unavailable: ${error.message}`;
+    replace(container, el('p', { class: 'empty', text: error.message }));
+  }
+}
+
+async function loadProofLensEvidence(projectId, runId, returnedEvidence = null) {
+  try {
+    const data = returnedEvidence ? { evidence: [returnedEvidence] } : await GET(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/task-runs/${encodeURIComponent(runId)}/evidence`,
+    );
+    const evidence = Array.isArray(data.evidence) ? data.evidence : [];
+    if (!evidence.length) {
+      replace(byId('proofEvidence'), el('p', { class: 'empty', text: 'No stored verification evidence yet. Select “Verify selected run” to collect permitted fresh observations.' }));
+      replace(byId('proofConclusion'), stateChip('INSUFFICIENT_EVIDENCE'));
+      byId('proofMessage').textContent = `Selected run ${runId}; no verification record has been collected.`;
+      return;
+    }
+    const proof = evidence[0];
+    const observedAt = Date.parse(proof.observed_at);
+    const freshUntil = Date.parse(proof.fresh_until);
+    const stale = Number.isFinite(freshUntil) && Date.now() > freshUntil;
+    const verdict = stale && proof.verdict === 'VERIFIED' ? 'STALE' : proof.verdict;
     replace(byId('proofEvidence'), [
-      el('div', { class: 'evidence-row' }, [el('strong', { text: 'Controlled dashboard claim' }), stateChip('untrusted'), el('p', { text: 'HEALTHY · fixed demo fixture claim · not an observer' })]),
-      el('div', { class: 'evidence-row' }, [el('strong', { text: 'ActionMesh managed-service observation' }), stateChip(stale ? 'stale' : actual.toLowerCase()), el('p', { text: `${actual} · ${goal.observed_at ? `observed ${timeAgo(goal.observed_at)}` : 'not observed'} · receipt ${goal.events?.[goal.events.length - 1]?.execution_id || 'unavailable'}` })]),
+      el('div', { class: 'evidence-row' }, [el('strong', { text: 'Expected contract' }),
+        el('pre', { text: JSON.stringify(proof.expected, null, 2) })]),
+      el('div', { class: 'evidence-row' }, [el('strong', { text: 'Observed state' }),
+        el('pre', { text: JSON.stringify(proof.observed, null, 2) })]),
     ]);
-    replace(byId('proofConclusion'), [stateChip(conclusion), el('p', { text: conclusion === 'contradicted' ? 'The demo dashboard claim conflicts with the managed-service observation.' : conclusion === 'verified' ? 'The supported observer reports the expected condition; the dashboard fixture remains untrusted.' : 'Evidence is stale or insufficient for a conclusion.' })]);
-  } catch (error) { replace(byId('proofEvidence'), el('p', { class: 'empty', text: error.message })); replace(byId('proofConclusion'), stateChip('unavailable')); }
+    replace(byId('proofConclusion'), [
+      stateChip(verdict),
+      el('p', { text: `${proof.observer_type} · ${proof.observer_identity}` }),
+      el('p', { class: 'card-note', text: `Observed ${Number.isFinite(observedAt) ? new Date(observedAt).toLocaleString() : proof.observed_at} · collected ${proof.collected_at} · ${stale ? 'evidence is stale' : `fresh until ${proof.fresh_until}`}` }),
+      el('p', { class: 'card-note', text: `Project ${proof.project_id} · run ${proof.run_id} · execution ${proof.execution_id} · evidence ${proof.evidence_id}` }),
+      el('p', { class: 'card-note', text: `Sources: ${(proof.provenance?.sources || []).map((source) => `${source.type} (${source.identity})${source.reference ? ` · ${source.reference}` : ''}`).join('; ') || 'unavailable'}` }),
+      el('p', { class: 'card-note', text: `Evidence digest ${proof.content_digest} · raw output/content stored: ${proof.provenance?.raw_content_stored === false ? 'no' : 'not specified'}` }),
+    ]);
+    byId('proofMessage').textContent = `${evidence.length} immutable verification record(s); newest first.`;
+  } catch (error) {
+    byId('proofMessage').textContent = `Evidence unavailable: ${error.message}`;
+    replace(byId('proofEvidence'), el('p', { class: 'empty', text: error.message }));
+    replace(byId('proofConclusion'), stateChip('UNAVAILABLE'));
+  }
 }
 
 async function refreshIntentCanvas() {
@@ -5330,6 +5585,30 @@ function showParallelExecution(result) {
   void refreshParallelWorld();
 }
 
+function appendParallelTypedOperation() {
+  const op = byId('parallelVerb').value;
+  const path = byId('parallelPath').value.trim();
+  if (!path) { byId('parallelMessage').textContent = 'Enter a project relative source path.'; return; }
+  const operation = { op, path };
+  if (['copy', 'rename', 'move'].includes(op)) {
+    operation.to = byId('parallelDestination').value.trim();
+    if (!operation.to) { byId('parallelMessage').textContent = 'Enter a destination path for this operation.'; return; }
+  }
+  if (op === 'create') operation.content = byId('parallelCreateContent').value;
+  if (op === 'edit') {
+    operation.find = byId('parallelFind').value;
+    operation.replace = byId('parallelReplace').value;
+    if (!operation.find) { byId('parallelMessage').textContent = 'Enter the text to find before adding an edit.'; return; }
+  }
+  try {
+    const current = JSON.parse(byId('parallelOperations').value);
+    if (!Array.isArray(current)) throw new Error('The advanced plan must be a JSON array.');
+    current.push(operation);
+    byId('parallelOperations').value = JSON.stringify(current, null, 2);
+    byId('parallelMessage').textContent = `Added ${op} for ${path} to the proposal. No files have changed.`;
+  } catch (error) { byId('parallelMessage').textContent = `Could not add operation: ${error.message}`; }
+}
+
 async function submitParallelPreview() {
   const button = byId('parallelPreview');
   button.disabled = true;
@@ -5342,7 +5621,9 @@ async function submitParallelPreview() {
   byId('parallelDiff').textContent = 'Waiting for bounded shadow evaluation…';
   try {
     const operations = JSON.parse(byId('parallelOperations').value);
-    const result = await POST('/parallelworld/previews', { ...parallelActor(), operations }, { long: true });
+    const payload = { ...parallelActor(), operations };
+    if (state.selectedProject) payload.project_id = state.selectedProject;
+    const result = await POST('/parallelworld/previews', payload, { long: true });
     showParallelExecution(result);
     if (result.preview_id) {
       byId('parallelMessage').textContent = `Preview ready · ${shortId(result.preview_id)}. Source remained unchanged.`;
@@ -5362,6 +5643,13 @@ async function submitParallelPreview() {
 async function refreshParallelWorld() {
   const workspace = state.appState?.settings?.workspaceRoot || state.appState?.workspaceRoot || '';
   byId('parallelWorkspace').value = workspace || 'No workspace configured in Settings';
+  try {
+    const projectData = await GET('/api/v1/projects');
+    const selected = (projectData.projects || []).find((project) => project.project_id === state.selectedProject);
+    byId('parallelProjectScope').textContent = selected
+      ? `Project scope: ${selected.name} · operations use paths relative to this registered project.`
+      : 'No registered project selected; preview is workspace-scoped.';
+  } catch (error) { byId('parallelProjectScope').textContent = `Project scope unavailable: ${error.message}`; }
   if (!state.parallelPreviewId && state.parallelExecutionId) {
     try {
       const execution = await GET(`/executions/${encodeURIComponent(state.parallelExecutionId)}`);
@@ -5386,6 +5674,15 @@ async function refreshParallelWorld() {
       el('span', { class: 'metric-label', text: label }), el('strong', { class: 'metric-value', text: String(value ?? 0) }),
     ])));
     byId('parallelPermissions').textContent = `Required scopes: ${(data.permission_requirements || []).join(', ') || 'none'}`;
+    if (!data.preview_available) {
+      byId('parallelConflict').textContent = 'Historical preview only: its disposable shadow has expired or the app restarted. Create a fresh preview before applying.';
+      byId('parallelConflict').dataset.state = 'conflict';
+      byId('parallelIsolation').textContent = `Historical preview ${shortId(data.preview_id)} · ${Object.keys(data.source_hashes || {}).length} hashes retained · no source content stored.`;
+      byId('parallelApply').disabled = true;
+      byId('parallelVerification').textContent = `Stored outcome ${data.final_outcome || data.review_state} · execution ${data.execution_id || 'none'}.`;
+      await renderParallelHistory();
+      return;
+    }
     byId('parallelConflict').textContent = data.source_current
       ? 'No conflicts detected. Apply rechecks every captured file identity and SHA-256 immediately before dispatch.'
       : 'Conflict detected: a source file changed after this preview. Preview the plan again before applying.';
@@ -5433,7 +5730,9 @@ async function applyParallelPlan() {
   button.disabled = true;
   byId('parallelMessage').textContent = 'Rechecking source identities and hashes before submitting the exact previewed operations…';
   try {
-    const result = await POST(`/parallelworld/previews/${encodeURIComponent(id)}/apply`, parallelActor(), { long: true });
+    const result = await POST(`/parallelworld/previews/${encodeURIComponent(id)}/apply`, {
+      ...parallelActor(), project_id: state.selectedProject || null,
+    }, { long: true });
     if (result.execution_id) state.parallelExecutionId = result.execution_id;
     byId('parallelVerification').textContent = result.independent_verification
       ? `Independent verification: ${result.independent_verification.verified}/${result.independent_verification.checks} checks verified · ${result.independent_verification.state}.`
@@ -5480,6 +5779,230 @@ function projectEmpty(container, message) {
   container.append(item);
 }
 
+function setProjectTaskEditing(task) {
+  state.editingProjectTask = { taskId:task.task_id, revision:task.revision };
+  byId('projectTaskName').value = task.name;
+  byId('projectTaskCategory').value = task.category;
+  byId('projectTaskCommand').value = task.command;
+  byId('projectTaskArguments').value = JSON.stringify(task.arguments);
+  byId('projectTaskWorkdir').value = task.project_working_directory || task.working_directory;
+  byId('projectTaskTimeout').value = String(task.timeout_seconds);
+  byId('projectTaskOutputLimit').value = String(task.output_limit);
+  byId('projectTaskExpected').value = String(task.expected_exit_code);
+  byId('projectTaskArtifact').value = task.artifact_path || '';
+  byId('projectTaskSha256').value = task.expected_sha256 || '';
+  byId('projectTaskService').value = task.service_id || '';
+  byId('projectTaskForm').querySelector('button[type="submit"]').textContent = 'Save task revision';
+  byId('projectTaskCancelEdit').hidden = false;
+  byId('projectTaskMessage').textContent = `Editing revision ${task.revision}. Saving creates an immutable revision; pending executions retain the configuration already submitted.`;
+}
+
+function resetProjectTaskForm() {
+  state.editingProjectTask = null;
+  byId('projectTaskForm')?.reset();
+  byId('projectTaskArguments').value = '[]';
+  byId('projectTaskWorkdir').value = '.';
+  byId('projectTaskTimeout').value = '120';
+  byId('projectTaskOutputLimit').value = '65536';
+  byId('projectTaskExpected').value = '0';
+  byId('projectTaskService').value = '';
+  byId('projectTaskForm').querySelector('button[type="submit"]').textContent = 'Register task';
+  byId('projectTaskCancelEdit').hidden = true;
+}
+
+async function refreshProjectTasks() {
+  const projectId = state.selectedProject;
+  const taskList = byId('projectTaskList');
+  const runList = byId('projectTaskRuns');
+  const workflowList = byId('projectWorkflows');
+  if (!projectId || !taskList || !runList) return;
+  try {
+    const [taskData, runData, workflowData] = await Promise.all([
+      GET(`/api/v1/projects/${encodeURIComponent(projectId)}/tasks`),
+      GET(`/api/v1/projects/${encodeURIComponent(projectId)}/task-runs?limit=50&offset=0`),
+      GET(`/api/v1/projects/${encodeURIComponent(projectId)}/workflows?limit=50&offset=0`),
+    ]);
+    taskList.replaceChildren();
+    const tasks = Array.isArray(taskData.tasks) ? taskData.tasks : [];
+    if (!tasks.length) projectEmpty(taskList, 'No registered tasks. Register an explicit task below.');
+    for (const task of tasks) {
+      const item = document.createElement('li');
+      item.className = 'row';
+      const info = document.createElement('div');
+      info.className = 'row-main';
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = `${task.name} · ${task.category} · revision ${task.revision}`;
+      const detail = document.createElement('div');
+      detail.className = 'row-sub';
+      detail.textContent = `${task.command} ${task.arguments.join(' ')} · cwd ${task.project_working_directory || task.working_directory} · output ${task.output_limit} bytes${task.service_id ? ` · service ${task.service_id}` : ''} · ${task.enabled ? 'enabled' : 'disabled'}`;
+      info.append(title, detail);
+      const controls = document.createElement('div');
+      controls.className = 'btn-row';
+      const run = document.createElement('button');
+      run.type = 'button'; run.className = 'btn primary small'; run.textContent = 'Run'; run.disabled = !task.enabled;
+      run.addEventListener('click', async () => {
+        const message = byId('projectTaskMessage');
+        run.disabled = true;
+        try {
+          const result = await POST(`/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.task_id)}/run`, {});
+          message.replaceChildren(document.createTextNode(formatProjectTaskRunResult(result, task, projectId)));
+          const deniedPermissions = String(result.error || '').match(/missing permission\(s\):\s*\[([^\]]*)\]/i);
+          const deniedScopes = deniedPermissions
+            ? [...deniedPermissions[1].matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1])
+            : [];
+          if (result.state === 'denied' && deniedScopes.includes('system.shell')) {
+            const review = el('button', {
+              class: 'btn ghost small',
+              type: 'button',
+              text: 'Review system.shell permission',
+            });
+            review.addEventListener('click', () => {
+              showView('approvals');
+              byId('consentScope').value = 'system.shell';
+              byId('consentScope').focus();
+            });
+            message.append(document.createTextNode(' '), review);
+          }
+          await refreshProjectTasks();
+        } catch (error) { message.textContent = `Task request failed: ${error.message}`; }
+        finally { run.disabled = !task.enabled; }
+      });
+      const edit = document.createElement('button');
+      edit.type = 'button'; edit.className = 'btn ghost small'; edit.textContent = 'Edit'; edit.disabled = !task.enabled;
+      edit.addEventListener('click', () => setProjectTaskEditing(task));
+      const revisions = document.createElement('button');
+      revisions.type = 'button'; revisions.className = 'btn ghost small'; revisions.textContent = 'Revisions';
+      revisions.addEventListener('click', async () => {
+        try {
+          const data = await GET(`/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.task_id)}/revisions`);
+          const block = byId('projectTaskOutput'); block.hidden = false;
+          block.textContent = JSON.stringify(data.revisions, null, 2);
+        } catch (error) { byId('projectTaskMessage').textContent = `Task revisions unavailable: ${error.message}`; }
+      });
+      const enabled = document.createElement('button');
+      enabled.type = 'button'; enabled.className = 'btn ghost small'; enabled.textContent = task.enabled ? 'Disable' : 'Re-enable';
+      enabled.addEventListener('click', async () => {
+        try {
+          await PATCH(`/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.task_id)}/enabled`,
+            { revision:task.revision, enabled:!task.enabled });
+          byId('projectTaskMessage').textContent = `${task.name} ${task.enabled ? 'disabled' : 're-enabled'} as a new revision.`;
+          await refreshProjectTasks();
+        } catch (error) { byId('projectTaskMessage').textContent = `Task state change failed: ${error.message}`; }
+      });
+      controls.append(run, edit, enabled, revisions); item.append(info, controls); taskList.append(item);
+    }
+    runList.replaceChildren();
+    const runs = Array.isArray(runData.runs) ? runData.runs : [];
+    if (!runs.length) projectEmpty(runList, 'No task runs yet.');
+    for (const run of runs) {
+      const item = document.createElement('li'); item.className = 'row';
+      const info = document.createElement('div'); info.className = 'row-main';
+      const title = document.createElement('div'); title.className = 'row-title';
+      title.textContent = `${run.state} · exit ${run.exit_code ?? 'unknown'} · verification ${run.verification}`;
+      const detail = document.createElement('div'); detail.className = 'row-sub';
+      detail.textContent = `${run.started_at} · task ${run.task_id} r${run.task_revision} · execution ${run.execution_id}${run.error ? ` · ${run.error}` : ''}`;
+      info.append(title, detail);
+      const controls = document.createElement('div'); controls.className = 'btn-row';
+      const output = document.createElement('button'); output.type = 'button'; output.className = 'btn ghost small'; output.textContent = 'View output';
+      output.addEventListener('click', async () => {
+        try {
+          const data = await GET(`/api/v1/projects/${encodeURIComponent(projectId)}/task-runs/${encodeURIComponent(run.run_id)}/output`);
+          const block = byId('projectTaskOutput'); block.hidden = false;
+          block.textContent = ['AVAILABLE_TRANSIENT', 'AVAILABLE_PERSISTED'].includes(data.status)
+            ? `Output ${data.status === 'AVAILABLE_PERSISTED' ? 'restored from encrypted profile storage' : data.persisted ? 'captured and encrypted for restart' : 'available for this backend session'}\n\nstdout:\n${data.stdout || '(no stdout)'}\n\nstderr:\n${data.stderr || '(no stderr)'}${data.truncated ? '\n\n[output truncated]' : ''}`
+            : data.status;
+        } catch (error) { byId('projectTaskMessage').textContent = `Output unavailable: ${error.message}`; }
+      });
+      const verify = document.createElement('button'); verify.type = 'button'; verify.className = 'btn ghost small'; verify.textContent = 'Verify outcome';
+      verify.disabled = !['succeeded', 'succeeded_unverified', 'failed', 'denied', 'cancelled', 'interrupted'].includes(run.state);
+      verify.addEventListener('click', async () => {
+        try {
+          const result = await POST(`/api/v1/projects/${encodeURIComponent(projectId)}/task-runs/${encodeURIComponent(run.run_id)}/verify`, {});
+          const serviceEvidence = result.evidence.service_id
+            ? ` · service ${result.evidence.service_health === true ? 'healthy' : result.evidence.service_health === false ? 'unhealthy' : 'unknown'}${result.evidence.service_observed_status ? ` HTTP ${result.evidence.service_observed_status}` : ''}`
+            : '';
+          byId('projectTaskMessage').textContent = `Verification ${result.verdict} · ${result.verification_execution_id ? `observation ${result.verification_execution_id}` : 'exit condition checked'}${result.evidence.artifact_exists === false ? ' · required artifact missing' : ''}${serviceEvidence}`;
+          await refreshProjectTasks();
+        } catch (error) { byId('projectTaskMessage').textContent = `Verification failed: ${error.message}`; }
+      });
+      const execution = document.createElement('button'); execution.type = 'button'; execution.className = 'btn ghost small'; execution.textContent = 'Execution record';
+      execution.addEventListener('click', async () => {
+        try { const data = await GET(`/executions/${encodeURIComponent(run.execution_id)}`); byId('projectTaskOutput').hidden = false; byId('projectTaskOutput').textContent = JSON.stringify(data, null, 2); }
+        catch (error) { byId('projectTaskMessage').textContent = `Execution record unavailable: ${error.message}`; }
+      });
+      controls.append(output, verify);
+      if (['running', 'awaiting_approval'].includes(run.state)) {
+        const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn ghost small'; cancel.textContent = 'Request cancellation';
+        cancel.addEventListener('click', async () => {
+          try {
+            const result = await POST(`/executions/${encodeURIComponent(run.execution_id)}/cancel`, {});
+            byId('projectTaskMessage').textContent = `Cancellation ${result.status} · ${result.execution_id}. The execution record will report when cancellation is observed.`;
+            await refreshProjectTasks();
+          } catch (error) { byId('projectTaskMessage').textContent = `Cancellation request failed: ${error.message}`; }
+        });
+        controls.append(cancel);
+      }
+      controls.append(execution); item.append(info, controls); runList.append(item);
+    }
+    if (workflowList) {
+      workflowList.replaceChildren();
+      const workflows = Array.isArray(workflowData.workflows) ? workflowData.workflows : [];
+      if (!workflows.length) projectEmpty(workflowList, 'No VoiceOS project workflows yet.');
+      for (const workflow of workflows) {
+        const item = document.createElement('li'); item.className = 'row';
+        const info = document.createElement('div'); info.className = 'row-main';
+        const title = document.createElement('div'); title.className = 'row-title';
+        title.textContent = `${workflow.state} · ${workflow.request}`;
+        const detail = document.createElement('div'); detail.className = 'row-sub';
+        detail.textContent = `${workflow.created_at} · workflow ${workflow.workflow_id} · task ${workflow.task_id} r${workflow.task_revision} · execution ${workflow.execution_id || 'pending'}`;
+        info.append(title, detail);
+        const inspect = document.createElement('button'); inspect.type = 'button'; inspect.className = 'btn ghost small';
+        inspect.textContent = 'Inspect workflow';
+        inspect.addEventListener('click', async () => {
+          try {
+            const data = await GET(`/voiceos/project-workflows/${encodeURIComponent(workflow.workflow_id)}`);
+            const output = byId('projectTaskOutput'); output.hidden = false;
+            output.textContent = JSON.stringify(data.workflow, null, 2);
+          } catch (error) { byId('projectTaskMessage').textContent = `Workflow unavailable: ${error.message}`; }
+        });
+        item.append(info, inspect); workflowList.append(item);
+      }
+    }
+  } catch (error) {
+    taskList.replaceChildren(); runList.replaceChildren();
+    projectEmpty(taskList, `Task list unavailable: ${error.message}`);
+    projectEmpty(runList, `Task history unavailable: ${error.message}`);
+    if (workflowList) { workflowList.replaceChildren(); projectEmpty(workflowList, `Workflow history unavailable: ${error.message}`); }
+  }
+}
+
+function formatProjectTaskRunResult(result, task, projectId) {
+  const execution = result.execution_id || 'unavailable';
+  const base = `Task run ${result.state} · execution ${execution} · ${result.authorization || 'authorization unknown'}`;
+  if (result.state !== 'denied') return `${base}${result.error ? ` · ${result.error}` : ''}`;
+
+  // The registered-task route invokes the same critical terminal capability as any
+  // other terminal request. Keep configuration, permission, and exact-action
+  // approval separate in the user-facing explanation; an allowlisted executable is
+  // not itself authority to run it.
+  const error = String(result.error || '');
+  const permissionMatch = error.match(/missing permission\(s\):\s*\[([^\]]*)\]/i);
+  const missingPermissions = permissionMatch
+    ? [...permissionMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1])
+    : [];
+  if (!missingPermissions.length) return `${base}${error ? ` · ${error}` : ''}`;
+
+  const commandSummary = `${task.command} · ${Array.isArray(task.arguments) ? task.arguments.length : 0} structured arguments`;
+  return [
+    `Task DENIED before execution: missing permission ${missingPermissions.join(', ')}.`,
+    `Requested action device.terminal.execute · risk CRITICAL · project ${projectId} · task ${task.task_id} revision ${task.revision} · executable ${commandSummary}.`,
+    'Shell configuration and the executable allowlist do not grant this permission.',
+    'To retry, review shell configuration in Settings and authorize the required permission through Approvals; ActionMesh may still request exact-action approval separately.',
+    `Execution ${execution}.`,
+  ].join(' ');
+}
+
 async function refreshProjects() {
   const message = byId('projectMessage');
   const goalMessage = byId('projectGoalMessage');
@@ -5492,6 +6015,7 @@ async function refreshProjects() {
       state.selectedProject = selected ? selected.project_id : '';
     }
     if (previousProject !== state.selectedProject) state.projectGoalBaseline = null;
+    if (previousProject !== state.selectedProject && state.editingProjectTask) resetProjectTaskForm();
     const list = byId('projectList');
     list.replaceChildren();
     byId('projectCount').textContent = String(projects.length);
@@ -5521,9 +6045,17 @@ async function refreshProjects() {
       byId('projectStatus').textContent = 'Select a registered project to inspect its current state.';
       byId('projectGoalList').replaceChildren();
       projectEmpty(byId('projectGoalList'), 'Select a project.');
+      if (byId('projectTaskList')) { byId('projectTaskList').replaceChildren(); projectEmpty(byId('projectTaskList'), 'Select a project.'); }
+      if (byId('projectTaskRuns')) { byId('projectTaskRuns').replaceChildren(); projectEmpty(byId('projectTaskRuns'), 'Select a project.'); }
+      if (byId('projectWorkflows')) { byId('projectWorkflows').replaceChildren(); projectEmpty(byId('projectWorkflows'), 'Select a project.'); }
+      await bridge.reportUiReadiness?.('projects_loaded', {
+        project_ids: projects.map((project) => project.project_id), selected_project_id: '', goal_ids: [],
+      });
+      await bridge.reportUiReadiness?.('goal_history_loaded', { goal_id: '', event_ids: [] });
       return;
     }
     byId('projectDetailTitle').textContent = active.name;
+    await refreshProjectTasks();
     state.selectedProjectRoot = active.root || '';
     const serviceData = await GET(`/api/v1/projects/${encodeURIComponent(active.project_id)}/services`);
     const serviceSelect = byId('projectGoalService');
@@ -5541,6 +6073,15 @@ async function refreshProjects() {
       serviceSelect.append(option);
     }
     serviceSelect.disabled = !(serviceData.services || []).length;
+    const taskService = byId('projectTaskService');
+    if (taskService) {
+      taskService.replaceChildren();
+      const noService = document.createElement('option'); noService.value = ''; noService.textContent = 'No service check'; taskService.append(noService);
+      for (const service of serviceData.services || []) {
+        const option = document.createElement('option'); option.value = service.service_id;
+        option.textContent = `${service.name} · HTTP ${service.expected_status} ${service.health_path}`; taskService.append(option);
+      }
+    }
     const syncGoalResource = () => {
       const type = byId('projectGoalType').value;
       const httpGoal = type === 'http_service';
@@ -5761,7 +6302,13 @@ async function refreshProjects() {
     } else {
       byId('projectGoalEvents').replaceChildren();
       projectEmpty(byId('projectGoalEvents'), 'Select a goal to load its stored events.');
+      await bridge.reportUiReadiness?.('goal_history_loaded', { goal_id: '', event_ids: [] });
     }
+    await bridge.reportUiReadiness?.('projects_loaded', {
+      project_ids: projects.map((project) => project.project_id),
+      selected_project_id: active.project_id,
+      goal_ids: goals.map((goal) => goal.goal_id),
+    });
     if (message) message.textContent = '';
   } catch (error) {
     if (message) message.textContent = `Project data could not be loaded: ${error.message}`;
@@ -5773,6 +6320,9 @@ async function refreshProjectGoalEvents(goalId) {
   state.projectEventOffset = 0;
   const response = await GET(`/api/v1/goals/${encodeURIComponent(goalId)}/events?limit=40&offset=0`);
   renderProjectEvents(response.events);
+  await bridge.reportUiReadiness?.('goal_history_loaded', {
+    goal_id: goalId, event_ids: (response.events || []).map((event) => event.event_id),
+  });
 }
 
 async function refreshProjectEventsPage(offset) {
@@ -5843,6 +6393,13 @@ function refreshCurrent() {
     case 'voice': return refreshVoice();
     default: return undefined;
   }
+}
+
+function hydrateProjectsWhenReady() {
+  if (!state.backendReady || projectHydrationPromise) return projectHydrationPromise;
+  const pending = refreshProjects();
+  projectHydrationPromise = pending.finally(() => { projectHydrationPromise = null; });
+  return projectHydrationPromise;
 }
 
 function wire() {
@@ -5977,6 +6534,41 @@ function wire() {
     }
   });
   byId('projectsRefresh')?.addEventListener('click', () => void refreshProjects());
+  byId('projectTaskForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const projectId = state.selectedProject;
+    const message = byId('projectTaskMessage');
+    if (!projectId) { message.textContent = 'Select a registered project first.'; return; }
+    let args;
+    try { args = JSON.parse(byId('projectTaskArguments').value); }
+    catch { message.textContent = 'Arguments must be a JSON array of strings.'; return; }
+    if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+      message.textContent = 'Arguments must be a JSON array of strings.'; return;
+    }
+    try {
+      const definition = {
+        name: byId('projectTaskName').value.trim(),
+        category: byId('projectTaskCategory').value,
+        command: byId('projectTaskCommand').value.trim(),
+        arguments: args,
+        working_directory: byId('projectTaskWorkdir').value.trim(),
+        timeout_seconds: Number(byId('projectTaskTimeout').value),
+        output_limit: Number(byId('projectTaskOutputLimit').value),
+        expected_exit_code: Number(byId('projectTaskExpected').value),
+        artifact_path: byId('projectTaskArtifact').value.trim(),
+        expected_sha256: byId('projectTaskSha256').value.trim(),
+        service_id: byId('projectTaskService').value,
+      };
+      const task = state.editingProjectTask
+        ? await PUT(`/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(state.editingProjectTask.taskId)}`,
+          { ...definition, revision:state.editingProjectTask.revision })
+        : await POST(`/api/v1/projects/${encodeURIComponent(projectId)}/tasks`, definition);
+      message.textContent = `${state.editingProjectTask ? 'Updated' : 'Registered'} ${task.name} · task ${task.task_id} · revision ${task.revision}.`;
+      resetProjectTaskForm();
+      await refreshProjectTasks();
+    } catch (error) { message.textContent = `Task registration failed: ${error.message}`; }
+  });
+  byId('projectTaskCancelEdit')?.addEventListener('click', resetProjectTaskForm);
   byId('projectPickFolder')?.addEventListener('click', async () => {
     const result = await bridge.pickProjectFolder();
     if (result && result.ok) {
@@ -6169,6 +6761,7 @@ function wire() {
   bridge.onBackendChanged((next) => {
     applyAppState(next);
     if (next && next.lastError) toast(`Backend: ${next.lastError}`, 'bad');
+    if (state.backendReady) void hydrateProjectsWhenReady();
     refreshCurrent();
   });
   bridge.onStreamStatus((status) => applyStreamStatus(status));
@@ -6234,7 +6827,22 @@ function wire() {
     catch (error) { byId('chaosMessage').textContent = error.message; }
   });
   byId('chaosApprovals')?.addEventListener('click', () => showView('approvals'));
-  byId('proofRefresh')?.addEventListener('click', async () => { setLabTab('proof'); try { await POST('/continuum/check'); await refreshProofLens(); } catch (error) { byId('proofConclusion').textContent = error.message; } });
+  byId('proofProject')?.addEventListener('change', () => void loadProofLensProject(byId('proofProject').value));
+  byId('proofRun')?.addEventListener('change', () => void loadProofLensEvidence(byId('proofProject').value, byId('proofRun').value));
+  byId('proofGoal')?.addEventListener('change', () => void loadProofLensGoalEvidence(byId('proofGoal').value, true));
+  byId('proofGoalMore')?.addEventListener('click', () => void loadProofLensGoalEvidence(byId('proofGoal').value));
+  byId('proofRefresh')?.addEventListener('click', async () => {
+    setLabTab('proof');
+    const projectId = byId('proofProject').value;
+    const runId = byId('proofRun').value;
+    if (!projectId || !runId) { byId('proofMessage').textContent = 'Select a project and a task run first.'; return; }
+    byId('proofMessage').textContent = 'Collecting permitted observations through registered ActionMesh verifiers…';
+    try {
+      const result = await POST(`/api/v1/projects/${encodeURIComponent(projectId)}/task-runs/${encodeURIComponent(runId)}/verify`, {});
+      await loadProofLensEvidence(projectId, runId, result.proof_evidence);
+      byId('proofMessage').textContent = `Stored ${result.verdict} evidence ${result.proof_evidence?.evidence_id || ''} for execution ${result.run?.execution_id || ''}.`;
+    } catch (error) { byId('proofMessage').textContent = `Verification unavailable: ${error.message}`; }
+  });
   byId('proofAudit')?.addEventListener('click', () => showView('history'));
   byId('intentTarget')?.addEventListener('click', () => {
     state.intentTargetSelected = true;
@@ -6251,6 +6859,7 @@ function wire() {
   byId('intentMonitor')?.addEventListener('click', () => void saveIntentGoal(true));
   byId('intentGoalGuard')?.addEventListener('click', () => setLabTab('goalguard'));
   byId('parallelPreview')?.addEventListener('click', () => void submitParallelPreview());
+  byId('parallelAddOperation')?.addEventListener('click', appendParallelTypedOperation);
   byId('parallelRefresh')?.addEventListener('click', () => void refreshParallelWorld());
   byId('parallelApply')?.addEventListener('click', () => void applyParallelPlan());
   byId('parallelApprovals')?.addEventListener('click', () => showView('approvals'));
@@ -6268,6 +6877,7 @@ function wire() {
 }
 
 async function boot() {
+  await bridge.reportUiReadiness?.('renderer_loaded');
   // The renderer and index.html are two files that have to agree. When they do not —
   // an older page cached, a half-finished edit, a build that dropped a section — the
   // failure otherwise arrives as a TypeError from somewhere deep in rendering, which
@@ -6311,6 +6921,11 @@ async function boot() {
     try { await bridge.startStream({}); } catch { /* the pill reports the failure */ }
   }
   showView('home');
+  await bridge.reportUiReadiness?.('app_initialized');
+  // Load persisted project and goal rows before startup readiness is reported.
+  // Home remains the landing view; the Projects view is populated for immediate
+  // navigation and acceptance can distinguish backend-ready from UI-hydrated.
+  if (state.backendReady) await hydrateProjectsWhenReady();
   if (!state.backendReady) {
     toast('The backend is not running. Settings → Restart backend.', 'bad');
   }

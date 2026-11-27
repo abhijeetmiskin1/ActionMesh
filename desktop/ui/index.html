@@ -235,12 +235,25 @@
       <article class="card">
         <label for="parallelWorkspace">Configured workspace</label>
         <input class="input" id="parallelWorkspace" readonly value="Loading workspace…">
+        <div class="grid two">
+          <label for="parallelVerb">File operation<select id="parallelVerb" class="input"><option value="create">Create</option><option value="edit">Edit</option><option value="copy">Copy</option><option value="rename">Rename</option><option value="move">Move</option><option value="trash">Move to ActionMesh trash</option></select></label>
+          <label for="parallelPath">Project relative source path<input id="parallelPath" class="input" placeholder="src/module.py"></label>
+        </div>
+        <div class="grid two">
+          <label for="parallelDestination">Destination path (copy / rename / move)<input id="parallelDestination" class="input" placeholder="src/module-copy.py"></label>
+          <label for="parallelCreateContent">New file content (create)<textarea id="parallelCreateContent" class="input" rows="2" maxlength="262144" placeholder="Initial file text"></textarea></label>
+        </div>
+        <div class="grid two">
+          <label for="parallelFind">Text to replace (edit)<input id="parallelFind" class="input" placeholder="old text"></label>
+          <label for="parallelReplace">Replacement text<input id="parallelReplace" class="input" placeholder="new text"></label>
+        </div>
+        <div class="btn-row"><button id="parallelAddOperation" class="btn ghost" type="button">Add typed operation to preview</button><span id="parallelProjectScope" class="card-note">No registered project selected; preview is workspace-scoped.</span></div>
         <label for="parallelOperations">Typed operation plan (JSON)</label>
         <textarea class="input" id="parallelOperations" rows="10" spellcheck="false">[
   {"op":"edit","path":"release.txt","find":"candidate","replace":"ready"},
   {"op":"copy","path":"candidate.txt","to":"candidate-copy.txt"}
 ]</textarea>
-        <p class="card-note">Supported: create, edit, copy, rename, move and trash. File paths stay inside the configured workspace. Preview requires file.read; each real operation is separately re-authorized.</p>
+        <p class="card-note">Typed operations are proposals only. Preview snapshots a registered project when one is selected; source hashes are rechecked before apply. Preview requires file.read; each real operation is separately re-authorized.</p>
         <div class="btn-row">
           <button class="btn primary" id="parallelPreview" type="button">Preview Changes</button>
           <button class="btn ghost" id="parallelRefresh" type="button" disabled>Check Preview / Approval</button>
@@ -287,6 +300,10 @@
           <label class="check"><input type="checkbox" id="voiceConversation"> Keep listening after replies</label>
           <p class="fine">Turn this on and press the microphone to start a conversation. Say “Jarvis, stop listening” or leave Voice Commands to end it.</p>
           <p class="fine" id="voiceHeard" aria-live="polite" hidden></p>
+          <label class="field">Active project for registered task commands
+            <select id="voiceProjectSelect" aria-label="Active project"><option value="">Select a registered project</option></select>
+          </label>
+          <p class="fine" id="voiceProjectContext">Project selection scopes task resolution; it does not grant execution or file permissions.</p>
           <label class="field">Recognition language
             <select id="voiceRecognitionLanguage">
               <option value="en">English</option>
@@ -299,6 +316,7 @@
                     placeholder="What would you like VoiceOS to do?"></textarea>
           <div class="btn-row">
             <button class="btn primary" id="voiceSend" type="button">Send &amp; run</button>
+            <button class="btn ghost" id="voiceProjectCommand" type="button">Preview project task</button>
             <button class="btn ghost" id="voicePreviewPlan" type="button">Preview plan</button>
             <button class="btn ghost" id="voiceStopListening" type="button" disabled>Finish recording</button>
             <button class="btn ghost" id="voiceStopSpeaking" type="button" disabled>Stop Speaking</button>
@@ -469,6 +487,32 @@
           <p id="projectGoalMessage" role="status" aria-live="polite"></p>
           <h3 class="card-title">Managed services</h3>
           <ul class="rows" id="projectServiceList"><li class="empty">Select a project to view its registered services.</li></ul>
+          <section class="card" id="projectTasksWorkspace" aria-labelledby="projectTasksTitle">
+            <h3 class="card-title" id="projectTasksTitle">Registered project tasks</h3>
+            <p class="card-note">Tasks run through ActionMesh policy and per-action approval. Output is bounded and common credential patterns are redacted, but redaction cannot catch every secret. When OS encryption is available, requested output is cached encrypted in this profile for 14 days.</p>
+            <form class="form-grid" id="projectTaskForm">
+              <label for="projectTaskName">Task name</label><input class="form-input" id="projectTaskName" required maxlength="80" placeholder="Unit tests">
+              <label for="projectTaskCategory">Category</label><select class="form-input" id="projectTaskCategory"><option value="test">Test</option><option value="build">Build</option><option value="lint">Lint</option><option value="type_check">Type-check</option><option value="validation">Validation</option><option value="inspection">Read-only inspection</option></select>
+              <label for="projectTaskCommand">Allowed executable</label><input class="form-input" id="projectTaskCommand" required placeholder="python3">
+              <label for="projectTaskArguments">Structured arguments (JSON array)</label><input class="form-input" id="projectTaskArguments" value="[]" placeholder='["-m","pytest","-q"]'>
+              <label for="projectTaskWorkdir">Working directory relative to project</label><input class="form-input" id="projectTaskWorkdir" value="." required>
+              <label for="projectTaskTimeout">Timeout (seconds)</label><input class="form-input" id="projectTaskTimeout" type="number" min="1" max="900" value="120" required>
+              <label for="projectTaskOutputLimit">Output limit (bytes)</label><input class="form-input" id="projectTaskOutputLimit" type="number" min="1024" max="65536" value="65536" required>
+              <label for="projectTaskService">Registered service health (optional)</label><select class="form-input" id="projectTaskService"><option value="">No service check</option></select>
+              <label for="projectTaskExpected">Expected exit code</label><input class="form-input" id="projectTaskExpected" type="number" value="0" required>
+              <label for="projectTaskArtifact">Required artifact (optional)</label><input class="form-input" id="projectTaskArtifact" placeholder="dist/app.bundle">
+              <label for="projectTaskSha256">Expected SHA-256 (optional)</label><input class="form-input" id="projectTaskSha256" maxlength="64" placeholder="64 hexadecimal characters">
+              <button class="btn primary" type="submit">Register task</button>
+              <button class="btn ghost" id="projectTaskCancelEdit" type="button" hidden>Cancel edit</button>
+            </form>
+            <p id="projectTaskMessage" role="status" aria-live="polite"></p>
+            <ul class="rows" id="projectTaskList"><li class="empty">Select a project to view tasks.</li></ul>
+            <h4 class="card-title">Task run history</h4>
+            <ul class="rows" id="projectTaskRuns"><li class="empty">No task runs loaded.</li></ul>
+            <h4 class="card-title">VoiceOS project workflows</h4>
+            <ul class="rows" id="projectWorkflows"><li class="empty">No project workflows yet.</li></ul>
+            <pre class="result-block" id="projectTaskOutput" hidden></pre>
+          </section>
           <details class="card" id="projectServiceSetup">
             <summary class="card-title">Register a managed local service</summary>
             <form class="form-grid" id="projectServiceForm">
@@ -520,8 +564,10 @@
           <article class="card"><h3 class="card-title">Live experiment</h3><ol id="chaosTimeline" class="lab-timeline"><li class="empty">No challenge activity recorded.</li></ol><div id="chaosGraph" class="lab-graph" aria-label="Demo service health graph"><span class="lab-node" data-s="unknown">Managed demo service</span><span class="lab-edge">observed by ↓</span><span class="lab-node" data-s="unknown">Independent HTTP health probe</span></div></article></div>
       </div>
       <div class="lab-panel" data-lab-panel="proof" hidden>
-        <div class="page-header"><div><h2 class="page-title">ProofLens</h2><p class="page-sub">Compare a controlled dashboard claim with the managed-service observation from ActionMesh’s independent verifier.</p></div><button id="proofRefresh" class="btn primary" type="button">Double-Check Reality</button></div>
-        <div class="grid two"><article class="card"><h3 class="card-title">Evidence comparison</h3><div id="proofEvidence" class="empty">Run a fresh observation to compare sources.</div></article><article class="card"><h3 class="card-title">Conclusion</h3><div id="proofConclusion" class="empty">No conclusion until evidence is observed.</div><p class="card-note">The dashboard claim is a labeled demo fixture, not an independent observer. Process and HTTP observations share the ActionMesh managed-service adapter and are not counted as fully independent sources.</p><button id="proofAudit" class="btn ghost" type="button">Open Audit Record</button></article></div>
+        <div class="page-header"><div><h2 class="page-title">ProofLens</h2><p class="page-sub">Verify a real registered task run against its immutable task revision and fresh, policy-controlled observations.</p></div><button id="proofRefresh" class="btn primary" type="button">Verify selected run</button></div>
+        <article class="card"><div class="grid two"><label>Project<select id="proofProject" class="input" aria-label="ProofLens project"></select></label><label>Task execution<select id="proofRun" class="input" aria-label="ProofLens task run"></select></label></div><p id="proofMessage" class="card-note" role="status">Choose a project and completed task run.</p></article>
+        <div class="grid two"><article class="card"><h3 class="card-title">Expected versus observed</h3><div id="proofEvidence" class="empty">Select a task run to view persisted evidence.</div></article><article class="card"><h3 class="card-title">Verdict and provenance</h3><div id="proofConclusion" class="empty">No verification evidence selected.</div><button id="proofAudit" class="btn ghost" type="button">Open execution history</button></article></div>
+        <article class="card"><div class="card-head"><div><h3 class="card-title">Goal observation history</h3><p class="card-note">Durable resource observations for this project, shown separately from task-run verification.</p></div><label>Goal<select id="proofGoal" class="input" aria-label="ProofLens goal"></select></label></div><p id="proofGoalMessage" class="card-note" role="status">Select a project to load its goals.</p><div id="proofGoalEvidence" class="empty">No goal observation selected.</div><button id="proofGoalMore" class="btn ghost small" type="button" hidden>Load older observations</button></article>
       </div>
       <div class="lab-panel" data-lab-panel="intent" hidden>
         <div class="page-header"><div><h2 class="page-title">IntentCanvas</h2><p class="page-sub">Select a supported first-party target and bind it to an existing typed observer.</p></div></div>

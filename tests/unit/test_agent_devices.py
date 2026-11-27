@@ -58,6 +58,16 @@ class _Fixture(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(tail)
             os.chmod(path, stat.S_IRWXU)
+        codex = os.path.join(self.bin, "codex")
+        with open(codex, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env python3\nimport sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']:\n print('codex-cli 0.167.0-test')\n"
+                "elif args == ['exec', '--help']:\n print('--sandbox read-only --worktree --json')\n"
+                "elif args == ['login', 'status']:\n print('Logged in using ChatGPT')\n"
+            )
+        os.chmod(codex, stat.S_IRWXU)
         original = os.environ.get("PATH", "")
         self.addCleanup(os.environ.__setitem__, "PATH", original)
         os.environ["PATH"] = f"{self.bin}{os.pathsep}{original}"
@@ -148,6 +158,20 @@ class TestEditorListing(_Fixture):
         data = self.call(self.provider(), "device.ide.list")
         self.assertIn("jetbrains", data["known"])
         self.assertNotIn("jetbrains", [item["ide"] for item in data["editors"]])
+
+    def test_codex_cli_is_reported_separately_and_probed_only_when_allowlisted(self) -> None:
+        unverified = self.call(self.provider("code"), "device.ide.list")
+        report = unverified["coding_agents"][0]
+        self.assertEqual(report["agent"], "codex-cli")
+        self.assertEqual(report["state"], "installed_unverified")
+        self.assertFalse(report["version_known"])
+        verified = self.call(self.provider("codex"), "device.ide.list")
+        report = verified["coding_agents"][0]
+        self.assertEqual(report["state"], "probed")
+        self.assertEqual(report["version"], "codex-cli 0.167.0-test")
+        self.assertTrue(report["read_only_sandbox_supported"])
+        self.assertEqual(report["authentication_state"], "authenticated")
+        self.assertFalse(report["model_invocation_performed"])
 
 
 class TestEditorOpening(_Fixture):

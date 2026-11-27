@@ -41,6 +41,7 @@ class _Bins(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         self._make("code", 'print("1.90.2")', "code.log")
+        self._make("cursor", 'print("0.50.0")', "cursor.log")
         self._make("nvim", 'print("NVIM v0.10")', "nvim.log")
         self._patch_path()
 
@@ -98,6 +99,14 @@ class TestDiscovery(_Bins):
         spec = self.discovery.spec("vscode")
         self.assertEqual(spec.ide, "vscode")
         self.assertEqual(spec.label, "Visual Studio Code")
+
+    def test_cursor_is_discovered_and_opened_through_the_registered_adapter(self) -> None:
+        spec = self.discovery.spec("cursor")
+        self.assertEqual(spec.label, "Cursor")
+        opened_spec, binary, argv = self.discovery.open_argv("cursor", "/approved/project")
+        self.assertEqual(opened_spec.ide, "cursor")
+        self.assertEqual(binary, os.path.realpath(os.path.join(self.bin, "cursor")))
+        self.assertEqual(argv, [binary, "/approved/project"])
 
     def test_an_unknown_ide_names_the_alternatives(self) -> None:
         with self.assertRaises(EditorNotFound) as ctx:

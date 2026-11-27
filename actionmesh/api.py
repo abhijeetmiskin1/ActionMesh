@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import os
 import re
 import sqlite3
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -1099,6 +1101,8 @@ def create_app(
                 # operator names their laptop something else. Empty on a control plane
                 # with no agent attached, which is an honest "I do not know".
                 "local_device_id": _voiceos_local_device_id(),
+                "profile_id": os.environ.get("ACTIONMESH_PROFILE_ID", ""),
+                "profile_dir": os.path.realpath(os.environ.get("ACTIONMESH_PROFILE_DIR", "")),
             },
         )
 
@@ -2636,6 +2640,698 @@ def create_app(
             "error": step.error,
         }
 
+    @app.get("/api/v1/projects/{project_id}/tasks")
+    async def project_tasks_list(request: Request, project_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        project = project_goal_store.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="project not found")
+        tasks = project_goal_store.list_tasks(project_id)
+        root = project["root"].strip("/")
+        for task in tasks:
+            stored = task["working_directory"]
+            task["project_working_directory"] = (
+                stored[len(root):].lstrip("/") or "." if root and (stored == root or stored.startswith(root + "/"))
+                else stored
+            )
+        return {"tasks":tasks}
+
+    @app.get("/api/v1/projects/{project_id}/tasks/{task_id}")
+    async def project_task_get(request: Request, project_id: str, task_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        task = project_goal_store.get_task(task_id)
+        if task is None or task["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task not found")
+        project = project_goal_store.get_project(project_id)
+        if project is not None:
+            root = project["root"].strip("/")
+            stored = task["working_directory"]
+            task["project_working_directory"] = (
+                stored[len(root):].lstrip("/") or "." if root and (stored == root or stored.startswith(root + "/"))
+                else stored
+            )
+        return {"task":task,"revision":project_goal_store.get_task_revision(task_id, task["revision"])}
+
+    @app.get("/api/v1/projects/{project_id}/tasks/{task_id}/revisions")
+    async def project_task_revisions(request: Request, project_id: str, task_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        task = project_goal_store.get_task(task_id)
+        if task is None or task["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task not found")
+        return {"revisions":project_goal_store.list_task_revisions(task_id)}
+
+    @app.post("/api/v1/projects/{project_id}/tasks")
+    async def project_tasks_create(request: Request, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        _projects_local(request)
+        project = project_goal_store.get_project(project_id)
+        if project is None or project["archived_at"] is not None:
+            raise HTTPException(status_code=404, detail="project not found")
+        allowed = {"name", "category", "command", "arguments", "working_directory", "timeout_seconds",
+                   "output_limit", "expected_exit_code", "artifact_path", "expected_sha256", "service_id"}
+        if set(payload) - allowed or not {"name", "category", "command"}.issubset(payload):
+            raise HTTPException(status_code=422, detail="invalid registered task fields")
+        name, category, command = payload["name"], payload["category"], payload["command"]
+        args = payload.get("arguments", [])
+        workdir = payload.get("working_directory", ".")
+        timeout = payload.get("timeout_seconds", 120)
+        output_limit = payload.get("output_limit", 65536)
+        expected = payload.get("expected_exit_code", 0)
+        artifact = payload.get("artifact_path", "")
+        expected_sha256 = payload.get("expected_sha256", "")
+        service_id = payload.get("service_id", "")
+        if not isinstance(name, str) or not name.strip() or len(name) > 80:
+            raise HTTPException(status_code=422, detail="name must be 1..80 characters")
+        if category not in {"build", "test", "lint", "type_check", "validation", "inspection"}:
+            raise HTTPException(status_code=422, detail="unsupported task category")
+        if not isinstance(command, str) or not command.strip() or not isinstance(args, list) or len(args) > 64 \
+                or any(not isinstance(arg, str) or len(arg) > 4096 for arg in args):
+            raise HTTPException(status_code=422, detail="command and structured string arguments are required")
+        if not isinstance(workdir, str) or workdir.startswith("/") or ".." in Path(workdir).parts:
+            raise HTTPException(status_code=422, detail="working directory must stay inside project")
+        if type(timeout) is not int or not 1 <= timeout <= 900 or type(output_limit) is not int or not 1024 <= output_limit <= 65536:
+            raise HTTPException(status_code=422, detail="timeout/output bounds are invalid")
+        if (type(expected) is not int or not isinstance(artifact, str) or not isinstance(expected_sha256, str)
+                or not isinstance(service_id, str)):
+            raise HTTPException(status_code=422, detail="verification configuration is invalid")
+        if artifact and (artifact.startswith("/") or ".." in Path(artifact).parts or "\x00" in artifact):
+            raise HTTPException(status_code=422, detail="artifact path must stay inside the project")
+        if expected_sha256 and (len(expected_sha256) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in expected_sha256)
+                                or not artifact):
+            raise HTTPException(status_code=422, detail="expected SHA-256 must be 64 hex characters and have an artifact path")
+        if service_id:
+            service = project_goal_store.get_service(service_id)
+            if service is None or service["project_id"] != project_id:
+                raise HTTPException(status_code=422, detail="verification service must be registered to this project")
+        provider = next((p for p in getattr(app.state.engine, "providers", ()) if isinstance(p, LaptopProvider)), None)
+        if provider is None or provider.command_policy is None:
+            raise HTTPException(status_code=409, detail="shell capability is disabled or command policy unavailable")
+        relative = "/".join(part for part in (project["root"], workdir) if part and part != ".")
+        try:
+            target = _parallel_workspace().resolve(relative or ".", must_exist=True)
+            if not os.path.isdir(target.absolute):
+                raise ValueError("not directory")
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="working directory unavailable inside project") from exc
+        if provider.command_policy.evaluate(command, args, working_directory=target.absolute).refused:
+            raise HTTPException(status_code=422, detail="command refused by configured laptop allowlist")
+        try:
+            task = project_goal_store.register_task(project_id=project_id,name=name.strip(),category=category,
+                command=command.strip(),arguments=args,working_directory=relative,timeout_seconds=timeout,
+                output_limit=output_limit,expected_exit_code=expected,artifact_path=artifact,
+                expected_sha256=expected_sha256.lower(),service_id=service_id,actor_id="voiceos-local")
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="task name already exists for this project") from exc
+        return task
+
+    @app.put("/api/v1/projects/{project_id}/tasks/{task_id}")
+    async def project_task_update(request: Request, project_id: str, task_id: str,
+                                  payload: dict[str, Any]) -> dict[str, Any]:
+        _projects_local(request)
+        project, current = project_goal_store.get_project(project_id), project_goal_store.get_task(task_id)
+        if project is None or project["archived_at"] is not None:
+            raise HTTPException(status_code=404, detail="project not found")
+        if current is None or current["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task not found")
+        if not current["enabled"]:
+            raise HTTPException(status_code=409, detail="disabled task cannot be edited; re-enable it first")
+        if type(payload.get("revision")) is not int or payload["revision"] != current["revision"]:
+            raise HTTPException(status_code=409, detail="task revision is stale; refresh before editing")
+        editable = {"name", "category", "command", "arguments", "working_directory", "timeout_seconds",
+                    "output_limit", "expected_exit_code", "artifact_path", "expected_sha256", "service_id"}
+        if set(payload) - (editable | {"revision"}):
+            raise HTTPException(status_code=422, detail="unknown task fields")
+        stored_workdir = current["working_directory"]
+        project_root = project["root"].strip("/")
+        project_workdir = (
+            stored_workdir[len(project_root):].lstrip("/") or "."
+            if project_root and (stored_workdir == project_root or stored_workdir.startswith(project_root + "/"))
+            else stored_workdir
+        )
+        definition = {key:current[key] for key in editable}
+        definition["working_directory"] = project_workdir
+        definition.update({key:value for key,value in payload.items() if key in editable})
+        name, category, command = definition["name"], definition["category"], definition["command"]
+        args, workdir = definition["arguments"], definition["working_directory"]
+        if not isinstance(name, str) or not name.strip() or len(name) > 80:
+            raise HTTPException(status_code=422, detail="name must be 1..80 characters")
+        if category not in {"build", "test", "lint", "type_check", "validation", "inspection"}:
+            raise HTTPException(status_code=422, detail="unsupported task category")
+        if not isinstance(command, str) or not command.strip() or not isinstance(args, list) or len(args) > 64 \
+                or any(not isinstance(arg, str) or len(arg) > 4096 for arg in args):
+            raise HTTPException(status_code=422, detail="command and structured string arguments are required")
+        if not isinstance(workdir, str) or workdir.startswith("/") or ".." in Path(workdir).parts:
+            raise HTTPException(status_code=422, detail="working directory must stay inside project")
+        if (type(definition["timeout_seconds"]) is not int or not 1 <= definition["timeout_seconds"] <= 900
+                or type(definition["output_limit"]) is not int or not 1024 <= definition["output_limit"] <= 65536
+                or type(definition["expected_exit_code"]) is not int):
+            raise HTTPException(status_code=422, detail="timeout/output/exit settings are invalid")
+        artifact, expected_sha, service_id = definition["artifact_path"], definition["expected_sha256"], definition["service_id"]
+        if not isinstance(artifact, str) or (artifact and (artifact.startswith("/") or ".." in Path(artifact).parts or "\x00" in artifact)):
+            raise HTTPException(status_code=422, detail="artifact path must stay inside project")
+        if not isinstance(expected_sha, str) or (expected_sha and
+                (len(expected_sha) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in expected_sha) or not artifact)):
+            raise HTTPException(status_code=422, detail="expected SHA-256 is invalid")
+        if not isinstance(service_id, str):
+            raise HTTPException(status_code=422, detail="service_id must be a registered service identifier")
+        if service_id:
+            service = project_goal_store.get_service(service_id)
+            if service is None or service["project_id"] != project_id:
+                raise HTTPException(status_code=422, detail="verification service must be registered to this project")
+        relative = "/".join(part for part in (project["root"], workdir) if part and part != ".")
+        try:
+            target = _parallel_workspace().resolve(relative or ".", must_exist=True)
+            if not os.path.isdir(target.absolute):
+                raise ValueError("not a directory")
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="working directory unavailable inside project") from exc
+        provider = next((p for p in getattr(app.state.engine, "providers", ()) if isinstance(p, LaptopProvider)), None)
+        if provider is None or provider.command_policy is None:
+            raise HTTPException(status_code=409, detail="configured laptop command policy is unavailable")
+        if provider.command_policy.evaluate(command, args, working_directory=target.absolute).refused:
+            raise HTTPException(status_code=422, detail="command refused by configured laptop allowlist")
+        definition.update({"name":name.strip(),"command":command.strip(),"working_directory":relative,
+                           "expected_sha256":expected_sha.lower()})
+        try:
+            updated = project_goal_store.update_task(task_id, expected_revision=current["revision"],
+                definition=definition, actor_id="voiceos-local")
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="task name already exists for this project") from exc
+        if updated is None:
+            raise HTTPException(status_code=409, detail="task changed during edit; refresh before retrying")
+        return updated
+
+    @app.patch("/api/v1/projects/{project_id}/tasks/{task_id}/enabled")
+    async def project_task_enabled(request: Request, project_id: str, task_id: str,
+                                  payload: dict[str, Any]) -> dict[str, Any]:
+        _projects_local(request)
+        task = project_goal_store.get_task(task_id)
+        if task is None or task["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task not found")
+        if set(payload) != {"revision", "enabled"} or type(payload.get("revision")) is not int \
+                or type(payload.get("enabled")) is not bool:
+            raise HTTPException(status_code=422, detail="provide current revision and enabled boolean")
+        updated = project_goal_store.set_task_enabled(task_id, enabled=payload["enabled"],
+            expected_revision=payload["revision"], actor_id="voiceos-local")
+        if updated is None:
+            raise HTTPException(status_code=409, detail="task revision is stale")
+        return updated
+
+    @app.delete("/api/v1/projects/{project_id}/tasks/{task_id}")
+    async def project_task_disable(request: Request, project_id: str, task_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        task = project_goal_store.get_task(task_id)
+        if task is None or task["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task not found")
+        task = project_goal_store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        updated = project_goal_store.set_task_enabled(task_id, enabled=False,
+            expected_revision=task["revision"], actor_id="voiceos-local")
+        if updated is None:
+            raise HTTPException(status_code=409, detail="task revision changed; refresh before disabling")
+        return updated
+
+    @app.post("/api/v1/projects/{project_id}/tasks/{task_id}/run")
+    async def project_task_run(request: Request, project_id: str, task_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        project, task = project_goal_store.get_project(project_id), project_goal_store.get_task(task_id)
+        if project is None or task is None or task["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="project task not found")
+        if not task["enabled"]:
+            raise HTTPException(status_code=409, detail="task is disabled")
+        provider = next((p for p in getattr(app.state.engine, "providers", ()) if isinstance(p, LaptopProvider)), None)
+        if provider is None or provider.command_policy is None:
+            raise HTTPException(status_code=409, detail="the configured laptop command policy is unavailable")
+        if project["archived_at"] is not None:
+            raise HTTPException(status_code=409, detail="project is archived")
+        workspace = _parallel_workspace()
+        try:
+            resolved = workspace.resolve(task["working_directory"], must_exist=True)
+            if not os.path.isdir(resolved.absolute):
+                raise ValueError("working directory is not a directory")
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail="registered working directory is no longer available inside the approved workspace") from exc
+        decision = provider.command_policy.evaluate(task["command"], task["arguments"], working_directory=resolved.absolute)
+        if decision.refused:
+            raise HTTPException(status_code=409, detail="registered executable or arguments are no longer allowed by current policy")
+        device_id = _voiceos_local_device_id()
+        if not device_id:
+            raise HTTPException(status_code=409, detail="laptop agent unavailable")
+        probe = GoalState(contract=GoalContract(description=f"Run registered task {task['name'][:80]}"), device_id=device_id)
+        started = datetime.now(UTC).isoformat()
+        step = await continuum.run_action(probe,"device.terminal.execute",{
+            "command":task["command"],"arguments":task["arguments"],"working_directory":task["working_directory"],
+            "timeout_s":task["timeout_seconds"],"env":{},
+        })
+        exit_code = step.observed.get("exit_code") if isinstance(step.observed,dict) else None
+        terminal = step.settled
+        verified = step.state == "succeeded" and step.verified is True and exit_code == task["expected_exit_code"]
+        output_events = app.state.engine.events.transient(step.execution_id) if step.execution_id else []
+        context = continuum.context()
+        actor_id = context.actor.id if context.actor is not None else ""
+        output_available = any(
+            event.event_type == OUTPUT_EVENT_TYPE and event.actor == actor_id
+            for event in output_events
+        )
+        output_bytes = step.observed.get("output_bytes") if isinstance(step.observed, dict) else None
+        output_truncated = step.observed.get("output_truncated", False) if isinstance(step.observed, dict) else False
+        auth_state = "AWAITING_APPROVAL" if step.state == "awaiting_approval" else (
+            "DENIED" if step.state == "denied" else "AUTHORIZED" if step.execution_id else "NOT_AUTHORIZED"
+        )
+        run = project_goal_store.record_task_run(task_id=task_id,project_id=project_id,execution_id=step.execution_id,
+            state=step.state,exit_code=exit_code,stdout="",stderr="",output_digest="",
+            truncated=output_truncated is True,
+            verification="VERIFIED" if verified else "FAILED" if terminal and step.state == "succeeded" else "PENDING" if not terminal else "UNVERIFIED",started_at=started,
+            finished_at=datetime.now(UTC).isoformat() if terminal else None,error=step.error,
+            task_revision=task["revision"],actor_id=actor_id,authorization=auth_state,
+            output_status="AVAILABLE_TRANSIENT" if output_available else
+                "UNAVAILABLE_AFTER_RETENTION" if terminal and isinstance(output_bytes, int) and output_bytes > 0 else
+                "NO_OUTPUT_CAPTURED" if terminal and output_bytes == 0 else "NOT_COMPLETED",
+            verification_detail={"expected_exit_code":task["expected_exit_code"],"observed_exit_code":exit_code,
+                                 "execution_verified":step.verified})
+        return {"project_id":project_id,"task_id":task_id,"execution_id":step.execution_id,
+                "state":step.state,"exit_code":exit_code,"verification":run["verification"],"run_id":run["run_id"],
+                "authorization":auth_state,"output_status":run["output_status"],"error":step.error}
+
+    @app.post("/voiceos/project-command")
+    async def voiceos_project_command(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a small typed project command, then require explicit confirmation to run."""
+        _projects_local(request)
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 300:
+            raise HTTPException(status_code=422, detail="text must be 1..300 characters")
+        request_text = " ".join(text.casefold().strip().rstrip(".!? ").split())
+        commands = {
+            "run my configured tests": "test", "run configured tests": "test",
+            "run my tests": "test", "run tests": "test", "test my project": "test",
+            "build my project": "build", "build this project": "build", "build project": "build",
+            "run lint": "lint", "lint my project": "lint", "run my lint task": "lint",
+            "run type check": "type_check", "run type checking": "type_check",
+        }
+        category = commands.get(request_text)
+        if category is None:
+            raise HTTPException(status_code=422, detail="unsupported project command; use a listed typed command")
+        project = project_goal_store.selected_project()
+        if project is None:
+            return {"state":"CONFIGURATION_REQUIRED","detail":"Select a registered project first."}
+        project_id = str(project["project_id"])
+        if payload.get("confirm") is not True:
+            tasks = [task for task in project_goal_store.list_tasks(project_id) if task["category"] == category]
+            enabled = [task for task in tasks if task["enabled"]]
+            if not enabled:
+                return {"state":"CONFIGURATION_REQUIRED","project_id":project_id,
+                        "detail":f"No enabled {category.replace('_', ' ')} task is registered for {project['name']}."}
+            if len(enabled) > 1:
+                return {"state":"DISAMBIGUATION_REQUIRED","project_id":project_id,
+                        "tasks":[{"task_id":task["task_id"],"name":task["name"],"revision":task["revision"]}
+                                 for task in enabled],
+                        "detail":"More than one task matches. Select one before running."}
+            task = enabled[0]
+            revision = project_goal_store.get_task_revision(task["task_id"], task["revision"])
+            return {"state":"PREVIEW","project_id":project_id,"project_name":project["name"],
+                    "task_id":task["task_id"],"task_name":task["name"],"task_revision":task["revision"],
+                    "category":task["category"],"command":task["command"],"arguments":task["arguments"],
+                    "working_directory":task["working_directory"],"timeout_seconds":task["timeout_seconds"],
+                    "expected_exit_code":task["expected_exit_code"],"required_authority":"current ActionMesh policy and per-action approval",
+                    "immutable_revision_available":revision is not None,
+                    "detail":"Review this registered task. Confirming submits it through ActionMesh policy; this preview itself runs nothing."}
+
+        task_id, revision = payload.get("task_id"), payload.get("task_revision")
+        idempotency_key = payload.get("idempotency_key")
+        if not isinstance(task_id, str) or type(revision) is not int:
+            raise HTTPException(status_code=422, detail="confirm requires the previewed task_id and task_revision")
+        if not isinstance(idempotency_key, str) or not 16 <= len(idempotency_key) <= 128:
+            raise HTTPException(status_code=422, detail="confirm requires an idempotency_key")
+        selected_task = project_goal_store.get_task(task_id)
+        if selected_task is None or selected_task["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="the selected project does not own this task")
+        if selected_task["revision"] != revision or not selected_task["enabled"]:
+            raise HTTPException(status_code=409, detail="task changed or was disabled after preview; preview it again")
+        prior = project_goal_store.get_project_workflow_by_key(idempotency_key)
+        if prior is not None:
+            if prior["project_id"] != project_id or prior["task_id"] != task_id or prior["task_revision"] != revision:
+                raise HTTPException(status_code=409, detail="idempotency key already belongs to another request")
+            return {"workflow":prior,"replayed":True}
+        try:
+            workflow = project_goal_store.create_project_workflow(
+                project_id=project_id, actor_id="voiceos-local", request=text,
+                task_id=task_id, task_revision=revision, run_id="", execution_id="",
+                idempotency_key=idempotency_key, state="READY", detail="Task preview confirmed; submitting to ActionMesh.",
+            )
+        except sqlite3.IntegrityError:
+            prior = project_goal_store.get_project_workflow_by_key(idempotency_key)
+            if prior is None:
+                raise HTTPException(status_code=409, detail="workflow request conflicted; inspect project history") from None
+            return {"workflow":prior,"replayed":True}
+        try:
+            result = await project_task_run(request, project_id, task_id)
+        except HTTPException as exc:
+            project_goal_store.update_project_workflow(workflow["workflow_id"], state="FAILED",
+                detail=f"Task submission was refused: {exc.detail}")
+            raise
+        state = "AWAITING_APPROVAL" if result["state"] == "awaiting_approval" else (
+            "COMPLETED" if result["state"] == "succeeded" and result["verification"] == "VERIFIED" else
+            "FAILED" if result["state"] in {"denied", "failed"} or result["verification"] == "FAILED" else
+            "VERIFYING" if result["state"] == "succeeded" else "UNKNOWN"
+        )
+        updated_workflow = project_goal_store.update_project_workflow(workflow["workflow_id"], state=state,
+            detail=f"Task execution {result['state']}; verification {result['verification']}.",
+            run_id=result["run_id"], execution_id=result["execution_id"] or "")
+        if updated_workflow is None:
+            raise HTTPException(status_code=500, detail="workflow record disappeared during task execution")
+        return {"workflow":updated_workflow,"task_result":result,"replayed":False}
+
+    @app.get("/voiceos/project-workflows/{workflow_id}")
+    async def voiceos_project_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        workflow = project_goal_store.get_project_workflow(workflow_id)
+        if workflow is None:
+            raise HTTPException(status_code=404, detail="workflow not found")
+        if workflow["run_id"]:
+            run = project_goal_store.task_run(workflow["run_id"])
+            if run is not None:
+                record = app.state.engine.record(workflow["execution_id"])
+                actual = record.state.value if record is not None else "unknown"
+                state = workflow["state"]
+                if actual in {"awaiting_approval", "pending_approval"}:
+                    state = "AWAITING_APPROVAL"
+                elif actual in {"cancelled", "canceled"}:
+                    state = "CANCELLED"
+                elif actual == "interrupted":
+                    state = "INTERRUPTED"
+                elif actual in {"failed", "denied"}:
+                    state = "FAILED"
+                elif actual in {"success", "succeeded"}:
+                    state = "COMPLETED" if run["verification"] == "VERIFIED" else (
+                        "FAILED" if run["verification"] == "FAILED" else "VERIFYING")
+                elif actual == "unknown":
+                    state = "UNKNOWN"
+                workflow = project_goal_store.update_project_workflow(workflow_id, state=state,
+                    detail=f"Reconciled from authoritative execution state {actual}; verification {run['verification']}.",
+                    execution_id=workflow["execution_id"])
+        return {"workflow":workflow}
+
+    @app.get("/api/v1/projects/{project_id}/workflows")
+    async def project_workflows_list(request: Request, project_id: str,
+                                     limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        _projects_local(request)
+        project = project_goal_store.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="project not found")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(status_code=400, detail="limit must be 1..100 and offset non-negative")
+        return {"workflows":project_goal_store.list_project_workflows(project_id, limit=limit, offset=offset),
+                "limit":limit,"offset":offset}
+
+    @app.get("/api/v1/projects/{project_id}/task-runs")
+    async def project_task_runs(request: Request, project_id: str, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        _projects_local(request)
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(status_code=422, detail="invalid pagination")
+        if project_goal_store.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="project not found")
+        runs = project_goal_store.list_task_runs(project_id, limit=limit, offset=offset)
+        engine = app.state.engine
+        for run in runs:
+            record = engine.record(run["execution_id"])
+            if record is None:
+                continue
+            actual = record.state.value
+            state_map = {"success":"succeeded", "waiting_permission":"awaiting_approval", "failed":"failed",
+                         "denied":"denied", "timeout":"failed", "partially_completed":"interrupted",
+                         "cancelled":"cancelled", "interrupted":"interrupted", "executing":"running"}
+            state = state_map.get(actual, run["state"])
+            settled = state in {"succeeded", "failed", "denied", "cancelled", "interrupted", "succeeded_unverified"}
+            exit_code = run.get("exit_code")
+            execution_verified = False
+            output_bytes: int | None = None
+            output_truncated = False
+            for node in record.results.values():
+                safe_result = node.get("result") if isinstance(node, dict) else None
+                if isinstance(safe_result, dict):
+                    if exit_code is None and type(safe_result.get("exit_code")) is int:
+                        exit_code = safe_result["exit_code"]
+                    if type(safe_result.get("output_bytes")) is int:
+                        output_bytes = safe_result["output_bytes"]
+                    output_truncated = output_truncated or safe_result.get("output_truncated") is True
+                if isinstance(node, dict) and node.get("verified") is True:
+                    execution_verified = True
+            revision_record = project_goal_store.get_task_revision(run["task_id"], run["task_revision"])
+            task_definition = revision_record["definition"] if revision_record else None
+            expected = task_definition["expected_exit_code"] if task_definition else None
+            prior_verification = run.get("verification_detail", {})
+            prior_checks = prior_verification.get("checks") if isinstance(prior_verification, dict) else None
+            if isinstance(prior_checks, dict):
+                verification = run["verification"]
+            elif state == "succeeded" and task_definition and (
+                task_definition["artifact_path"] or task_definition["service_id"]
+            ):
+                # Exit status cannot establish an artifact or service condition. Keep
+                # these runs explicitly unverified until the registered observer runs.
+                verification = "UNVERIFIED" if settled else "PENDING"
+            else:
+                verification = "VERIFIED" if state == "succeeded" and exit_code == expected and execution_verified else (
+                    "FAILED" if settled and state == "succeeded" and exit_code != expected else "UNVERIFIED" if settled else "PENDING")
+            transient = engine.events.transient(run["execution_id"])
+            has_output = any(event.event_type == OUTPUT_EVENT_TYPE and event.actor == run["actor_id"] for event in transient)
+            output_status = run["output_status"]
+            if output_bytes == 0:
+                output_status = "NO_OUTPUT_CAPTURED"
+            elif output_bytes is not None and output_bytes > 0:
+                output_status = "AVAILABLE_TRANSIENT" if has_output else "UNAVAILABLE_AFTER_RETENTION"
+            updated = project_goal_store.update_task_run(run["execution_id"], state=state, exit_code=exit_code,
+                finished_at=run.get("finished_at") or (datetime.now(UTC).isoformat() if settled else None),
+                error=record.error or run.get("error", ""),
+                authorization="AUTHORIZED" if state not in {"awaiting_approval", "denied"} else state.upper(),
+                verification=verification,
+                verification_detail={**(prior_verification if isinstance(prior_verification,dict) else {}),
+                                     "expected_exit_code":expected,"observed_exit_code":exit_code,
+                                     "execution_verified":execution_verified,"authoritative_execution_state":actual,
+                                     "output_bytes":output_bytes,"output_truncated":output_truncated},
+                output_status=output_status,truncated=output_truncated)
+            if updated:
+                run.update(updated)
+        return {"runs": runs}
+
+    @app.get("/api/v1/projects/{project_id}/task-runs/{run_id}/output")
+    async def project_task_run_output(request: Request, project_id: str, run_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        run = project_goal_store.task_run(run_id)
+        if run is None or run["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task run not found")
+        context = continuum.context()
+        actor_id = context.actor.id if context.actor is not None else ""
+        if not actor_id or actor_id != run["actor_id"]:
+            raise HTTPException(status_code=403, detail="task output belongs to a different operator")
+        revision_record = project_goal_store.get_task_revision(run["task_id"], run["task_revision"])
+        task_definition = revision_record["definition"] if revision_record else None
+        capture_limit = min(65536, task_definition["output_limit"]) if task_definition else 65536
+        events = app.state.engine.events.transient(run["execution_id"])
+        chunks: dict[str, list[str]] = {"stdout": [], "stderr": []}
+        total = 0
+        truncated = False
+        for event in events:
+            if event.event_type != OUTPUT_EVENT_TYPE or event.actor != actor_id:
+                continue
+            stream = event.payload.get("stream")
+            chunk = event.payload.get("chunk")
+            if stream not in chunks or not isinstance(chunk, str):
+                continue
+            remaining = capture_limit - total
+            if remaining <= 0:
+                truncated = True
+                break
+            encoded = chunk.encode("utf-8")
+            if len(encoded) > remaining:
+                chunk = encoded[:remaining].decode("utf-8", errors="ignore")
+                truncated = True
+            chunks[stream].append(chunk)
+            total += len(chunk.encode("utf-8"))
+            truncated = truncated or bool(event.payload.get("truncated"))
+        if not events and run["output_status"] == "NO_OUTPUT_CAPTURED":
+            status = "NO_OUTPUT"
+        elif not events:
+            status = "UNAVAILABLE_AFTER_RESTART_OR_RETENTION"
+        else:
+            status = "AVAILABLE_TRANSIENT"
+        stdout, stderr = "".join(chunks["stdout"]), "".join(chunks["stderr"])
+        digest = hashlib.sha256((stdout + "\0" + stderr).encode("utf-8")).hexdigest() if events else ""
+        if events:
+            project_goal_store.update_task_run(run["execution_id"], state=run["state"], exit_code=run["exit_code"],
+                finished_at=run["finished_at"], error=run["error"], authorization=run["authorization"],
+                verification=run["verification"], verification_detail=run["verification_detail"],
+                output_digest=digest, output_status=status, truncated=truncated)
+        return {"run_id":run_id,"execution_id":run["execution_id"],"status":status,
+                "stdout":stdout,"stderr":stderr,"digest":digest,"truncated":truncated}
+
+    @app.post("/api/v1/projects/{project_id}/task-runs/{run_id}/verify")
+    async def project_task_run_verify(request: Request, project_id: str, run_id: str) -> dict[str, Any]:
+        _projects_local(request)
+        run = project_goal_store.task_run(run_id)
+        if run is None or run["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task run not found")
+        revision_record = project_goal_store.get_task_revision(run["task_id"], run["task_revision"])
+        task = revision_record["definition"] if revision_record else None
+        if task is None:
+            raise HTTPException(status_code=409, detail="immutable task revision is unavailable")
+        record = app.state.engine.record(run["execution_id"])
+        if record is None or record.state.value not in {"success", "failed", "cancelled", "interrupted"}:
+            raise HTTPException(status_code=409, detail="task execution is not in a verifiable terminal state")
+        execution_verified = any(
+            isinstance(node, dict) and node.get("verified") is True for node in record.results.values()
+        )
+        details: dict[str, Any] = {"expected_exit_code":task["expected_exit_code"],
+                                   "observed_exit_code":run["exit_code"],"execution_verified":execution_verified,
+                                   "artifact_path":task["artifact_path"],"service_id":task["service_id"]}
+        check_results: dict[str, bool | None] = {
+            "exit_code": run["exit_code"] == task["expected_exit_code"] if execution_verified and run["exit_code"] is not None else None,
+        }
+        verification_execution = ""
+        verification_unavailable = False
+        if task["artifact_path"]:
+            project = project_goal_store.get_project(project_id)
+            if project is None or project["archived_at"] is not None:
+                raise HTTPException(status_code=404, detail="project not found")
+            target = "/".join(part for part in (project["root"], task["artifact_path"]) if part and part != ".")
+            device_id = _voiceos_local_device_id()
+            if not device_id:
+                raise HTTPException(status_code=409, detail="laptop agent unavailable")
+            observer = GoalState(contract=GoalContract(description=f"Verify task artifact {task['name'][:80]}"), device_id=device_id)
+            hash_expected = task["expected_sha256"]
+            observed = await continuum.run_action(observer,
+                "device.files.hash" if hash_expected else "device.files.info", {"path":target})
+            verification_execution = observed.execution_id
+            exists = observed.observed.get("exists") if isinstance(observed.observed, dict) else None
+            actual_hash = observed.observed.get("sha256") if isinstance(observed.observed, dict) else None
+            check_results["artifact"] = (
+                (actual_hash == hash_expected if hash_expected else exists is True)
+                if observed.verified is True else None
+            )
+            details.update({"artifact_exists":exists,"expected_sha256":hash_expected,
+                            "observed_sha256":actual_hash,"artifact_observation_verified":observed.verified,
+                            "artifact_observation_execution_id":verification_execution})
+        if task["service_id"]:
+            service = project_goal_store.get_service(task["service_id"])
+            if service is None or service["project_id"] != project_id:
+                raise HTTPException(status_code=409, detail="registered verification service is no longer available to this project")
+            device_id = _voiceos_local_device_id()
+            if not device_id:
+                raise HTTPException(status_code=409, detail="laptop agent unavailable for service verification")
+            observer = GoalState(contract=GoalContract(description=f"Verify service health for {task['name'][:80]}"), device_id=device_id)
+            observed = await continuum.run_action(observer, "device.server.status", {
+                "name":service["name"], "health_path":service["health_path"],
+                "expected_status":service["expected_status"], "service_id":service["service_id"],
+            })
+            verification_execution = observed.execution_id
+            observed_at = datetime.now(UTC).isoformat()
+            entries = observed.observed.get("servers", []) if isinstance(observed.observed, dict) else []
+            entry = next((row for row in entries if isinstance(row, dict) and row.get("label") == service["name"]), None)
+            healthy = entry.get("http_healthy") if entry else None
+            process_state = entry.get("process_state", entry.get("state", "unknown")) if entry else "unknown"
+            process_id = entry.get("process_id", "") if entry else ""
+            process_pid = entry.get("pid") if entry else None
+            identity_verified = (
+                observed.verified is True and process_state == "running"
+                and isinstance(process_id, str) and bool(process_id)
+                and isinstance(process_pid, int) and not isinstance(process_pid, bool)
+            )
+            if identity_verified:
+                check_results["process_running"] = True
+            elif process_state in {"stopped", "exited", "terminated"} and process_id:
+                check_results["process_running"] = False
+            else:
+                check_results["process_running"] = None
+            http_state = entry.get("http_state", "UNKNOWN") if entry else "UNKNOWN"
+            if observed.state in {"denied", "failed", "interrupted", "cancelled"} or not observed.verified or http_state in {"TIMEOUT", "UNKNOWN"}:
+                check_results["service_health"] = None
+                verification_unavailable = verification_unavailable or observed.state in {"denied", "failed", "interrupted", "cancelled"} or http_state == "TIMEOUT"
+            else:
+                check_results["service_health"] = healthy is True if healthy is not None else None
+            details.update({"service_id":service["service_id"],"service_expected_status":service["expected_status"],
+                "service_observed_status":entry.get("http_status") if entry else None,
+                "service_health":healthy,"service_observer_verified":observed.verified,
+                "service_observed_at":observed_at,"service_process_observed_at":observed_at,
+                "service_execution_id":verification_execution,"service_state":http_state,
+                "service_process_state":process_state,"service_process_id":process_id,
+                "service_process_pid":process_pid,"service_process_identity_verified":identity_verified,
+                "service_http_error":entry.get("http_error") if entry else "service_not_registered",
+                "service_http_elapsed_ms":entry.get("http_elapsed_ms") if entry else None,
+                "service_observer_execution_state":observed.state})
+        failed = record.state.value != "success"
+        contradicted = any(value is False for value in check_results.values())
+        insufficient = any(value is None for value in check_results.values())
+        verdict = "FAILED" if failed else "CONTRADICTED" if contradicted else (
+            "UNAVAILABLE" if verification_unavailable else
+            "INSUFFICIENT_EVIDENCE" if insufficient else "VERIFIED"
+        )
+        details["checks"] = check_results
+        updated = project_goal_store.update_task_run(run["execution_id"], state=run["state"], exit_code=run["exit_code"],
+            finished_at=run["finished_at"], error=run["error"], authorization=run["authorization"],
+            verification=verdict, verification_detail=details)
+        collected_at = datetime.now(UTC)
+        source_refs = [run["execution_id"]]
+        provenance_sources = [{"type":"actionmesh.execution", "identity":"ExecutionEngine", "reference":run["execution_id"]}]
+        if details.get("artifact_observation_execution_id"):
+            source_refs.append(details["artifact_observation_execution_id"])
+            provenance_sources.append({"type":"filesystem.sha256" if task["expected_sha256"] else "filesystem.metadata",
+                "identity":"device.files.hash" if task["expected_sha256"] else "device.files.info",
+                "reference":details["artifact_observation_execution_id"],"independent_from":"ActionMesh execution"})
+        if details.get("service_execution_id"):
+            source_refs.append(details["service_execution_id"])
+            provenance_sources.append({"type":"http.readiness", "identity":"device.server.status",
+                "reference":details["service_execution_id"],"shares_adapter":"managed-service observer"})
+            provenance_sources.append({"type":"os.process", "identity":"device.server.status managed-process registry",
+                "reference":details["service_execution_id"],"shares_adapter":"same execution and provider as HTTP readiness"})
+        correlation_id = request.headers.get("x-correlation-id", "")[:120] or uuid.uuid4().hex
+        observed_at = details.get("service_observed_at") or collected_at.isoformat()
+        evidence = project_goal_store.record_verification_evidence(
+            project_id=project_id, task_id=run["task_id"], run_id=run_id, workflow_id="",
+            execution_id=run["execution_id"], actor_id=run["actor_id"],
+            observer_type="project-task-verifier", observer_identity="ActionMesh registered verification adapters",
+            observed_at=observed_at, collected_at=collected_at.isoformat(),
+            fresh_until=(collected_at + timedelta(seconds=60)).isoformat(),
+            expected={"task_revision":run["task_revision"], "exit_code":task["expected_exit_code"],
+                "artifact_path":task["artifact_path"], "sha256":task["expected_sha256"], "service_id":task["service_id"]},
+            observed={"execution_state":record.state.value, "exit_code":run["exit_code"], "checks":check_results,
+                "artifact_exists":details.get("artifact_exists"), "expected_sha256":details.get("expected_sha256"),
+                "observed_sha256":details.get("observed_sha256"), "service_health":details.get("service_health"),
+                "service_http_status":details.get("service_observed_status")},
+            verdict=verdict, source_ref=",".join(source_refs), error_category="" if verdict in {"VERIFIED","CONTRADICTED"} else verdict,
+            content_digest=hashlib.sha256(json.dumps(details,sort_keys=True).encode("utf-8")).hexdigest(),
+            provenance={"sources":provenance_sources,"same_source_groups":["service process and HTTP readings share managed-service observer"]
+                if details.get("service_id") else [], "raw_content_stored":False}, correlation_id=correlation_id,
+        )
+        return {"run":updated,"verification_execution_id":verification_execution,"verdict":verdict,
+                "evidence":details,"proof_evidence":evidence}
+
+    @app.get("/api/v1/projects/{project_id}/task-runs/{run_id}/evidence")
+    async def project_task_run_evidence(
+        request: Request, project_id: str, run_id: str, limit: int = 50, offset: int = 0,
+        verdict: str | None = None, observer_type: str | None = None,
+        since: str | None = None, until: str | None = None,
+    ) -> dict[str, Any]:
+        _projects_local(request)
+        run = project_goal_store.task_run(run_id)
+        if run is None or run["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="task run not found")
+        context = continuum.context()
+        actor_id = context.actor.id if context.actor is not None else ""
+        if actor_id != run["actor_id"]:
+            raise HTTPException(status_code=403, detail="verification evidence belongs to a different operator")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(status_code=422, detail="limit must be 1..100 and offset nonnegative")
+        allowed_verdicts = {"VERIFIED", "CONTRADICTED", "FAILED", "INSUFFICIENT_EVIDENCE", "STALE", "UNAVAILABLE", "UNKNOWN"}
+        if verdict is not None and verdict not in allowed_verdicts:
+            raise HTTPException(status_code=422, detail="unsupported evidence verdict")
+        if since and until and since > until:
+            raise HTTPException(status_code=422, detail="since must not be later than until")
+        evidence = project_goal_store.list_verification_evidence(
+            project_id, run_id=run_id, verdict=verdict or "", observer_type=observer_type or "",
+            since=since or "", until=until or "", limit=limit, offset=offset,
+        )
+        return {"evidence":evidence,"project_id":project_id,"run_id":run_id,
+                "count":len(evidence),"limit":limit,"offset":offset}
+
     @app.post("/api/v1/projects/{project_id}/files/hash")
     async def projects_file_hash(
         request: Request, project_id: str, payload: dict[str, Any],
@@ -3324,6 +4020,88 @@ def create_app(
         if not _is_local(request) or getattr(request.state, "credential", None) is not None:
             raise HTTPException(status_code=403, detail="ParallelWorld is available to the local operator only")
 
+    def _parallel_workspace_identity(workspace: Workspace, project_id: object) -> str:
+        """Bind a preview to the canonical workspace and registered project root."""
+        workspace_root = os.path.realpath(workspace.root)
+        project_root = ""
+        if project_id is not None:
+            if not isinstance(project_id, str) or not project_id:
+                raise HTTPException(status_code=422, detail="project_id must identify a registered project")
+            project = project_goal_store.get_project(project_id)
+            if project is None or project["archived_at"] is not None:
+                raise HTTPException(status_code=404, detail="registered project not found")
+            actual_root = os.path.realpath(os.path.join(workspace_root, str(project["root"] or "")))
+            if not os.path.isdir(actual_root):
+                raise HTTPException(status_code=409, detail="registered project root is unavailable")
+            relative = os.path.relpath(actual_root, workspace_root)
+            if relative == os.pardir or relative.startswith(os.pardir + os.sep) or os.path.isabs(relative):
+                raise HTTPException(status_code=422, detail="registered project root escapes the workspace")
+            project_root = "." if relative == "." else relative
+        identity = f"{workspace_root}\0{project_root}"
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    def _parallel_project_operations(workspace: Workspace, project_id: object, operations: object) -> object:
+        if project_id is None:
+            return operations
+        if not isinstance(project_id, str) or not project_id:
+            raise HTTPException(status_code=422, detail="project_id must identify a registered project")
+        project = project_goal_store.get_project(project_id)
+        if project is None or project["archived_at"] is not None:
+            raise HTTPException(status_code=404, detail="registered project not found")
+        if not isinstance(operations, list):
+            return operations
+        root = str(project["root"] or "").strip("/")
+        scoped: list[dict[str, Any]] = []
+        for item in operations:
+            if not isinstance(item, dict):
+                return operations
+            updated = dict(item)
+            for field in ("path", "to"):
+                value = updated.get(field)
+                if value is None:
+                    continue
+                if not isinstance(value, str) or not value:
+                    raise HTTPException(status_code=422, detail=f"operation {field} must be a project-relative path")
+                joined = "/".join(part for part in (root, value) if part and part != ".")
+                try:
+                    workspace.resolve(joined)
+                except Exception as exc:
+                    raise HTTPException(status_code=422, detail="operation path escapes the registered project") from exc
+                updated[field] = joined
+            scoped.append(updated)
+        return scoped
+
+    def _reconcile_parallelworld_preview(metadata: dict[str, Any]) -> dict[str, Any]:
+        execution_id = metadata.get("execution_id")
+        if not isinstance(execution_id, str) or not execution_id:
+            return metadata
+        execution = engine.record(execution_id)
+        if execution is None or execution.state.value in {"executing","running","waiting_permission","awaiting_approval"}:
+            return metadata
+        nodes = [node for node in execution.results.values() if isinstance(node,dict)]
+        action_nodes = [node for node in nodes if node.get("action_type")]
+        all_verified = bool(action_nodes) and all(node.get("verified") is True for node in action_nodes)
+        operation_status = metadata["operation_status"]
+        for index, operation in enumerate(operation_status):
+            if index < len(nodes):
+                node = nodes[index]
+                operation["state"] = node.get("state",operation.get("state"))
+                operation["verified"] = node.get("verified")
+                operation["error"] = str(node.get("error") or "")[:240]
+        if execution.state.value == "success":
+            final = "VERIFIED" if all_verified else "UNVERIFIED"
+        elif any(str(node.get("state", "")).casefold() in {"succeeded","success"} for node in nodes):
+            final = "PARTIAL"
+        else:
+            final = "FAILED"
+        return project_goal_store.update_parallelworld_preview(
+            metadata["preview_id"],review_state=execution.state.value.upper(),execution_id=execution_id,
+            operation_status=operation_status,verification={"execution_state":execution.state.value,
+                "all_verified":all_verified},
+            errors=[str(node.get("error") or "")[:240] for node in nodes if node.get("error")],
+            final_outcome=final,occurred_at=datetime.now(UTC).isoformat(),
+        ) or metadata
+
     @app.post("/parallelworld/previews")
     async def parallelworld_preview(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
         _parallel_local(request)
@@ -3331,10 +4109,12 @@ def create_app(
             raise HTTPException(status_code=400, detail="permission grants are server-side; use /consents")
         if not engine.registry.has("device.files.preview_plan"):
             raise HTTPException(status_code=409, detail="ParallelWorld preview capability is unavailable")
+        workspace = _parallel_workspace()
+        operations = _parallel_project_operations(workspace, payload.get("project_id"), payload.get("operations"))
         action = validate_action({
             "type": "device.files.preview_plan",
             "provider": PROVIDER,
-            "parameters": {"operations": payload.get("operations")},
+            "parameters": {"operations": operations},
         })
         graph = graph_from_actions([action], intent="Preview proposed workspace file operations")
         context = _context(
@@ -3351,43 +4131,83 @@ def create_app(
                            if node.get("action_type") == "device.files.preview_plan"), "")
         body["preview_id"] = preview_id
         saved = parallelworld.get_preview(preview_id) if preview_id else None
-        body["source_unchanged"] = bool(saved and parallelworld.check_fresh(_parallel_workspace(), saved))
+        body["source_unchanged"] = bool(saved and parallelworld.check_fresh(workspace, saved))
         if preview_id and saved is not None:
-            saved.actor_id = context.actor.id if context.actor is not None else "voiceos-local"
+            actor_id = context.actor.id if context.actor is not None else "voiceos-local"
+            saved.actor_id = actor_id
+            project_id = payload.get("project_id") if isinstance(payload.get("project_id"), str) else None
+            targets = sorted({str(item[field]) for item in saved.operations for field in ("path", "to") if item.get(field)})
+            operation_status = [{"index":index,"op":item["op"],"path":item.get("path"),
+                "to":item.get("to"),"state":"PREVIEWED"} for index,item in enumerate(saved.operations)]
+            correlation_id = request.headers.get("x-correlation-id", "")[:120] or uuid.uuid4().hex
+            created_at = saved.created_at.isoformat()
+            project_goal_store.create_parallelworld_preview(
+                preview_id=preview_id, project_id=project_id, actor_id=actor_id,
+                workspace_identity=_parallel_workspace_identity(workspace, project_id),
+                created_at=created_at, expires_at=(saved.created_at + timedelta(hours=1)).isoformat(),
+                summary={"operations":len(saved.operations),**parallelworld.summary_counts(saved),
+                    "source_unchanged_during_preview":body["source_unchanged"]},
+                source_hashes={path:item["sha256"] for path,item in parallelworld.unchanged_proof(saved).items()},
+                target_paths=targets, operation_status=operation_status, correlation_id=correlation_id,
+            )
         return body
 
     @app.get("/parallelworld/previews")
-    def parallelworld_history(request: Request) -> list[dict[str, Any]]:
+    def parallelworld_history(request: Request, project_id: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         _parallel_local(request)
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(status_code=422, detail="limit must be 1..100 and offset nonnegative")
+        scope = _record_scope(request)
+        if scope is None:
+            context = continuum.context()
+            scope = context.actor.id if context.actor is not None else "voiceos-local"
+        rows = project_goal_store.list_parallelworld_previews(project_id=project_id,actor_id=scope,limit=limit,offset=offset)
+        rows = [_reconcile_parallelworld_preview(row) for row in rows]
+        live = {item.preview_id:item for item in parallelworld.list_previews()}
         history: list[dict[str, Any]] = []
-        for record in parallelworld.list_previews():
-            execution = engine.record(record.apply_execution_id) if record.apply_execution_id else None
-            history.append({
-                "preview_id": record.preview_id,
-                "created_at": record.created_at.isoformat(),
-                "operations": len(record.operations),
-                **parallelworld.summary_counts(record),
-                "apply_started": record.apply_started,
-                "apply_execution_id": record.apply_execution_id,
-                "apply_state": execution.state.value if execution is not None else "not_applied",
-            })
+        for row in rows:
+            record = live.get(row["preview_id"])
+            execution = engine.record(row["execution_id"]) if row["execution_id"] else None
+            history.append({"preview_id":row["preview_id"],"project_id":row["project_id"],
+                "created_at":row["created_at"],"expires_at":row["expires_at"],
+                "operations":row["summary"].get("operations",0),**row["summary"],
+                "review_state":row["review_state"],"final_outcome":row["final_outcome"],
+                "preview_available":record is not None,"apply_started":bool(row["execution_id"]),
+                "apply_execution_id":row["execution_id"],
+                "apply_state":execution.state.value if execution is not None else row["review_state"],
+                "events":row["events"]})
         return history
 
     @app.get("/parallelworld/previews/{preview_id}")
     def parallelworld_get(request: Request, preview_id: str) -> dict[str, Any]:
         _parallel_local(request)
         scope = _record_scope(request)
+        metadata = project_goal_store.get_parallelworld_preview(preview_id)
+        if metadata is not None:
+            metadata = _reconcile_parallelworld_preview(metadata)
         record = parallelworld.get_preview(preview_id)
-        if record is None or (scope is not None and record.actor_id != scope):
-            raise HTTPException(status_code=404, detail="preview not found or expired")
-        result: dict[str, Any] = {
+        if metadata is None or (scope is not None and metadata["actor_id"] != scope):
+            raise HTTPException(status_code=404, detail="preview not found")
+        result: dict[str, Any] = {"preview_id":preview_id,"project_id":metadata["project_id"],
+            "created_at":metadata["created_at"],"expires_at":metadata["expires_at"],
+            "review_state":metadata["review_state"],"final_outcome":metadata["final_outcome"],
+            "execution_id":metadata["execution_id"],"target_paths":metadata["target_paths"],
+            "source_hashes":metadata["source_hashes"],"operation_status":metadata["operation_status"],
+            "verification":metadata["verification"],"errors":metadata["errors"],"events":metadata["events"],
+            "preview_available":record is not None,"requires_new_preview":record is None,
+            "permission_requirements":sorted({"file.read", *({"file.delete"} if any(x.get("op")=="trash" for x in metadata["operation_status"]) else set()), *({"file.write"} if any(x.get("op")!="trash" for x in metadata["operation_status"]) else set())})}
+        if record is None:
+            result["source_current"] = None
+            result["source_unchanged_during_preview"] = metadata["summary"].get("source_unchanged_during_preview")
+            return result
+        if scope is not None and record.actor_id != scope:
+            raise HTTPException(status_code=404, detail="preview not found")
+        result.update({
             "preview_id": record.preview_id,
             **parallelworld.summary_counts(record),
-            "permission_requirements": sorted({"file.read", *({"file.delete"} if any(x["op"] == "trash" for x in record.operations) else set()), *({"file.write"} if any(x["op"] != "trash" for x in record.operations) else set())}),
-            "source_hashes": {path: item["sha256"] for path, item in parallelworld.unchanged_proof(record).items()},
             "source_unchanged_during_preview": True,
             "apply_started": record.apply_started,
-        }
+        })
         execution_record = None
         if record.apply_execution_id:
             execution_record = engine.record(record.apply_execution_id)
@@ -3408,10 +4228,19 @@ def create_app(
         if "grants" in payload:
             raise HTTPException(status_code=400, detail="permission grants are server-side; use /consents")
         workspace = _parallel_workspace()
+        metadata = project_goal_store.get_parallelworld_preview(preview_id)
+        scope = _record_scope(request)
+        if metadata is None or (scope is not None and metadata["actor_id"] != scope):
+            raise HTTPException(status_code=404, detail="preview not found or expired")
+        selected_project = payload.get("project_id")
+        if selected_project != metadata["project_id"]:
+            raise HTTPException(status_code=409, detail="selected project does not match this preview; select its project and preview again")
+        current_identity = _parallel_workspace_identity(workspace, metadata["project_id"])
+        if current_identity != metadata["workspace_identity"]:
+            raise HTTPException(status_code=409, detail="preview project root changed; create a fresh preview")
         record = parallelworld.get_preview(preview_id)
         if record is None:
             raise HTTPException(status_code=404, detail="preview not found or expired")
-        scope = _record_scope(request)
         if scope is not None and record.actor_id != scope:
             raise HTTPException(status_code=404, detail="preview not found or expired")
         try:
@@ -3450,6 +4279,33 @@ def create_app(
             "all_verified": result.state.value == "success" and bool(result.nodes) and result.all_verified,
             "state": result.state.value,
         }
+        nodes = list(body.get("nodes", {}).values())
+        operation_status = []
+        errors: list[str] = []
+        for index, operation in enumerate(record.operations):
+            node = nodes[index] if index < len(nodes) and isinstance(nodes[index], dict) else {}
+            node_error = str(node.get("error") or "")[:240]
+            if node_error:
+                errors.append(node_error)
+            operation_status.append({"index": index, "op": operation["op"], "path": operation.get("path"),
+                "to": operation.get("to"), "state": node.get("state", "not_started"),
+                "verified": node.get("verified"), "error": node_error})
+        pending = result.state.value in {"waiting_permission", "awaiting_approval"}
+        if pending:
+            final_outcome = "AWAITING_APPROVAL"
+        elif result.state.value == "success":
+            final_outcome = "VERIFIED" if result.all_verified else "UNVERIFIED"
+        elif any(item["state"] in {"success", "succeeded"} for item in operation_status):
+            final_outcome = "PARTIAL"
+        else:
+            final_outcome = "FAILED"
+        project_goal_store.update_parallelworld_preview(
+            preview_id,review_state="AWAITING_APPROVAL" if pending else result.state.value.upper(),
+            execution_id=result.execution_id,operation_status=operation_status,
+            verification=body["independent_verification"],errors=errors,final_outcome=final_outcome,
+            occurred_at=datetime.now(UTC).isoformat(),
+            approval_reference=f"execution:{result.execution_id}" if pending else "",
+        )
         return body
 
     # -- automations (C39) -------------------------------------------------

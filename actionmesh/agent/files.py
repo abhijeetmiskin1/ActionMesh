@@ -49,8 +49,8 @@ from actionmesh.providers.base import ProviderError
 #: Read ceiling for one ``device.files.read`` — the same 256 KiB the existing
 #: ``device.file.read`` handler enforces, so a new capability is never a wider door.
 MAX_READ_BYTES = 256 * 1024
-# File-integrity checks intentionally have a larger but fixed ceiling. Hashing is a
-# read-only capability and must not become an unbounded disk scan.
+#: File-integrity checks intentionally have a larger but fixed ceiling. Hashing is a
+#: read-only capability and must not become an unbounded disk scan.
 MAX_HASH_BYTES = 16 * 1024 * 1024
 #: Write ceiling for one create / edit / edited-file, and the copy ceiling.
 MAX_WRITE_BYTES = 1024 * 1024
@@ -150,10 +150,8 @@ class FilesEngine:
         "list": "device.files.list",
         "search": "device.files.search",
         "read": "device.files.read",
-        "compare": "device.files.compare",
         "open": "device.files.open",
         "info": "device.files.info",
-        "hash": "device.files.hash",
         "create": "device.files.create",
         "rename": "device.files.rename",
         "move": "device.files.move",
@@ -310,33 +308,6 @@ class FilesEngine:
             "content": text if not binary else "",
         }
 
-    def compare(self, left: str, right: str) -> bool:
-        """Compare complete regular files within the bounded workspace."""
-        return self._comparison_bytes(left) != self._comparison_bytes(right)
-
-    def _comparison_bytes(self, path: str) -> bytes:
-        resolved = _resolve(self.workspace, path, must_exist=True)
-        try:
-            fd = _open_fd(self.workspace, resolved, os.O_RDONLY | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as handle:
-                before = os.fstat(handle.fileno())
-                if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_READ_BYTES:
-                    raise ProviderError(
-                        "Choose regular files no larger than 256 KiB.",
-                        FailureKind.INVALID_INPUT,
-                    )
-                body = handle.read(MAX_READ_BYTES + 1)
-                after = os.fstat(handle.fileno())
-        except OSError as exc:
-            raise ProviderError("Could not read a comparison file.", FailureKind.PROVIDER) from exc
-        if (
-            len(body) != before.st_size
-            or before.st_mtime_ns != after.st_mtime_ns
-            or before.st_ctime_ns != after.st_ctime_ns
-        ):
-            raise ProviderError("A file changed during comparison.", FailureKind.PROVIDER)
-        return body
-
     def info(self, path: str) -> dict[str, Any]:
         """Stat one confined path without ever following a symlink or opening it."""
         resolved = _resolve(self.workspace, path)
@@ -363,6 +334,33 @@ class FilesEngine:
             "mtime": st.st_mtime,
             "kind": _kind_for(st.st_mode),
         }
+
+    def compare(self, left: str, right: str) -> bool:
+        """Compare complete regular files within the bounded workspace."""
+        return self._comparison_bytes(left) != self._comparison_bytes(right)
+
+    def _comparison_bytes(self, path: str) -> bytes:
+        resolved = _resolve(self.workspace, path, must_exist=True)
+        try:
+            fd = _open_fd(self.workspace, resolved, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                before = os.fstat(handle.fileno())
+                if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_READ_BYTES:
+                    raise ProviderError(
+                        "Choose regular files no larger than 256 KiB.",
+                        FailureKind.INVALID_INPUT,
+                    )
+                body = handle.read(MAX_READ_BYTES + 1)
+                after = os.fstat(handle.fileno())
+        except OSError as exc:
+            raise ProviderError("Could not read a comparison file.", FailureKind.PROVIDER) from exc
+        if (
+            len(body) != before.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise ProviderError("A file changed during comparison.", FailureKind.PROVIDER)
+        return body
 
     def hash(self, path: str) -> dict[str, Any]:
         """Hash one confined regular file, rejecting links, oversized and racing reads."""
@@ -400,7 +398,9 @@ class FilesEngine:
             or before.st_mtime_ns != after.st_mtime_ns
             or before.st_ctime_ns != after.st_ctime_ns
         ):
-            raise ProviderError("The file changed while its hash was being captured.", FailureKind.PROVIDER)
+            raise ProviderError(
+                "The file changed while its hash was being captured.", FailureKind.PROVIDER
+            )
         return {"path": resolved.relative, "size": total, "sha256": digest.hexdigest()}
 
     def create(self, path: str, content: str) -> dict[str, Any]:

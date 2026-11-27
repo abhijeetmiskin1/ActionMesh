@@ -62,6 +62,21 @@ simulated providers. Deployments and tests may inject an `ExecutionEngine`.
 | POST | `/api/v1/projects/{project_id}/services` | Register a typed command, project-confined working directory, loopback port, and HTTP health path |
 | POST | `/api/v1/projects/{project_id}/services/{service_id}/actions` | Request start or stop for one registered service through the existing policy, approval, execution, and verification pipeline; stopping requires a live process identity owned by the current laptop agent |
 | GET | `/api/v1/projects/{project_id}/status` | Inspect the selected directory through the laptop action pipeline; includes the authoritative execution id and verification state |
+| GET | `/api/v1/projects/{project_id}/tasks` | List the project's registered task definitions, revisions, and enabled state |
+| GET | `/api/v1/projects/{project_id}/tasks/{task_id}` | Inspect one project-scoped task and its current immutable revision snapshot |
+| GET | `/api/v1/projects/{project_id}/tasks/{task_id}/revisions` | List immutable task revisions without changing prior run definitions |
+| POST | `/api/v1/projects/{project_id}/tasks` | Register a structured executable/argument task with project-relative working directory, bounded timeout/output, expected exit code, and optional artifact/SHA-256 verification |
+| PUT | `/api/v1/projects/{project_id}/tasks/{task_id}` | Edit a task using its current `revision`; stale revisions return 409, and submitted runs retain their captured immutable revision |
+| PATCH | `/api/v1/projects/{project_id}/tasks/{task_id}/enabled` | Disable or re-enable a task using compare-and-swap revision checking; each change creates a new immutable revision |
+| DELETE | `/api/v1/projects/{project_id}/tasks/{task_id}` | Disable the project task and increment its revision; historical runs remain available |
+| POST | `/api/v1/projects/{project_id}/tasks/{task_id}/run` | Revalidate project, working directory, current executable policy, and enabled state, then request execution through the existing ActionMesh policy and approval pipeline |
+| GET | `/api/v1/projects/{project_id}/task-runs` | Paginated task-run metadata reconciled from authoritative execution records; output content is excluded |
+| GET | `/api/v1/projects/{project_id}/task-runs/{run_id}/output` | Read actor-scoped, bounded transient stdout/stderr while retained by the backend; the desktop main process may cache the explicitly requested, redacted output encrypted in the active profile when OS encryption is available |
+| POST | `/api/v1/projects/{project_id}/task-runs/{run_id}/verify` | Independently verify expected exit, optional artifact/hash, and optional same-project registered-service HTTP health; returns a verdict plus a new immutable provenance-linked evidence record |
+| GET | `/api/v1/projects/{project_id}/task-runs/{run_id}/evidence` | List actor-scoped, append-only ProofLens records for one task run; supports `limit`, `offset`, `verdict`, `observer_type`, `since`, and `until` filters and returns bounded condition state, freshness, provenance, digests, and execution references without raw task output |
+| POST | `/voiceos/project-command` | Resolve a deterministic registered build/test/lint/type-check command against the persisted active project. Preview first; confirmation must include task ID, immutable revision, and idempotency key, then execution uses the normal ActionMesh policy and approval route |
+| GET | `/voiceos/project-workflows/{workflow_id}` | Read durable workflow state and append-only state events, reconciling linked task execution against the authoritative execution record |
+| GET | `/api/v1/projects/{project_id}/workflows` | Page durable project workflow history by creation time |
 | POST | `/api/v1/projects/{project_id}/files/hash` | Capture one bounded, project-relative SHA-256 baseline through the existing `file.read` policy and verification pipeline; response contains digest metadata, never file contents |
 | POST | `/api/v1/projects/{project_id}/open` | Open a registered project with a supported editor through policy and approval |
 | POST | `/api/v1/projects/{project_id}/archive` | Archive a project registration; goal and execution history remains stored |

@@ -1519,6 +1519,12 @@ class ExecutionEngine:
             return outcome
 
         outcome.result = dict(provider_result.data)
+        # Keep bounded output facts with the authoritative execution result, never the
+        # bytes themselves. Task history can then distinguish a quiet process from a
+        # capture that was evicted or became unavailable after restart.
+        if resolved.action.type == "device.terminal.execute":
+            outcome.result["output_bytes"] = publisher.retained_bytes
+            outcome.result["output_truncated"] = publisher.truncated
         if resolved.action.type.startswith("browser.") and outcome.result.get("status") == "needs_user":
             self.ledger.fail(key)
             outcome.state = ActionState.REQUIRES_USER

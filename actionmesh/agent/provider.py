@@ -39,7 +39,7 @@ from actionmesh.agent import apps, connectors, parallelworld
 from actionmesh.agent.browser import BridgeDriver, BrowserEngine
 from actionmesh.agent.browser_bridge import BrowserBridgeConfig
 from actionmesh.agent.browser_bridge import make_request as _make_browser_request
-from actionmesh.agent.commands import CommandDecision, CommandPolicy
+from actionmesh.agent.commands import CommandDecision, CommandPolicy, find_on_path
 from actionmesh.agent.definitions import PROVIDER
 from actionmesh.agent.errors import (
     AgentError,
@@ -47,7 +47,12 @@ from actionmesh.agent.errors import (
     ProcessError,
 )
 from actionmesh.agent.files import FilesEngine
-from actionmesh.agent.ides import KNOWN_IDES, EditorDiscovery, EditorNotFound
+from actionmesh.agent.ides import (
+    KNOWN_IDES,
+    CodexCliDiscovery,
+    EditorDiscovery,
+    EditorNotFound,
+)
 from actionmesh.agent.media import MediaEngine, MprisMediaDriver
 from actionmesh.agent.paths import ResolvedPath, Workspace
 from actionmesh.agent.processes import (
@@ -281,6 +286,7 @@ class LaptopProvider(ActionProvider):
         #: all, which is the state a freshly installed agent is in.
         self.command_policy = command_policy
         self.runner = runner or CommandRunner()
+        self._codex_cli_discovery: CodexCliDiscovery | None = None
         #: Children this agent started. Deliberately owned by the provider: the only
         #: processes this capability may touch are the ones in here.
         self.processes = processes or ProcessRegistry()
@@ -1651,6 +1657,32 @@ class LaptopProvider(ActionProvider):
             permitted=permitted,
         )
 
+    def _coding_agents(self) -> CodexCliDiscovery:
+        """Probe the installed Codex CLI only when its exact executable is allowed."""
+        if self._codex_cli_discovery is not None:
+            return self._codex_cli_discovery
+        policy = self.command_policy
+
+        def policy_for(binary: str) -> CommandPolicy:
+            assert policy is not None
+            return replace(policy, allowed=(binary,), allow_interpreter_code_flags=False)
+
+        def permitted(binary: str) -> bool:
+            if policy is None:
+                return False
+            allowed_paths = {
+                os.path.realpath(entry) if os.sep in entry else find_on_path(entry)
+                for entry in policy.allowed
+            }
+            return os.path.realpath(binary) in allowed_paths
+
+        self._codex_cli_discovery = CodexCliDiscovery(
+            runner=self.runner,
+            policy_for=policy_for if policy is not None else None,
+            permitted=permitted,
+        )
+        return self._codex_cli_discovery
+
     async def _ide_list(self) -> dict[str, Any]:
         discovery = self._editors()
         installed = discovery.installed()
@@ -1661,6 +1693,7 @@ class LaptopProvider(ActionProvider):
             "editors": entries,
             "count": len(entries),
             "known": [spec.ide for spec in KNOWN_IDES],
+            "coding_agents": [await self._coding_agents().describe()],
         }
         return result
 

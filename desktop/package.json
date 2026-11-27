@@ -1,7 +1,7 @@
 {
   "name": "actionmesh-desktop",
   "productName": "ActionMesh",
-  "version": "6.3.0",
+  "version": "6.8.0",
   "description": "ActionMesh — your devices, one intent. AI proposes, policy decides, you approve, the laptop acts, verification confirms.",
   "license": "Apache-2.0",
   "author": {
@@ -11,10 +11,19 @@
   "homepage": "https://actionmesh.invalid/",
   "desktopName": "actionmesh.desktop",
   "main": "app/main.js",
+  "actionmeshAppId": "com.actionmesh.voiceos",
+  "actionmeshRequireExplicitProfile": false,
   "private": true,
   "scripts": {
     "start": "node scripts/start.js",
-    "test": "node --test test/*.test.js app/providers.test.js app/provider_bridge.test.js",
+    "test": "node --test test/*.test.js app/providers.test.js app/provider_bridge.test.js app/profile.test.js app/acceptance_identity.test.js app/backend.test.js app/task_output_store.test.js app/ui_readiness.test.js app/acceptance_harness.test.js",
+    "build:acceptance:v67r4": "node scripts/build_acceptance_v67r4.js",
+    "build:acceptance:v68r1": "node scripts/build_acceptance_v68r1.js",
+    "build:acceptance:v68r2": "node scripts/build_acceptance_v68r2.js",
+    "build:acceptance:v68r3": "node scripts/build_acceptance_v68r3.js",
+    "build:acceptance:v68r4": "node scripts/build_acceptance_v68r4.js",
+    "build:acceptance:v68r5": "node scripts/build_acceptance_v68r5.js",
+    "build:acceptance:v68r6": "node scripts/build_acceptance_v68r6.js",
     "pack": "electron-builder --dir",
     "dist:linux": "electron-builder --linux deb --x64",
     "dist:linux-all": "electron-builder --linux deb AppImage rpm --x64",
@@ -53,7 +62,14 @@
       }
     ],
     "linux": {
-      "target": [{ "target": "deb", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "category": "Utility",
       "executableName": "actionmesh",
       "syncDesktopName": true,
@@ -74,10 +90,17 @@
     "deb": {
       "priority": "optional",
       "maintainer": "ActionMesh <desktop@actionmesh.invalid>",
-      "recommends": ["libgtk-3-0", "libnotify4", "libnss3"]
+      "recommends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3"
+      ]
     },
     "win": {
-      "target": ["nsis", "msi"],
+      "target": [
+        "nsis",
+        "msi"
+      ],
       "icon": "assets/icon.ico"
     },
     "nsis": {
@@ -87,7 +110,15 @@
       "shortcutName": "ActionMesh"
     },
     "mac": {
-      "target": ["dmg"],
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
       "extendInfo": {
         "NSMicrophoneUsageDescription": "ActionMesh records microphone audio when you request a voice transcription."
       },

@@ -34,10 +34,24 @@ const { startBridge } = require('./provider_bridge');
 const browserWindow = require('./browser_window');
 const { registerBrowserIpc } = require('./browser_channel');
 const { startBridge: startBrowserBridge } = require('./browser_bridge');
+const { hasExplicitProfile, resolveProfile } = require('./profile');
+const { TaskOutputStore } = require('./task_output_store');
+const { acceptanceIdentity } = require('./acceptance_identity');
+const { UiReadiness } = require('./ui_readiness');
 
-const APP_ID = 'com.actionmesh.voiceos';
 const PRODUCT = 'ActionMesh';
-const VERSION = require('../package.json').version;
+const packageMetadata = require('../package.json');
+const VERSION = packageMetadata.version;
+const APP_ID = packageMetadata.actionmeshAppId || packageMetadata.build?.appId || 'com.actionmesh.voiceos';
+const REQUIRE_EXPLICIT_PROFILE = packageMetadata.actionmeshRequireExplicitProfile === true;
+let acceptanceSessionId;
+try {
+  acceptanceSessionId = acceptanceIdentity(process.argv, process.env);
+} catch (error) {
+  dialog.showErrorBox('Invalid acceptance session', 'The ActionMesh acceptance session identity is invalid.');
+  app.exit(2);
+  throw new Error(error.message || 'invalid acceptance session identity');
+}
 const MAIN_UI_PATH = path.join(__dirname, '..', 'ui', 'index.html');
 const MAIN_UI_URL = pathToFileURL(MAIN_UI_PATH).href;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -60,7 +74,37 @@ const ALLOWED_PREFIXES = [
 app.setAppUserModelId(APP_ID);
 if (process.platform === 'linux') app.setName(PRODUCT);
 
-const gotLock = app.requestSingleInstanceLock();
+if (app.isPackaged && REQUIRE_EXPLICIT_PROFILE && !hasExplicitProfile(process.argv)) {
+  console.error(
+    'ActionMesh acceptance build refused startup: pass --actionmesh-profile with a disposable profile. No default profile was opened.',
+  );
+  app.exit(2);
+  throw new Error('explicit disposable profile is required by this acceptance build');
+}
+
+// Resolve and pin the profile before Electron's first userData access and before
+// acquiring the instance lock. Electron's lock is app-wide on supported platforms;
+// `lockIdentity` is metadata only. A second process using another profile is refused
+// by the owner instead of silently attaching to it.
+let activeProfile;
+try {
+  activeProfile = resolveProfile(process.argv);
+} catch (error) {
+  dialog.showErrorBox('Invalid ActionMesh profile', error.message || 'The profile arguments are invalid.');
+  app.exit(2);
+  throw new Error('invalid ActionMesh profile; startup aborted');
+}
+app.setPath('userData', activeProfile.path);
+const lockIdentity = `${APP_ID}:${activeProfile.id}`;
+const taskOutputStore = new TaskOutputStore({
+  profileDir: activeProfile.path, profileId: activeProfile.id, safeStorage,
+});
+
+const gotLock = app.requestSingleInstanceLock({
+  profileId: activeProfile.id,
+  profilePath: activeProfile.path,
+  lockIdentity,
+});
 if (!gotLock) {
   // A second copy has nothing to do: it hands the window to the copy that holds the
   // lock via `second-instance` below and leaves. It must not reach `whenReady`,
@@ -70,6 +114,32 @@ if (!gotLock) {
   // execution starts failing. `app.quit()` is asynchronous, so the flag is checked
   // again in the readiness handler rather than trusted to win the race.
   app.quit();
+} else {
+  app.on('second-instance', (_event, argv, _cwd, additionalData) => {
+    let incoming;
+    try {
+      const incomingArgs = Array.isArray(argv) ? argv : [];
+      const explicitPath = incomingArgs.some((arg) => arg === '--actionmesh-profile' || arg === '--user-data-dir'
+        || arg.startsWith('--actionmesh-profile=') || arg.startsWith('--user-data-dir='));
+      incoming = explicitPath
+        ? resolveProfile(incomingArgs, { env: {} })
+        : additionalData && additionalData.profilePath
+          ? resolveProfile([], { env: { ACTIONMESH_PROFILE_DIR: additionalData.profilePath } })
+          : resolveProfile(incomingArgs, { env: {} });
+    } catch (error) {
+      dialog.showErrorBox('ActionMesh profile refused', error.message || 'The requested profile is invalid.');
+      return;
+    }
+    const claimedId = additionalData && additionalData.profileId;
+    if ((claimedId && claimedId !== incoming.id) || incoming.id !== activeProfile.id) {
+      dialog.showErrorBox(
+        'ActionMesh profile already running',
+        `A different ActionMesh profile is already running (${claimedId || activeProfile.id}). Close it before opening ${incoming.id}. No profile data was opened.`,
+      );
+      return;
+    }
+    showMainWindow();
+  });
 }
 
 let mainWindow = null;
@@ -77,6 +147,7 @@ let aboutWindow = null;
 let tray = null;
 let backend = null;
 let settings = null;
+let uiReadiness = new UiReadiness();
 
 // The last connection probe's outcome, kept in memory so the header can show what was
 // actually verified rather than inferring "connected" from the presence of a key. It is
@@ -455,8 +526,51 @@ function send(channel, payload) {
  * instead of sending `backend:changed` by hand.
  */
 function afterBackendChange(extra) {
+  persistRuntimeIdentity();
   send('backend:changed', { ...appState(), ...(extra || {}) });
   refreshTray();
+}
+
+function persistRuntimeIdentity() {
+  if (!acceptanceSessionId || !backend) return;
+  const backendState = backend.snapshot();
+  const handshake = backendState.authenticatedIdentity || {};
+  const identity = {
+    acceptance_session_id: acceptanceSessionId,
+    app_id: APP_ID,
+    app_version: VERSION,
+    executable_path: fs.realpathSync(process.execPath),
+    electron_pid: process.pid,
+    packaged: app.isPackaged,
+    profile_id: activeProfile.id,
+    profile_path: activeProfile.path,
+    database_dir: path.join(activeProfile.path, 'db'),
+    backend_status: backendState.status,
+    backend_pid: backendState.backendPid,
+    backend_launch_path: backendState.backendExecutablePath || '',
+    backend_executable_path: backendState.backendExecutablePath
+      ? fs.realpathSync(backendState.backendExecutablePath) : '',
+    backend_parent_pid: process.pid,
+    backend_profile_id: backendState.profileId || '',
+    backend_profile_path: backendState.dataDir || '',
+    backend_data_dir: backendState.dataDir || '',
+    authenticated_backend_status: handshake.status || '',
+    authenticated_backend_profile_id: handshake.profile_id || '',
+    authenticated_backend_profile_path: handshake.profile_dir || '',
+    backend_port: backendState.port || null,
+    backend_error: backendState.lastError || '',
+    ui_readiness: uiReadiness.snapshot(),
+    updated_at: new Date().toISOString(),
+  };
+  const target = path.join(activeProfile.path, 'runtime-identity.json');
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(identity, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temporary, target);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch { /* no temporary file */ }
+    console.error('could not persist acceptance runtime identity:', error && error.message);
+  }
 }
 
 function appState() {
@@ -475,6 +589,11 @@ function appState() {
     settings: settings ? settings.public() : null,
     provider: settings ? providerStatus() : null,
     userData: app.getPath('userData'),
+    profileId: activeProfile.id,
+    profilePath: activeProfile.path,
+    executablePath: fs.realpathSync(process.execPath),
+    acceptanceSessionId,
+    uiReadiness: uiReadiness.snapshot(),
     logsDir: path.join(app.getPath('userData'), 'logs'),
     packaged: app.isPackaged,
     shortcutRegistered: globalShortcut.isRegistered(currentShortcut()),
@@ -620,6 +739,13 @@ function registerShortcut() {
 
 function registerIpc() {
   ipcMain.handle('app:state', () => appState());
+  ipcMain.handle('ui:readiness', (event, payload) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents
+        || !payload || typeof payload.stage !== 'string') return { accepted: false };
+    const accepted = uiReadiness.mark(payload.stage, payload.detail || {});
+    if (accepted) persistRuntimeIdentity();
+    return { accepted };
+  });
 
   ipcMain.handle('settings:update', (_event, patch) => {
     const previousShortcut = currentShortcut();
@@ -722,7 +848,29 @@ function registerIpc() {
 
   ipcMain.handle('api:request', async (_event, request) => {
     try {
-      const result = await apiRequest(request || {});
+      const normalized = request || {};
+      const result = await apiRequest(normalized);
+      const route = typeof normalized.path === 'string' ? normalized.path.split('?')[0] : '';
+      const outputRoute = route.match(/^\/api\/v1\/projects\/([a-f0-9]{32})\/task-runs\/([a-f0-9]{32})\/output$/);
+      if (outputRoute && String(normalized.method || 'GET').toUpperCase() === 'GET' && result.ok && result.body) {
+        const [, , runId] = outputRoute;
+        if (result.body.run_id !== runId) throw new Error('task output run identity mismatch');
+        if (result.body.status === 'AVAILABLE_TRANSIENT') {
+          const sanitized = taskOutputStore.sanitize(result.body);
+          sanitized.digest = taskOutputStore.digestBody(sanitized);
+          sanitized.persisted = taskOutputStore.save(runId, sanitized);
+          result.body = sanitized;
+        } else {
+          const stored = taskOutputStore.load(runId);
+          if (stored && stored.executionId === result.body.execution_id) {
+            result.body = {
+              ...result.body, status: 'AVAILABLE_PERSISTED', persisted: true,
+              stdout: stored.stdout, stderr: stored.stderr,
+              digest: stored.digest, truncated: stored.truncated,
+            };
+          }
+        }
+      }
       return { ok: true, ...result };
     } catch (error) {
       return {
@@ -1018,6 +1166,7 @@ function registerIpc() {
 // Windows
 // ---------------------------------------------------------------------------
 function createMainWindow() {
+  uiReadiness = new UiReadiness();
   const state = loadWindowState();
   mainWindow = new BrowserWindow({
     width: state.width,
@@ -1239,8 +1388,6 @@ function buildAppMenu() {
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
-app.on('second-instance', () => showMainWindow());
-
 app.whenReady().then(async () => {
   // See the lock check above: a copy that lost the race quit while this handler was
   // already queued. Starting here anyway would spawn the second backend that check
@@ -1298,6 +1445,7 @@ app.whenReady().then(async () => {
   }
   backend = new Backend({
     dataDir: app.getPath('userData'),
+    profileId: activeProfile.id,
     appRoot: app.isPackaged
       ? path.join(process.resourcesPath, 'app')
       : path.resolve(__dirname, '..', '..'),
@@ -1316,6 +1464,9 @@ app.whenReady().then(async () => {
     browserBridge: browserBridgeToken ? { socketPath: browserBridgeSocket, token: browserBridgeToken } : null,
   });
   backend.prepare();
+  persistRuntimeIdentity();
+  const identityHeartbeat = acceptanceSessionId
+    ? setInterval(persistRuntimeIdentity, 1000) : null;
   registerIpc();
   // The browser IPC surface is the renderer's drive path. Registering it here
   // — after registerIpc() — keeps every ipcMain.handle in one lifecycle.
@@ -1331,6 +1482,8 @@ app.whenReady().then(async () => {
     startStream({});
   } catch (error) {
     afterBackendChange({ lastError: error.message });
+  } finally {
+    if (identityHeartbeat) clearInterval(identityHeartbeat);
   }
 });
 
@@ -1380,6 +1533,11 @@ app.on('before-quit', async (event) => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
 });
+
+// The isolated acceptance harness owns the Electron process and requests a graceful
+// close with SIGTERM. Route that signal through the normal before-quit cleanup so the
+// app stops only its own backend and releases profile-scoped sockets and locks.
+process.on('SIGTERM', () => app.quit());
 
 process.on('uncaughtException', (error) => {
   try {

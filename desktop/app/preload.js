@@ -20,6 +20,7 @@ const subscribe = (channel) => (handler) => {
 contextBridge.exposeInMainWorld('actionmesh', {
   // identity / environment
   state: () => ipcRenderer.invoke('app:state'),
+  reportUiReadiness: (stage, detail) => ipcRenderer.invoke('ui:readiness', { stage, detail }),
 
   // settings and native credential storage
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
