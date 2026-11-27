@@ -30,7 +30,13 @@ line-length = 100
 target-version = "py311"
 # Generated/regenerable trees: setuptools output and the downloaded Android
 # toolchain (JDK + SDK). Linting them is noise, and the toolchain can be huge.
-extend-exclude = ["build", "android-toolchain"]
+extend-exclude = [
+  "build",
+  "android-toolchain",
+  # Operator-run acceptance harnesses: they drive a live server and print PASS/FAIL,
+  # and their brevity is deliberate. Not package code, so style rules do not apply.
+  "scripts/acceptance",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
