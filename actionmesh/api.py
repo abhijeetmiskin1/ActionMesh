@@ -501,7 +501,7 @@ def _resume_authorization_refusal(
     except Exception:
         return f"{action_type!r} is no longer registered"
     from actionmesh.core.permissions.context import build_context
-    from actionmesh.protocol.models import Action, ActionTarget, Identity
+    from actionmesh.protocol.models import ActionTarget, Identity
 
     actor = Identity(id=authorizer.actor_id, kind="user", display="")
     action = Action(
@@ -5946,24 +5946,40 @@ def create_app(
             record = parallelworld.reserve_apply(workspace, preview_id)
         except ProviderError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        actions: list[Action] = []
-        action_types = {
-            "create": "device.files.create", "edit": "device.files.edit",
-            "copy": "device.files.copy", "rename": "device.files.rename",
-            "move": "device.files.move", "trash": "device.files.trash",
+        # Build the graph with its undos attached, so a later operation failing rolls
+        # back the verified ones the engine runs through the ordinary compensation path.
+        # The manifest states which effects would stand on rollback, so a person can see
+        # that before the apply rather than after a partial failure.
+        from actionmesh.voiceos.realityfork_apply import (
+            UnsupportedOperation,
+            build_compensating_graph,
+            irreversible_applies,
+        )
+
+        try:
+            graph, planned = build_compensating_graph(
+                record, before=getattr(record, "before", {}) or {},
+                intent=f"Apply approved ParallelWorld preview {preview_id}",
+            )
+        except UnsupportedOperation as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        rollback = {
+            "compensatable": sum(1 for item in planned if item["reversible"]),
+            "irreversible": irreversible_applies(planned),
         }
-        for operation in record.operations:
-            params = {key: value for key, value in operation.items() if key != "op"}
-            actions.append(validate_action({
-                "type": action_types[operation["op"]],
-                "provider": PROVIDER,
-                "parameters": params,
-            }))
-        graph = graph_from_actions(actions, intent=f"Apply approved ParallelWorld preview {preview_id}")
+        # Every capability the graph will run, including the undos. A compensation node whose
+# action the policy does not name is denied, which would refuse the whole apply because
+# of a rollback that only runs on failure.
+        undo_types = sorted({
+            str(node.action.type)
+            for node in graph.nodes
+            if node.compensation is not None and node.action is not None
+        })
         context = _context(
             {"actor": payload.get("actor"), "policy": {"rules": [
-                {"action": action_types[item["op"]], "decision": "allow"}
-                for item in record.operations
+                {"action": item["apply"], "decision": "allow"} for item in planned
+            ] + [
+                {"action": action_type, "decision": "allow"} for action_type in undo_types
             ]}}, app.state.consent_store,
             credential=getattr(request.state, "credential", None),
             credentials=app.state.credentials,
@@ -5972,6 +5988,16 @@ def create_app(
         record.apply_execution_id = result.execution_id
         body = result.to_dict()
         body["preview_id"] = preview_id
+        # What would stand if a later operation failed, stated up front — and the
+        # engine's own compensation outcome after the fact. Neither is inferred here:
+        # `rollback` is computed from the graph the engine ran and `compensations` is
+        # the engine's report of what it actually undid.
+        body["rollback"] = {
+            **rollback,
+            "attempted": len(result.compensations),
+            "required": result.compensation_required,
+            "outcomes": [item.to_dict() for item in result.compensations],
+        }
         body["independent_verification"] = {
             "checks": sum(1 for node in result.nodes.values() if node.verification is not None),
             "verified": sum(1 for node in result.nodes.values() if node.verified is True),

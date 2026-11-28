@@ -724,7 +724,20 @@ class LaptopProvider(ActionProvider):
         engine = self._files_engine()
         path = action.parameters.get("path", "")
         content = action.parameters.get("content", "")
-        result = await asyncio.to_thread(engine.create, path, content)
+        if not isinstance(content, str):
+            raise ProviderError("content must be a string", FailureKind.INVALID_INPUT)
+        expected = action.parameters.get("expected_sha256")
+        if expected is not None and not isinstance(expected, str):
+            raise ProviderError("expected_sha256 must be a string", FailureKind.INVALID_INPUT)
+        if not expected:
+            # An undo written by a planning layer cannot know the digest a forward write
+            # will produce, so it asks for the one *this run* produced. Without this an
+            # undo that names no precondition would land unconditionally, overwriting a
+            # change made since the apply — the exact overwrite rollback must not do.
+            expected = engine.digest_written(str(path))
+        result = await asyncio.to_thread(
+            engine.create, path, content, expected or ""
+        )
         self._effects[action.action_id] = {
             "action_type": action.type,
             "idempotency_key": action.idempotency_key,
@@ -780,7 +793,12 @@ class LaptopProvider(ActionProvider):
         find = action.parameters.get("find", "")
         replace = action.parameters.get("replace", "")
         replace_all = bool(action.parameters.get("all", False))
-        result = await asyncio.to_thread(engine.edit, path, find, replace, replace_all)
+        expected = action.parameters.get("expected_sha256")
+        if expected is not None and not isinstance(expected, str):
+            raise ProviderError("expected_sha256 must be a string", FailureKind.INVALID_INPUT)
+        result = await asyncio.to_thread(
+            engine.edit, path, find, replace, replace_all, expected or ""
+        )
         self._effects[action.action_id] = {
             "action_type": action.type,
             "idempotency_key": action.idempotency_key,
@@ -1112,6 +1130,13 @@ class LaptopProvider(ActionProvider):
                 os.fsync(handle.fileno())
         except OSError as exc:
             raise ProviderError(f"cannot write {path!r}: {exc}", FailureKind.PROVIDER) from exc
+        if self.files is not None and not append:
+            # Recorded so a rollback of this run can precondition on what it wrote. An
+            # append is not recorded: it has no single producing digest, so restoring
+            # over it would be a different operation than the one asked for.
+            self.files.run_digests[resolved.relative] = hashlib.sha256(body).hexdigest()
+        elif self.files is not None:
+            self.files.run_digests.pop(resolved.relative, None)
         written = os.path.getsize(resolved.absolute)
         result = {
             "path": resolved.relative,

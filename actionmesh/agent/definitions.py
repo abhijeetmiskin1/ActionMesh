@@ -442,7 +442,7 @@ def device_definitions() -> list[ActionDefinition]:
         ),
         _def(
             "device.files.create", RiskLevel.HIGH, ["file.write"],
-            {"path": _S, "content": _S}, ["path", "content"],
+            {"path": _S, "content": _S, "expected_sha256": _S}, ["path", "content"],
             "Create one file inside the workspace root",
         ),
         _def(
@@ -462,7 +462,8 @@ def device_definitions() -> list[ActionDefinition]:
         ),
         _def(
             "device.files.edit", RiskLevel.HIGH, ["file.write"],
-            {"path": _S, "find": _S, "replace": _S, "all": _BOOL},
+            {"path": _S, "find": _S, "replace": _S, "all": _BOOL,
+             "expected_sha256": _S},
             ["path", "find", "replace"],
             "Replace text in one file inside the workspace root",
         ),

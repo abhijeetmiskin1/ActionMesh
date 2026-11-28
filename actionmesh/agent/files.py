@@ -33,6 +33,7 @@ stream name) for ``device.files.read``, ``files.preview`` for ``device.files.edi
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import fnmatch
 import hashlib
@@ -162,6 +163,25 @@ class FilesEngine:
 
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
+        #: The digest each path was written to during the run being executed, when one is
+        #: in progress. A rollback reads this so an undo can restore *without* overwriting
+        #: a newer change: the provider records what the forward write produced, and the
+        #: undo states it as a precondition. Empty between runs, so nothing carries over.
+        self.run_digests: dict[str, str] = {}
+
+    @contextlib.contextmanager
+    def run_scope(self) -> Any:
+        """Delimit one execution, so per-run write digests never outlive it."""
+        previous = self.run_digests
+        self.run_digests = {}
+        try:
+            yield self.run_digests
+        finally:
+            self.run_digests = previous
+
+    def digest_written(self, path: str) -> str:
+        """The digest this run last wrote ``path`` to, or ``""``."""
+        return self.run_digests.get(path.strip("/"), "")
 
     # -- public API: one method per device.files.X --------------------------------
     def list_(self, path: str, limit: int | None = None) -> dict[str, Any]:
@@ -403,13 +423,22 @@ class FilesEngine:
             )
         return {"path": resolved.relative, "size": total, "sha256": digest.hexdigest()}
 
-    def create(self, path: str, content: str) -> dict[str, Any]:
+    def create(self, path: str, content: str, expected_sha256: str = "") -> dict[str, Any]:
         """Write one confined file from scratch (HIGH ``file.write``).
 
         Goes through ``open_fd`` with ``O_NOFOLLOW``, so a symlink swapped in after the
         check fails to open instead of carrying the write out of the root. It does not
         create directories: :meth:`Workspace.open_fd` refuses a missing parent, and a
         phone that can lay down directory trees can reshape the workspace.
+
+        ``expected_sha256`` is an optional precondition: when given, the write proceeds
+        only if the file's current content hashes to it, and is refused otherwise. It is
+        how a rollback restores an earlier version *without* overwriting a newer change
+        somebody made since — the caller states what it believes is there, and a
+        mismatch is a conflict to report rather than an edit to force.
+
+        The digest is compared under the same pinned descriptor the write uses, so a
+        file replaced between the check and the write is refused rather than raced.
         """
         if not isinstance(content, str):
             raise ProviderError("content must be a string", FailureKind.INVALID_INPUT)
@@ -422,6 +451,11 @@ class FilesEngine:
             )
         resolved = _resolve(self.workspace, path)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if expected_sha256:
+            # Truncating first would destroy the very bytes being compared, so the
+            # precondition is checked on a read descriptor before any write flag is used.
+            self._require_current(resolved, expected_sha256)
+            flags = os.O_WRONLY | os.O_TRUNC
         fd = _open_fd(self.workspace, resolved, flags)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -433,7 +467,39 @@ class FilesEngine:
                 f"cannot create {path!r}: {exc}", FailureKind.PROVIDER
             ) from exc
         digest = hashlib.sha256(body).hexdigest()
+        self.run_digests[resolved.relative] = digest
         return {"path": resolved.relative, "bytes": len(body), "sha256": digest}
+
+    def _require_current(self, resolved: Any, expected: str) -> None:
+        """Refuse unless the file's content still hashes to ``expected``.
+
+        A missing file is a conflict too: the caller believed it was there, and writing
+        its old content over nothing is not a restore.
+        """
+        try:
+            fd = _open_fd(self.workspace, resolved, os.O_RDONLY | os.O_NONBLOCK)
+        except (ProviderError, OSError, PathEscape) as exc:
+            raise ProviderError(
+                f"{resolved.relative!r} is no longer present, so the recorded content "
+                "cannot be restored over it",
+                FailureKind.INVALID_INPUT,
+            ) from exc
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_WRITE_BYTES:
+                raise ProviderError(
+                    f"{resolved.relative!r} changed shape since the operation was "
+                    "recorded; refusing to overwrite it",
+                    FailureKind.INVALID_INPUT,
+                )
+            current = hashlib.sha256(handle.read()).hexdigest()
+        if current != expected:
+            raise ProviderError(
+                f"{resolved.relative!r} changed after the operation was applied, so "
+                "restoring the earlier content would overwrite that change; this is a "
+                "conflict for a person to resolve",
+                FailureKind.INVALID_INPUT,
+            )
 
     def rename(self, path: str, to: str) -> dict[str, Any]:
         """Rename inside the root. Both ends are resolved before anything moves."""
@@ -546,6 +612,7 @@ class FilesEngine:
         find: str,
         replace: str,
         all: bool = False,
+        expected_sha256: str = "",
     ) -> dict[str, Any]:
         """Replace text in one confined file — and show the change before it lands.
 
@@ -571,6 +638,15 @@ class FilesEngine:
         if len(body) > MAX_WRITE_BYTES:
             raise ProviderError(
                 f"{path!r} is larger than the {MAX_WRITE_BYTES} byte edit limit",
+                FailureKind.INVALID_INPUT,
+            )
+        if expected_sha256 and hashlib.sha256(body).hexdigest() != expected_sha256:
+            # A precondition that does not hold is a conflict, not a retry: the caller
+            # believed a particular content was here, and it is not.
+            raise ProviderError(
+                f"{path!r} changed after the operation was applied, so restoring the "
+                "earlier content would overwrite that change; this is a conflict for a "
+                "person to resolve",
                 FailureKind.INVALID_INPUT,
             )
         text, binary = _decode(body)
@@ -635,6 +711,7 @@ class FilesEngine:
                 f"the edited file does not match its preview: {path!r}",
                 FailureKind.PROVIDER,
             )
+        self.run_digests[resolved.relative] = digest
         return {
             "path": resolved.relative,
             "replacements": count,

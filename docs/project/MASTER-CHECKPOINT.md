@@ -68,6 +68,8 @@ acceptance in one app instance — see "Evidence state" below.
 | Restart in three placements (parked / after approval / after effect) | `VERIFIED_LIVE` — 43/43, `scripts/acceptance/restart_live.py` |
 | Cancellation and revocation | `VERIFIED_LIVE` — 23/23, `scripts/acceptance/cancel_revoke_live.py` |
 | MissionForge templates | `VERIFIED_INTEGRATION` (compiled through the real create route, real store) |
+| CausalXRay incidents | `VERIFIED_INTEGRATION` (coordinator loop, real store; two negative controls bite) |
+| ResourceGraph + dependency-aware recovery | `VERIFIED_UNIT` (population against a real project store; not yet exercised live) |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
@@ -137,14 +139,12 @@ inline — it does not take a service id.
 
 ## Next executable requirement
 
-**CausalXRay incident lifecycle wiring** (CR-*): `actionmesh/voiceos/causalxray.py` has
-`diagnose()`, `Hypothesis` and `Incident`, and `MissionStore` already has an `incidents`
-table with `save_incident` / `active_incident` / `incidents_for` — but nothing in the
-running system calls them, so a violation never opens an incident and a proposal cannot
-cite one. Wire the coordinator's violation path to open-or-continue an incident, attach
-the observation that attributed the fault, close it when the verdict returns to `met`,
-and carry its id onto the recovery attempt (the receipt already has an `incident` field
-waiting for it).
+**RealityFork apply and compensation** (RF-*): `actionmesh/agent/parallelworld.py` and
+`actionmesh/voiceos/mission_store.py`'s `operation_journal` / `operation_captures` hold
+a preview and a capture, and `uncertain_operations()` exists — but no path applies a
+previewed operation set with compensation on failure, or refuses to replay an uncertain
+one after a restart. The conflict-preservation rule (never overwrite newer user changes)
+is the invariant to build around.
 
 ## Remaining (not started or partial)
 
