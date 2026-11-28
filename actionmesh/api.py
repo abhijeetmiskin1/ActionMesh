@@ -2612,7 +2612,63 @@ def create_app(
             _voiceos_store().save_session(session)
         out = session.to_dict()
         out["description"] = describe_session(session)
+        # GoalGuard: what the *goal* looks like from what was observed, which is a
+        # different question from what the steps did. It is computed here rather than
+        # stored, because storing it would freeze an answer that a later observation
+        # should be able to change. `unknown` is the honest default: no step's success
+        # has ever counted as an observation of the goal.
+        out["goal_evidence"] = _goal_evidence_view(session)
         return out
+
+    def _goal_evidence_view(session: Any) -> dict[str, Any]:
+        """The goal's state as observation supports it, with the sources named.
+
+        Conditions that map to something a step *observed* are evaluated from that
+        observation; conditions that need a check nobody ran stay unanswered. Nothing
+        here re-reads the world — observation is the agent's job — so a condition with
+        no observation is reported as unknown rather than quietly assumed true.
+        """
+        from actionmesh.voiceos.goalguard import ConditionObservation, evaluate
+
+        observations: list[ConditionObservation] = []
+        for step in session.steps:
+            observed = step.observed or {}
+            if step.state in {"succeeded", "succeeded_unverified"} and step.analysis == {}:
+                # An action's own outcome is ``action_succeeded`` evidence and nothing
+                # more. It becomes that kind explicitly, so a step's success can never
+                # satisfy an app_running or file_exists condition by proximity.
+                observations.append(
+                    ConditionObservation(
+                        kind="action_succeeded",
+                        holds=True,
+                        source=f"execution:{step.execution_id or step.index}",
+                        detail=f"{step.action_type} reported success",
+                    )
+                )
+            # A condition the action's own observation can speak to: an app launch that
+            # reported the app now running is an ``app_running`` observation only when
+            # the provider said so in its observed fields.
+            if isinstance(observed, dict):
+                for kind in ("app_running", "file_exists", "process_running"):
+                    if observed.get(kind) is True:
+                        observations.append(
+                            ConditionObservation(
+                                kind=kind,
+                                holds=True,
+                                source=f"observation:{step.execution_id or step.index}",
+                                detail=str(observed.get(f"{kind}_detail") or ""),
+                            )
+                        )
+                    elif observed.get(kind) is False:
+                        observations.append(
+                            ConditionObservation(
+                                kind=kind,
+                                holds=False,
+                                source=f"observation:{step.execution_id or step.index}",
+                                detail=str(observed.get(f"{kind}_detail") or ""),
+                            )
+                        )
+        return evaluate(session.goal, tuple(observations)).as_dict()
 
     @app.post("/voiceos/sessions/{session_id}/run")
     async def voiceos_session_run(
