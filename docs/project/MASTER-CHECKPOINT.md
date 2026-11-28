@@ -64,15 +64,33 @@ acceptance in one app instance — see "Evidence state" below.
 
 | Area | State |
 |---|---|
+| Managed-service recovery, end to end | `VERIFIED_LIVE` (recorded above) |
+| Restart in three placements (parked / after approval / after effect) | `VERIFIED_LIVE` — 43/43, `scripts/acceptance/restart_live.py` |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
-| Restart reconciliation | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
+| Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
-| Start-up grace | `VERIFIED_UNIT` (simulated clock); not yet exercised against a real slow service |
-| Managed-service recovery, end to end | `VERIFIED_LIVE` as recorded above, before this work |
+| Start-up grace | `VERIFIED_UNIT` (simulated clock) plus the live slow-start scenario |
 
 The negative controls were confirmed to bite: removing the one-shot decision guard,
-replacing re-observation with a shortcut, or removing the reservation's state guard each
-fails the suite.
+replacing re-observation with a shortcut, removing the reservation's state guard, or
+removing the parked-repair re-proposal guard each fails the suite.
+
+## Live restart acceptance (what it proved, 2026-11-28)
+
+Real uvicorn backends, real SIGKILL, real disposable service, one profile per scenario:
+
+| Kill placed | Result |
+|---|---|
+| While the repair was parked | approval answered after restart, service came up, `met`; a duplicate approval was refused |
+| After the approval | restarted process observed `met`, `repairs=1`, no extra dispatch |
+| After the effect, before verification | effect landed before the kill, restarted process observed `met`, `repairs=1`, no replay |
+| Receipts | one verifying receipt per attempt in all three |
+
+Two defects were found **by this acceptance**, not by inspection: a mission re-proposed
+and re-reserved a repair on every cycle while the first was still parked (burning the
+whole budget before anyone approved), and `ACTIONMESH_EXECUTION_DB` — a variable nothing
+reads — left the execution and mission stores in memory, so an earlier version of the
+script would have "passed" a restart with nothing durable behind it.
 
 ## Acceptance environment (needed to reproduce a live run)
 
@@ -92,24 +110,20 @@ inline — it does not take a service id.
 
 ## Open defects / not done
 
-- Start-up grace is unit-tested only; a live slow-binding service has not been run.
-- A recovery receipt is not persisted anywhere permanent — it is computed on request
-  from the returned dicts, not written to the audit chain.
-- No live acceptance has yet covered: a restart in the middle of a real managed-service
-  recovery, revocation of a permission after approval, and duplicate approval
-  notifications arriving at two backend processes.
+- A recovery receipt is computed on request from stored attempt rows; it is not written
+  to the audit chain, so it is reproducible but not tamper-evident history.
+- Not yet exercised live: revoking a permission between approval and dispatch, and two
+  backend processes receiving the same approval concurrently (the single-app case is
+  covered by the one-shot claim).
+- The acceptance's scenario 3 depends on a 3-second startup delay to place the kill
+  after the effect; it is timing-dependent rather than synchronised on an event.
 
 ## Next executable requirement
 
-**Live restart acceptance for a managed service.** A script exists at
-`scripts/acceptance/restart_live.py`. It starts a real backend, registers a
-disposable service, creates a mission, then kills and restarts the backend with the
-kill placed in three different spots (parked / after approval / after the effect) and
-confirms: the service is not started twice, the restarted process observes the
-resource instead of replaying the effect, and the receipt over whatever happened
-verifies. **It is running end to end but has not yet been confirmed green** — that is
-the open item. Note the script starts a `POST /voiceos/missions` route (documented),
-which does not itself carry authority: `grants`/`permissions` in a mission body are 403.
+**Cancellation and revocation acceptance** (SF-01..07): cancel a mission while its repair
+is parked and confirm the approval can no longer act, revoke the consent a repair needs
+after approval and confirm the resume is refused, and do both against a real backend.
+The mission-control API and the reservation guard exist; the live evidence does not.
 
 ## Remaining (not started or partial)
 

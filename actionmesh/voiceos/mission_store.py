@@ -754,12 +754,29 @@ class MissionStore:
         ]
 
     @guarded
-    def settle_attempt(self, attempt_id: str, *, state: str, detail: str, now: float) -> None:
-        self.connection.execute(
-            "UPDATE mission_attempts SET state = ?, detail = ?, updated_at = ? "
-            "WHERE attempt_id = ?",
-            (state, detail, now, attempt_id),
-        )
+    def settle_attempt(
+        self, attempt_id: str, *, state: str, detail: str, now: float,
+        after: dict[str, Any] | None = None,
+    ) -> None:
+        """Close an attempt, optionally recording the observation that judged it.
+
+        ``after`` is what makes a recovery receipt bindable: a receipt is refused when it
+        has no after-observation, precisely so it can never claim a reading that did not
+        happen. Storing the observation here is how the reading that did happen becomes
+        attachable to the attempt rather than only to the mission.
+        """
+        if after is not None:
+            self.connection.execute(
+                "UPDATE mission_attempts SET state = ?, detail = ?, updated_at = ?, "
+                " after_json = ? WHERE attempt_id = ?",
+                (state, detail, now, json.dumps(after, sort_keys=True, default=str), attempt_id),
+            )
+        else:
+            self.connection.execute(
+                "UPDATE mission_attempts SET state = ?, detail = ?, updated_at = ? "
+                "WHERE attempt_id = ?",
+                (state, detail, now, attempt_id),
+            )
         self.connection.commit()
 
     @guarded

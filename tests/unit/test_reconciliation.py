@@ -159,6 +159,8 @@ class TestUnknownEffectsAreNotReplayed(_MissionCase):
         self.assertEqual(calls, ["m1"], "the resource was read exactly once")
         attempts = self.store.attempts_for("m1")
         self.assertEqual(attempts[0]["state"], RecoveryState.RECOVERED.value)
+        # The reading that judged it is stored on the attempt, so a receipt can bind it.
+        self.assertEqual(attempts[0]["after"].get("verdict"), "met")
         loaded = self.store.get_mission("m1")
         assert loaded is not None
         self.assertIs(loaded[0].verdict, Verdict.MET, "the verdict is the fresh observation")

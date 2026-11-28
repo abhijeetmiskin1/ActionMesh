@@ -59,11 +59,18 @@ def _attempt_state(value: str) -> RecoveryState | None:
         return None
 
 
-def _settle_attempt(store: Any, attempt_id: str, *, state: str, detail: str) -> None:
+def _settle_attempt(
+    store: Any, attempt_id: str, *, state: str, detail: str,
+    after: dict[str, Any] | None = None,
+) -> None:
     setter = getattr(store, "settle_attempt", None)
     if not callable(setter):
         return
     try:
+        setter(attempt_id, state=state, detail=detail, now=time.time(), after=after)
+    except TypeError:
+        # A store without the optional observation still settles; the receipt will say
+        # so rather than the attempt being left open.
         setter(attempt_id, state=state, detail=detail, now=time.time())
     except Exception:
         return
@@ -157,7 +164,8 @@ async def reconcile_attempts(
         mission, due = loaded
         observed = await _observe(observer, mission)
         state, detail = _outcome(observed)
-        _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail)
+        _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail,
+                        after=observed.as_dict())
         if state is RecoveryState.RECOVERED:
             summary["recovered"] += 1
         elif state is RecoveryState.FAILED:
