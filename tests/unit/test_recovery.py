@@ -1,0 +1,195 @@
+"""Recovery — propose, authorize, dispatch, and judge from a fresh observation.
+
+The three ways this goes wrong, each held shut here:
+
+* a successful command is reported as a recovered service;
+* a repair runs for a condition that already healed while the approval was pending;
+* an attempt is spent twice, or reported as recovered when its observer could not look.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from actionmesh.voiceos.continuum_mission import (
+    Lifecycle,
+    Mission,
+    RecoveryPolicy,
+    Verdict,
+)
+from actionmesh.voiceos.coordinator import ObservationResult
+from actionmesh.voiceos.mission_store import MissionStore
+from actionmesh.voiceos.recovery import (
+    Proposal,
+    RecoveryRunner,
+    RecoveryState,
+    proposal_digest,
+    propose,
+)
+
+
+class Case(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="recovery-")
+        self.store = MissionStore(str(Path(self.dir, "m.db")))
+        self.now = 1000.0
+        self.mission = Mission(
+            mission_id="m1", objective="keep api up", state=Lifecycle.ACTIVE,
+            recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=2,
+            resources=("svc-api",), device_id="laptop-1",
+            success_conditions=({"kind": "http_service"},),
+        )
+        self.store.save_mission(self.mission, next_observation_at=900.0)
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def runner(self, verdicts, *, allowed=True, executed=None) -> RecoveryRunner:
+        """A runner whose observer returns ``verdicts`` in order, one per call."""
+        queue = list(verdicts)
+
+        def observer(mission):
+            return ObservationResult(queue.pop(0) if queue else Verdict.UNKNOWN)
+
+        class Decision:
+            def __init__(self, ok):
+                self.allowed = ok
+                self.reason = "" if ok else "the proposal is not authorized"
+
+        async def execute(mission, proposal):
+            self.executed.append(proposal.action_type)
+            return type("R", (), {"execution_id": "exec-1"})()
+
+        self.executed: list[str] = []
+        return RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(allowed), clock=lambda: self.now,
+        )
+
+    def proposal(self) -> Proposal:
+        return Proposal(
+            proposal_id="p1", mission_id="m1", action_type="device.server.start",
+            parameters={"name": "api"}, resource="svc-api", device_id="laptop-1",
+            reason="api is not running",
+        )
+
+
+class TestRecoveryIsJudgedByObservation(Case):
+    def test_a_successful_dispatch_with_a_healthy_after_observation_recovers(self) -> None:
+        import asyncio
+        runner = self.runner([Verdict.VIOLATED, Verdict.MET])
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.RECOVERED)
+        self.assertEqual(self.executed, ["device.server.start"])
+        self.assertIs(self.mission.verdict, Verdict.MET)
+
+    def test_a_successful_dispatch_that_leaves_it_broken_is_not_recovered(self) -> None:
+        import asyncio
+        # The command worked and the service is still down. The attempt stays spent.
+        runner = self.runner([Verdict.VIOLATED, Verdict.VIOLATED])
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.FAILED)
+        self.assertIn("still does not hold", attempt.detail)
+        self.assertIsNot(self.mission.verdict, Verdict.MET)
+
+    def test_an_observer_that_could_not_look_does_not_report_recovery(self) -> None:
+        import asyncio
+        runner = self.runner([Verdict.VIOLATED, Verdict.UNKNOWN])
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.UNKNOWN)
+        self.assertNotEqual(self.mission.verdict, Verdict.MET)
+
+
+class TestNoRepairWhenItIsNotNeeded(Case):
+    def test_a_condition_that_healed_before_dispatch_is_not_restarted(self) -> None:
+        import asyncio
+        # It recovered while the approval was pending.
+        runner = self.runner([Verdict.MET])
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.CANCELLED)
+        self.assertEqual(self.executed, [], "nothing was dispatched")
+        self.assertEqual(self.mission.repairs, 0, "no attempt was spent")
+
+    def test_a_refused_authorization_dispatches_nothing(self) -> None:
+        import asyncio
+        runner = self.runner([Verdict.VIOLATED], allowed=False)
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.CANCELLED)
+        self.assertEqual(self.executed, [])
+        self.assertEqual(self.mission.repairs, 0)
+
+
+class TestTheBudgetIsSpentOnce(Case):
+    def test_an_exhausted_budget_refuses_the_attempt_before_dispatch(self) -> None:
+        import asyncio
+        self.mission.repairs = 2
+        self.mission.max_repairs = 2
+        self.store.save_mission(self.mission, next_observation_at=900.0)
+        runner = self.runner([Verdict.VIOLATED, Verdict.MET])
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.ESCALATED)
+        self.assertEqual(self.executed, [])
+
+    def test_a_dispatch_that_threw_is_interrupted_not_failed(self) -> None:
+        import asyncio
+
+        async def boom(mission, proposal):
+            raise RuntimeError("socket died mid-dispatch")
+
+        runner = RecoveryRunner(
+            store=self.store,
+            observer=lambda m: ObservationResult(Verdict.VIOLATED),
+            execute=boom,
+            authorize=lambda m, p: type("D", (), {"allowed": True, "reason": ""})(),
+            clock=lambda: self.now,
+        )
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.INTERRUPTED)
+        self.assertIn("dispatch failed", attempt.detail)
+
+
+class TestProposalBinding(unittest.TestCase):
+    def test_the_digest_covers_parameters_and_mission(self) -> None:
+        a = proposal_digest("device.server.start", {"name": "api"}, "m1")
+        b = proposal_digest("device.server.start", {"name": "api"}, "m2")
+        c = proposal_digest("device.server.start", {"name": "web"}, "m1")
+        self.assertNotEqual(a, b, "an approval cannot move between missions")
+        self.assertNotEqual(a, c, "a different service is a different approval")
+
+    def test_key_order_does_not_change_the_digest(self) -> None:
+        a = proposal_digest("t", {"a": 1, "b": 2}, "m")
+        b = proposal_digest("t", {"b": 2, "a": 1}, "m")
+        self.assertEqual(a, b)
+
+
+class TestProposalNeedsARegisteredCapability(unittest.TestCase):
+    def _mission(self) -> Mission:
+        return Mission(mission_id="m", objective="o", resources=("svc",),
+                       success_conditions=({"kind": "http_service"},))
+
+    def test_no_proposal_when_the_capability_is_not_registered(self) -> None:
+        # No generic shell fallback: if nothing registered can repair it, escalate.
+        result = propose(self._mission(), fault="process_exited",
+                         known=lambda name: False, resolve_target=lambda m: {"name": "api"})
+        self.assertIsNone(result)
+
+    def test_a_registered_restart_is_proposed_with_its_reason(self) -> None:
+        result = propose(self._mission(), fault="process_exited",
+                         known=lambda name: name == "device.server.start",
+                         resolve_target=lambda m: {"name": "api"})
+        assert result is not None
+        self.assertEqual(result.action_type, "device.server.start")
+        self.assertIn("not running", result.reason)
+        self.assertIn("api", result.reason)
+
+    def test_an_unresolvable_resource_produces_no_proposal(self) -> None:
+        result = propose(self._mission(), fault="process_exited",
+                         known=lambda name: True, resolve_target=lambda m: None)
+        self.assertIsNone(result)
+
+
+
+if __name__ == "__main__":
+    unittest.main()

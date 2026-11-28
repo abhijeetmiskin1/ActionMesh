@@ -71,9 +71,14 @@ class ObservationResult:
                 "reason": self.reason, "fault": self.fault}
 
 
-#: ``observer(mission) -> ObservationResult``. Raises nothing the coordinator must know
-#: about: an exception is caught and reported as an unknown observation with the error.
-Observer = Callable[[Mission], ObservationResult]
+#: ``observer(mission)`` returning an :class:`ObservationResult`, or a coroutine
+#: yielding one. Both are accepted because the production observer executes a
+#: capability (asynchronous) while a test's is usually a plain function; the
+#: coordinator bridges them in :func:`_resolve_observation`.
+#:
+#: Raises nothing the coordinator must know about: an exception is caught and reported
+#: as an unknown observation with the error.
+Observer = Callable[[Mission], Any]
 
 
 @dataclass
@@ -94,6 +99,25 @@ class CycleResult:
             "failed": [{"mission": m, "error": e} for m, e in self.failed],
             "transitions": [{"mission": m, "to": s} for m, s in self.transitions],
         }
+
+
+def _resolve_observation(observer: Observer, mission: Mission) -> ObservationResult:
+    """Run an observer, awaiting it when it is a coroutine function.
+
+    The production observer executes a capability, which is inherently asynchronous —
+    it awaits the executor. The coordinator's contract is synchronous because a cycle
+    runs in a worker thread, so the two are bridged here rather than making every
+    caller care which kind of observer it was given.
+
+    ``asyncio.run`` is correct here: a cycle is already off the event loop (the
+    scheduler runs it in a thread), so there is no running loop to nest inside.
+    """
+    result = observer(mission)
+    if hasattr(result, "__await__"):
+        import asyncio
+
+        result = asyncio.run(result)  # type: ignore[arg-type]
+    return result
 
 
 class Coordinator:
@@ -174,7 +198,7 @@ class Coordinator:
             return
 
         try:
-            observation = self.observer(mission)
+            observation = _resolve_observation(self.observer, mission)
         except Exception as exc:
             # An observer that raised tells us nothing about the resource. Reporting it
             # as a violation would start repairs for a goal that may be fine.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
@@ -95,6 +97,7 @@ from actionmesh.voiceos.automation_run import Runner, schedule_next
 from actionmesh.voiceos.automation_scheduler import Scheduler, summarize_run
 from actionmesh.voiceos.automation_store import AutomationStore
 from actionmesh.voiceos.continuum import Continuum, GoalContract, GoalState
+from actionmesh.voiceos.coordinator import Coordinator
 from actionmesh.voiceos.diagnosis import unobserved
 from actionmesh.voiceos.diagnosis_flow import (
     analysis_step,
@@ -114,9 +117,11 @@ from actionmesh.voiceos.llm import (
     llm_config_from_env,
 )
 from actionmesh.voiceos.mission_budget import MissionBudget, MissionLimits
+from actionmesh.voiceos.mission_store import MissionStore
 from actionmesh.voiceos.models import Conversation
 from actionmesh.voiceos.project_goals import ProjectGoalStore
 from actionmesh.voiceos.reasoning import describe_session
+from actionmesh.voiceos.runtime_observer import RuntimeObserver
 from actionmesh.voiceos.targeting import TargetChoice, default_target
 from actionmesh.voiceos.targeting import current as targeting_current
 from actionmesh.voiceos.targeting import resolve as resolve_target
@@ -226,6 +231,91 @@ def _context(
     )
 
 
+def _resolve_mission_resource(state: Any) -> Any:
+    """Turn a mission's resource reference into capability arguments.
+
+    A mission names a resource the way a person would — a registered service id, a
+    workspace-relative path. The capability needs the row behind it: a service's name,
+    health path and expected status, which only the project store holds.
+
+    Returns ``None`` when the resource does not resolve, which the observer reports as
+    ``UNKNOWN``: a mission pointing at something that is gone says nothing about whether
+    that thing is healthy.
+    """
+
+    def resolve(mission: Any, contract: str, resource: str) -> tuple[dict[str, Any] | None, Any]:
+        if contract in {"http_service", "managed_process"}:
+            store = getattr(state, "project_goal_store", None)
+            if store is None:
+                return None, None
+            service = store.get_service(resource)
+            if service is None:
+                return None, None
+            if contract == "http_service":
+                return (
+                    {
+                        "name": service["name"],
+                        "health_path": service["health_path"],
+                        "expected_status": service["expected_status"],
+                        "service_id": service["service_id"],
+                    },
+                    service.get("expected_status"),
+                )
+            return {"name": service["name"]}, None
+        if contract in {"file_exists", "file_sha256"}:
+            return {"path": resource}, mission.success_conditions[0].get("expected")
+        if contract == "app_running":
+            return {"app": resource}, None
+        return None, None
+
+    return resolve
+
+
+async def _mission_scheduler(app: FastAPI, stop: asyncio.Event) -> None:
+    """Run the mission coordinator until ``stop``.
+
+    One cycle per interval, in a worker thread because observation executes a
+    capability and that call blocks. The loop owns nothing: each cycle reads the store,
+    takes leases and writes back, so a restart resumes from disk rather than from
+    whatever this process was holding.
+
+    A cycle that raises is recorded and the loop continues. A coordinator that died on
+    one bad mission would leave every other mission unobserved with no sign why.
+    """
+    coordinator = getattr(app.state, "mission_coordinator", None)
+    if coordinator is None:
+        return
+    interval = float(getattr(app.state, "mission_interval_s", 15.0))
+    while not stop.is_set():
+        try:
+            result = await asyncio.to_thread(coordinator.cycle)
+            app.state.mission_last_cycle = result.as_dict()
+            app.state.mission_last_cycle_at = time.time()
+            app.state.mission_coordinator_error = ""
+        except Exception as exc:
+            app.state.mission_coordinator_error = f"{type(exc).__name__}: {exc}"
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+        except TimeoutError:
+            continue
+
+
+async def _close_missions(state: Any) -> None:
+    """Release leases this process holds and close the store.
+
+    Releasing on shutdown is deliberate: the next process can take the missions over
+    immediately instead of waiting for a lease to expire. It is safe because the
+    coordinator only released what it had finished with — an in-flight dispatch keeps
+    its lease until its own attempt settles.
+    """
+    store = getattr(state, "mission_store", None)
+    if store is None:
+        return
+    # Closing a store that is already gone is not a shutdown failure.
+    with contextlib.suppress(Exception):
+        store.close()
+
+
 def _is_local(request: Request) -> bool:
     """True for a request that arrived over loopback.
 
@@ -290,10 +380,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     continuum_task = asyncio.create_task(continuum.monitor(stop))
     goal_monitor = getattr(app.state, "project_goal_monitor", None)
     goal_monitor_task = asyncio.create_task(goal_monitor(stop)) if callable(goal_monitor) else None
+    # The persistent-mission coordinator. Started here and nowhere else, so the same
+    # process that serves requests is the one that observes resources — there is no
+    # second entry point and no test harness required to run an autonomous mission.
+    coordinator_task = None
+    coordinator = getattr(app.state, "mission_coordinator", None)
+    if coordinator is not None:
+        coordinator_task = asyncio.create_task(_mission_scheduler(app, stop))
     try:
         yield
     finally:
         stop.set()
+        # The coordinator first: it is the thing that dispatches, so nothing new may
+        # start before the stores it writes to are closed.
+        if coordinator_task is not None:
+            await asyncio.gather(coordinator_task, return_exceptions=True)
+        await _close_missions(app.state)
         await asyncio.gather(continuum_task, return_exceptions=True)
         if goal_monitor_task is not None:
             await asyncio.gather(goal_monitor_task, return_exceptions=True)
@@ -941,6 +1043,35 @@ def create_app(
     # The socket the desktop planner calls. Kept on state so the status route can ask it
     # what the shell actually has configured, rather than inferring from a construct.
     app.state.voiceos_bridge = bridge_config
+
+    #: The mission store and coordinator. Created here, started by the lifespan, so an
+    #: application that is merely constructed (a test, a CLI) does not begin observing
+    #: resources — only a running service does.
+    #:
+    #: The store shares the profile's data directory with the other stores but keeps
+    #: its own tables: a mission journal is the record of what the system did to
+    #: somebody's machine, and clearing conversations must not delete it.
+    # Beside the execution ledger when one is configured, so a deployment that persists
+    # executions persists missions too; an in-memory deployment keeps both in memory.
+    mission_db = (
+        Path(str(app_config.execution_db_path)).with_name("missions.db")
+        if app_config.execution_db_path
+        else ":memory:"
+    )
+    try:
+        app.state.mission_store = MissionStore(mission_db)
+    except Exception as exc:
+        # A store that will not open is a degraded runtime, not a failed startup: the
+        # rest of the product still works, and the health route says what is wrong.
+        app.state.mission_store = None
+        app.state.mission_store_error = f"{type(exc).__name__}: {exc}"
+    else:
+        app.state.mission_store_error = ""
+    app.state.mission_coordinator = None
+    app.state.mission_coordinator_error = ""
+    app.state.mission_interval_s = float(
+        (os.getenv("ACTIONMESH_MISSION_INTERVAL_S") or "15").strip() or 15
+    )
     #: What the model may propose. A model-backed planner *wraps* the deterministic
     #: one rather than replacing it: every failure path answers from the rules and
     #: says so, so a request is never silently answered by a machine that stayed
@@ -2952,6 +3083,24 @@ def create_app(
     )
     project_goal_store = ProjectGoalStore(goal_database)
     app.state.project_goal_store = project_goal_store
+
+    if app.state.mission_store is not None:
+        # The observer runs the registered observation capabilities through the same
+        # continuum runner every other action uses, so a mission's read is subject to
+        # the same policy, executor and verifier as anything else.
+        observer = RuntimeObserver(
+            continuum=app.state.continuum,
+            registry=engine.registry,
+            resolve=_resolve_mission_resource(app.state),
+            device_id=_voiceos_local_device_id(),
+        )
+        app.state.mission_coordinator = Coordinator(
+            app.state.mission_store,
+            observer=observer.observe,
+            holder=f"coordinator-{os.getpid()}",
+        )
+        app.state.mission_observer = observer
+
     laptop_provider = next(
         (item for item in getattr(engine, "providers", ()) if isinstance(item, LaptopProvider)), None,
     )

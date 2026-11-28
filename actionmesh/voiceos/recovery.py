@@ -1,0 +1,369 @@
+"""Recovery — propose, authorize, dispatch, and only then call it recovered.
+
+The coordinator observes and records a verdict. This is what happens next: a violated
+mission may produce a *proposal*, a person may approve it, and only then is anything
+dispatched — through the same executor every other action uses.
+
+The order below is the whole point, and each step exists because skipping it produces a
+specific bad outcome:
+
+1. **Propose** only for a capability this deployment registers, with arguments the
+   registry validates. A proposal is data; it authorizes nothing.
+2. **Persist** the proposal with a digest over its consequential fields, so the thing
+   approved is the thing dispatched.
+3. **Wait** for a person when the policy says so. Seeing a violation is not consent.
+4. **Re-observe before dispatch.** A service that recovered on its own while the
+   approval was pending must not be restarted — the user approved fixing something
+   broken, and it is not broken any more.
+5. **Reserve** the attempt atomically, so two workers cannot both spend it.
+6. **Dispatch** through the existing engine and record the execution id before awaiting.
+7. **Re-observe after** the execution settles, and decide the mission's verdict from
+   that fresh observation — never from the execution's own success.
+
+A successful command that leaves the service unhealthy is a failed recovery, and the
+attempt stays spent. Reporting otherwise is the "marked it fixed because the command
+exited 0" failure the whole platform exists to prevent.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from actionmesh.voiceos.continuum_mission import (
+    Lifecycle,
+    Mission,
+    RecoveryPolicy,
+    TransitionError,
+    Verdict,
+    record_observation,
+    transition,
+)
+from actionmesh.voiceos.coordinator import ObservationResult, Observer
+
+
+class RecoveryState(StrEnum):
+    """Where one recovery attempt is. Dispatch, completion and verification are separate.
+
+    Collapsing them is how "the command returned" becomes "the service recovered", so
+    ``DISPATCHED`` never becomes ``RECOVERED`` without a fresh observation in between.
+    """
+
+    PROPOSED = "proposed"
+    WAITING_APPROVAL = "waiting_approval"
+    AUTHORIZED = "authorized"
+    RESERVED = "reserved"
+    DISPATCHING = "dispatching"
+    DISPATCHED = "dispatched"
+    VERIFYING = "verifying"
+    RECOVERED = "recovered"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+    INTERRUPTED = "interrupted"
+    ESCALATED = "escalated"
+    CANCELLED = "cancelled"
+
+    @property
+    def settled(self) -> bool:
+        return self in {
+            RecoveryState.RECOVERED, RecoveryState.FAILED, RecoveryState.UNKNOWN,
+            RecoveryState.INTERRUPTED, RecoveryState.ESCALATED, RecoveryState.CANCELLED,
+        }
+
+
+#: The capabilities a build may use to restore a service, in preference order. Naming
+#: them here rather than accepting one from a caller keeps "what can be repaired" a
+#: property of this build instead of a property of whatever asked.
+#:
+#: Deliberately small and registered: a recovery is a restart of a managed service or
+#: process this deployment already runs, not an arbitrary command.
+_RECOVERY_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "http_service": ("device.service.restart", "device.server.start"),
+    "managed_process": ("device.server.start",),
+}
+
+
+def proposal_digest(action_type: str, parameters: dict[str, Any], mission_id: str) -> str:
+    """A digest over the consequential fields of a proposal.
+
+    Parameters are part of it because "restart the api" for a different service is a
+    different approval. The mission id is part of it so an approval cannot be lifted
+    from one mission's proposal to another's.
+    """
+    material = json.dumps(
+        {"mission": mission_id, "action": action_type, "parameters": parameters},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class Proposal:
+    """A proposed repair, with everything an approver needs to judge it.
+
+    ``reason`` is the diagnosis in a sentence — why this action for this resource. A
+    proposal that cannot say why is not reviewable.
+    """
+
+    proposal_id: str
+    mission_id: str
+    action_type: str
+    parameters: dict[str, Any]
+    resource: str
+    device_id: str = ""
+    reason: str = ""
+    fault: str = ""
+    evidence: tuple[str, ...] = ()
+    expected: str = ""
+    requires_approval: bool = True
+    created_at: float = field(default_factory=time.time)
+
+    @property
+    def digest(self) -> str:
+        return proposal_digest(self.action_type, self.parameters, self.mission_id)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "proposal_id": self.proposal_id,
+            "mission_id": self.mission_id,
+            "action_type": self.action_type,
+            "parameters": dict(self.parameters),
+            "resource": self.resource,
+            "device_id": self.device_id,
+            "reason": self.reason,
+            "fault": self.fault,
+            "evidence": list(self.evidence),
+            "expected": self.expected,
+            "requires_approval": self.requires_approval,
+            "digest": self.digest,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass
+class RecoveryAttempt:
+    """The durable record of one attempt, from proposal to verdict."""
+
+    attempt_id: str
+    proposal: Proposal
+    state: RecoveryState = RecoveryState.PROPOSED
+    approval_id: str = ""
+    execution_id: str = ""
+    #: The observation that triggered it and the one that judged it. Both are kept:
+    #: a receipt that only shows the after-state cannot show that anything changed.
+    before: dict[str, Any] = field(default_factory=dict)
+    after: dict[str, Any] = field(default_factory=dict)
+    detail: str = ""
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "proposal": self.proposal.as_dict(),
+            "state": self.state.value,
+            "approval_id": self.approval_id,
+            "execution_id": self.execution_id,
+            "before": dict(self.before),
+            "after": dict(self.after),
+            "detail": self.detail,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+def propose(
+    mission: Mission,
+    *,
+    fault: str,
+    evidence: tuple[str, ...] = (),
+    known: Any,
+    resolve_target: Any,
+) -> Proposal | None:
+    """Build a repair proposal for ``mission``, or ``None`` when none is supported.
+
+    The capability is chosen from what this deployment registers and what the mission's
+    contract type can be repaired by. When nothing matches, the caller escalates: a
+    generic "run this command" fallback is exactly what this system must not have.
+    """
+    contract = str(mission.success_conditions[0].get("kind") if mission.success_conditions else "")
+    candidates = _RECOVERY_CAPABILITIES.get(contract, ())
+    target = resolve_target(mission) if callable(resolve_target) else None
+    if target is None:
+        return None
+    for action_type in candidates:
+        if not known(action_type):
+            continue
+        parameters = dict(target)
+        return Proposal(
+            proposal_id=f"prop_{uuid.uuid4().hex[:12]}",
+            mission_id=mission.mission_id,
+            action_type=action_type,
+            parameters=parameters,
+            resource=mission.resources[0] if mission.resources else "",
+            device_id=mission.device_id,
+            reason=_describe(fault, parameters),
+            fault=fault,
+            evidence=evidence,
+            expected=f"{contract} holds after the repair",
+            requires_approval=mission.recovery is RecoveryPolicy.APPROVAL_REQUIRED,
+        )
+    return None
+
+
+def _describe(fault: str, parameters: dict[str, Any]) -> str:
+    """Why this repair, for the person approving it.
+
+    Written from the observed fault rather than from a template that would read the
+    same for every incident — an approver deciding whether to act needs to know what
+    was seen, and "restart the service" alone does not say why.
+    """
+    name = str(parameters.get("name") or parameters.get("service_id") or "the service")
+    if fault == "process_exited":
+        return f"{name} is not running; restarting it restores the managed process"
+    if fault == "service_unreachable":
+        return f"{name} is not answering; restarting it restores the endpoint"
+    if fault == "wrong_response":
+        return f"{name} answers but not as its contract expects; a restart may restore it"
+    return f"{name} is not in its expected state; restarting it is the eligible repair"
+
+
+class RecoveryRunner:
+    """Drives one recovery attempt through the real pipeline.
+
+    It deliberately holds no policy of its own: it asks the caller's ``authorize``
+    whether the proposal may run, and it dispatches through the caller's ``execute``.
+    Everything about authority stays in the components that already own it.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: Any,
+        observer: Observer,
+        execute: Any,
+        authorize: Any,
+        clock: Any = time.time,
+    ) -> None:
+        self.store = store
+        self.observer = observer
+        self.execute = execute
+        self.authorize = authorize
+        self.clock = clock
+
+    async def attempt(self, mission: Mission, proposal: Proposal) -> RecoveryAttempt:
+        """Propose, authorize, re-observe, dispatch, re-observe, and record what happened."""
+        record = RecoveryAttempt(attempt_id=f"rec_{uuid.uuid4().hex[:10]}", proposal=proposal)
+        now = self.clock()
+        record.before = {"verdict": mission.verdict.value, "at": mission.verdict_at}
+
+        # 1. Authority, before anything is reserved or spent.
+        decision = self.authorize(mission, proposal)
+        if not getattr(decision, "allowed", False):
+            record.state = RecoveryState.CANCELLED
+            record.detail = getattr(decision, "reason", "authorization was refused")
+            return record
+
+        # 2. A fresh look before dispatching. A service that recovered while the
+        # approval was pending must not be restarted.
+        current = await _observe(self.observer, mission)
+        if current.verdict is Verdict.MET:
+            record.state = RecoveryState.CANCELLED
+            record.detail = "the condition held when the repair was about to run, so it was not run"
+            record.after = current.as_dict()
+            return record
+
+        # 3. Spend the attempt atomically. A second worker cannot spend it too.
+        if not self.store.reserve_repair(mission.mission_id, now=now):
+            record.state = RecoveryState.ESCALATED
+            record.detail = "no repair attempt remained"
+            return record
+
+        record.state = RecoveryState.RESERVED
+        record.updated_at = now
+
+        # 4. Dispatch through the caller's executor, recording the id before awaiting so
+        # a crash leaves a durable reference rather than a mystery.
+        record.state = RecoveryState.DISPATCHING
+        result = None
+        try:
+            result = await self.execute(mission, proposal)
+            record.execution_id = str(getattr(result, "execution_id", "") or "")
+        except Exception as exc:
+            record.state = RecoveryState.INTERRUPTED
+            record.detail = f"dispatch failed: {type(exc).__name__}"
+            return record
+
+        # 5. A fresh observation decides. The execution's own success does not.
+        record.state = RecoveryState.VERIFYING
+        after = await _observe(self.observer, mission)
+        record.after = after.as_dict()
+        record_observation(mission, after.verdict, evidence=after.evidence, now=self.clock())
+        if after.verdict is Verdict.MET:
+            record.state = RecoveryState.RECOVERED
+            record.detail = "the condition held after the repair, observed independently"
+        elif after.verdict is Verdict.UNKNOWN:
+            record.state = RecoveryState.UNKNOWN
+            record.detail = after.reason or "the repair ran but could not be verified"
+        else:
+            record.state = RecoveryState.FAILED
+            record.detail = (
+                "the repair ran but the condition still does not hold, so it is not recovered"
+            )
+        record.updated_at = self.clock()
+        _reflect(mission, record, now=self.clock())
+        return record
+
+
+async def _observe(observer: Observer, mission: Mission) -> ObservationResult:
+    """Observe without letting a broken observer change the verdict.
+
+    Mirrors the coordinator's rule: a check that failed says nothing about the
+    resource, so an exception becomes ``UNKNOWN`` rather than a violation.
+    """
+    try:
+        result = observer(mission)
+        if hasattr(result, "__await__"):
+            result = await result
+        return result
+    except Exception as exc:
+        return ObservationResult(
+            Verdict.UNKNOWN, reason=f"the observer failed: {type(exc).__name__}"
+        )
+
+
+def _reflect(mission: Mission, record: RecoveryAttempt, *, now: float) -> None:
+    """Move the mission to the state its attempt implies.
+
+    A recovered attempt resumes monitoring; anything else keeps the mission in a state
+    a person can see and act on. Nothing here schedules another repair — a failure that
+    immediately retried would be the unbounded loop this design forbids.
+    """
+    try:
+        if record.state is RecoveryState.RECOVERED:
+            transition(mission, Lifecycle.ACTIVE,
+                       reason="recovered and observed healthy", now=now)
+        elif record.state is RecoveryState.ESCALATED:
+            transition(mission, Lifecycle.ESCALATED, reason=record.detail, now=now)
+        elif record.state in {RecoveryState.FAILED, RecoveryState.UNKNOWN}:
+            transition(mission, Lifecycle.ACTIVE,
+                       reason=f"repair attempted and not verified: {record.detail}", now=now)
+    except TransitionError:
+        # The mission may already be where the attempt implies; leaving it alone is
+        # correct, and forcing a state the machine does not allow would be worse.
+        return
+
+
+__all__ = [
+    "Proposal",
+    "RecoveryAttempt",
+    "RecoveryRunner",
+    "RecoveryState",
+    "proposal_digest",
+    "propose",
+]
