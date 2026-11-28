@@ -81,8 +81,9 @@ test('every purpose reports a status, and an unknown purpose is refused', async 
     // No key material: the object has no field that could hold one.
     assert.deepEqual(
       Object.keys(answer.status).sort(),
-      ['detail', 'encryptionAvailable', 'endpoint', 'hasKey', 'legacy', 'model', 'provider',
-        'providerLabel', 'purpose', 'state', 'testedAt', 'text', 'timeout'],
+      ['detail', 'encryptionAvailable', 'endpoint', 'hasKey', 'legacy', 'localInference',
+        'model', 'provider', 'providerLabel', 'purpose', 'state', 'testedAt', 'text',
+        'timeout'],
     );
   }
   for (const bad of ['admin', 'CHAT', '', null, 7, 'chat ']) {

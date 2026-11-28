@@ -18,24 +18,48 @@ import unittest
 from actionmesh.voiceos.llm import AVAILABLE_PROVIDERS
 from actionmesh.voiceos.trust_switch import (
     CircuitBreaker,
+    ExecutionClass,
     Privacy,
     TokenBudget,
     TrustSwitch,
     classify,
+    execution_class,
     is_local,
     rank,
 )
 
 
 class TestLocality(unittest.TestCase):
-    def test_a_loopback_endpoint_is_local(self) -> None:
+    """Loopback is a *listener* fact, never an *upstream* fact.
+
+    These tests changed direction deliberately: the earlier version treated any
+    loopback endpoint as local, which is the exact assumption that lets a gateway
+    forwarding to a cloud API receive content the user meant to keep on the machine.
+    A known local runtime at loopback is local; a generic provider id at loopback is
+    unknown, and unknown does not clear confidential content.
+    """
+
+    def test_a_known_local_runtime_at_loopback_is_local(self) -> None:
         for endpoint in (
             "http://localhost:1234/v1",
             "http://127.0.0.1:11434",
             "http://[::1]:8080",
         ):
             with self.subTest(endpoint=endpoint):
-                self.assertTrue(is_local("desktop", endpoint))
+                self.assertTrue(is_local("lmstudio", endpoint))
+                self.assertTrue(is_local("ollama", endpoint))
+
+    def test_a_generic_provider_at_loopback_is_not_proven_local(self) -> None:
+        for provider in ("desktop", "openai_compatible"):
+            with self.subTest(provider=provider):
+                self.assertFalse(is_local(provider, "http://localhost:1234/v1"))
+
+    def test_a_declared_local_runtime_at_loopback_is_local(self) -> None:
+        # The declaration is the operator's own statement about their own endpoint.
+        self.assertTrue(
+            is_local("openai_compatible", "http://localhost:1234/v1",
+                     declared="verified_local_runtime")
+        )
 
     def test_a_remote_endpoint_is_not_local(self) -> None:
         for endpoint in (
@@ -44,7 +68,7 @@ class TestLocality(unittest.TestCase):
             "http://192.168.1.10:1234/v1",
         ):
             with self.subTest(endpoint=endpoint):
-                self.assertFalse(is_local("desktop", endpoint))
+                self.assertFalse(is_local("lmstudio", endpoint))
 
     def test_a_first_party_api_is_remote_even_at_localhost(self) -> None:
         # Pointing the Anthropic adapter at localhost does not make it local: the
@@ -53,10 +77,10 @@ class TestLocality(unittest.TestCase):
         self.assertFalse(is_local("anthropic", "http://localhost:8080"))
 
     def test_a_malformed_endpoint_is_remote(self) -> None:
-        self.assertFalse(is_local("desktop", "not a url"))
+        self.assertFalse(is_local("lmstudio", "not a url"))
 
     def test_no_endpoint_is_not_local(self) -> None:
-        self.assertFalse(is_local("desktop", ""))
+        self.assertFalse(is_local("lmstudio", ""))
 
 class TestClassification(unittest.TestCase):
     def test_project_files_are_confidential(self) -> None:
@@ -107,14 +131,27 @@ class TestRouting(unittest.TestCase):
         self.assertFalse(decision.allowed)
         self.assertIn("remote", decision.reason)
 
-    def test_confidential_content_is_allowed_for_a_local_endpoint(self) -> None:
+    def test_confidential_content_is_refused_for_a_generic_loopback_endpoint(self) -> None:
+        # A generic provider id at localhost could be a proxy. Refusing is the only
+        # answer that does not depend on a guess about the listener's behaviour.
         decision = self.switch.route(
             configured="desktop",
             privacy=Privacy.CONFIDENTIAL,
             endpoint="http://localhost:1234/v1",
         )
+        self.assertFalse(decision.allowed)
+
+    def test_confidential_content_is_allowed_only_when_local_inference_is_declared(self) -> None:
+        # The operator's own statement about their own endpoint is the one fact a URL
+        # cannot supply. Without it the same endpoint is refused above.
+        decision = self.switch.route(
+            configured="desktop",
+            privacy=Privacy.CONFIDENTIAL,
+            endpoint="http://localhost:11434/v1",
+            declared="verified_local_runtime",
+        )
         self.assertTrue(decision.allowed)
-        self.assertEqual(decision.provider, "desktop")
+        self.assertIs(decision.execution, ExecutionClass.VERIFIED_LOCAL_RUNTIME)
 
     def test_local_only_content_is_held_to_the_same_rule(self) -> None:
         decision = self.switch.route(
@@ -217,6 +254,334 @@ class TestBudget(unittest.TestCase):
 
     def test_a_zero_budget_means_unlimited_not_exhausted(self) -> None:
         self.assertEqual(TokenBudget().exhausted(), "")
+
+class TestExecutionClass(unittest.TestCase):
+    """A loopback listener is not proof that inference is local.
+
+    A proxy can listen on localhost and forward everything to a cloud API. These
+    tests pin the four classes apart, because collapsing them into a boolean is
+    exactly how confidential content would reach a remote upstream.
+    """
+
+    def test_a_first_party_api_is_remote_whatever_the_endpoint(self) -> None:
+        self.assertIs(
+            execution_class("anthropic", "http://localhost:8080"),
+            ExecutionClass.REMOTE_PROVIDER,
+        )
+
+    def test_an_unverified_loopback_runtime_is_unknown_not_local(self) -> None:
+        # The test that used to assert the opposite. A generic provider id at loopback
+        # has not established local inference, so it is not reported as if it had.
+        self.assertIs(
+            execution_class("desktop", "http://localhost:1234/v1"),
+            ExecutionClass.UNKNOWN_UPSTREAM,
+        )
+
+    def test_a_known_local_runtime_at_loopback_is_verified_local(self) -> None:
+        self.assertIs(
+            execution_class("lmstudio", "http://localhost:1234/v1"),
+            ExecutionClass.VERIFIED_LOCAL_RUNTIME,
+        )
+
+    def test_a_declared_proxy_to_a_remote_upstream_is_not_local(self) -> None:
+        # The declaration is the fact a URL cannot show. Even though the listener is
+        # loopback, requests leave the machine.
+        self.assertIs(
+            execution_class(
+                "desktop", "http://127.0.0.1:1234/v1",
+                declared="local_proxy_remote_upstream",
+            ),
+            ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM,
+        )
+
+    def test_a_provider_with_no_endpoint_is_unknown_not_local(self) -> None:
+        self.assertIs(execution_class("desktop", ""), ExecutionClass.UNKNOWN_UPSTREAM)
+
+    def test_a_remote_endpoint_is_remote(self) -> None:
+        self.assertIs(
+            execution_class("desktop", "https://api.example.com/v1"),
+            ExecutionClass.REMOTE_PROVIDER,
+        )
+
+    def test_only_a_verified_local_runtime_stays_local(self) -> None:
+        self.assertTrue(ExecutionClass.VERIFIED_LOCAL_RUNTIME.stays_local)
+        for other in (
+            ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM,
+            ExecutionClass.REMOTE_PROVIDER,
+            ExecutionClass.UNKNOWN_UPSTREAM,
+        ):
+            with self.subTest(other=other):
+                self.assertFalse(other.stays_local)
+
+class TestProxyRefusal(unittest.TestCase):
+    def test_confidential_content_is_refused_for_a_declared_proxy(self) -> None:
+        switch = TrustSwitch()
+        decision = switch.route(
+            configured="desktop",
+            privacy=Privacy.CONFIDENTIAL,
+            endpoint="http://localhost:1234/v1",
+            declared="local_proxy_remote_upstream",
+        )
+        self.assertFalse(decision.allowed)
+        self.assertIn("local_proxy_remote_upstream", decision.reason)
+
+    def test_confidential_content_is_refused_for_an_unknown_upstream(self) -> None:
+        switch = TrustSwitch()
+        decision = switch.route(configured="desktop", privacy=Privacy.CONFIDENTIAL)
+        self.assertFalse(decision.allowed)
+
+    def test_the_accepted_decision_reports_the_execution_class(self) -> None:
+        switch = TrustSwitch()
+        decision = switch.route(
+            configured="desktop", privacy=Privacy.CONFIDENTIAL,
+            endpoint="http://localhost:1234/v1",
+            declared="verified_local_runtime",
+        )
+        self.assertTrue(decision.allowed)
+        self.assertIs(decision.execution, ExecutionClass.VERIFIED_LOCAL_RUNTIME)
+        self.assertEqual(decision.as_dict()["execution"], "verified_local_runtime")
+
+    def test_public_content_may_use_an_unknown_upstream(self) -> None:
+        # Nothing confidential is at stake, and refusing would make a working setup
+        # look broken. The class is still reported on the decision.
+        switch = TrustSwitch()
+        decision = switch.route(configured="anthropic", privacy=Privacy.PUBLIC)
+        self.assertTrue(decision.allowed)
+        self.assertIs(decision.execution, ExecutionClass.REMOTE_PROVIDER)
+
+class TestTheGateIsOnTheWayIn(unittest.TestCase):
+    """TS-2: routing happens before transmission, on every model call path.
+
+    These tests count what the *inner* provider was asked to do, because the failure
+    they guard against is content that was sent and only then discovered to be
+    disallowed. A gate that reports a refusal but still transmitted would pass every
+    assertion about messages and fail the only one that matters.
+    """
+
+    def test_a_refused_request_never_reaches_the_provider(self) -> None:
+        from actionmesh.voiceos.llm import LlmError, RoutedProvider
+
+        inner = _SpyProvider()
+        gate = RoutedProvider(
+            inner, TrustSwitch(), privacy="confidential", endpoint="https://api.example.com/v1"
+        )
+        with self.assertRaises(LlmError) as caught:
+            gate.propose("read my notes")
+        self.assertEqual(inner.calls, 0, "nothing may be transmitted on a refusal")
+        self.assertIn("not sent", str(caught.exception))
+
+    def test_an_allowed_request_is_sent_and_measured(self) -> None:
+        from actionmesh.voiceos.llm import RoutedProvider
+
+        switch = TrustSwitch()
+        inner = _SpyProvider()
+        gate = RoutedProvider(inner, switch, privacy="public")
+        gate.propose("what is on the calendar")
+        self.assertEqual(inner.calls, 1)
+        self.assertEqual(switch.snapshot()[0]["requests"], 1)
+        self.assertIsNotNone(switch.snapshot()[0]["last_latency_s"])
+
+    def test_a_failing_provider_is_reported_not_swallowed(self) -> None:
+        from actionmesh.voiceos.llm import LlmError, RoutedProvider
+
+        switch = TrustSwitch()
+        gate = RoutedProvider(_SpyProvider(fails=True), switch, privacy="public")
+        with self.assertRaises(LlmError):
+            gate.propose("anything")
+        self.assertEqual(switch.snapshot()[0]["failures"], 1)
+
+    def test_an_unreachable_shell_is_an_unknown_upstream_not_local(self) -> None:
+        # The resolver that asks the desktop shell can fail. Failing to "probably
+        # local" is how confidential content would leave the machine precisely when
+        # the thing that would have told us where it goes stopped answering.
+        from actionmesh.voiceos.llm import LlmError, RoutedProvider
+
+        def broken() -> tuple[str, str]:
+            raise RuntimeError("socket gone")
+
+        inner = _SpyProvider()
+        gate = RoutedProvider(
+            inner, TrustSwitch(), privacy="confidential", provenance=broken
+        )
+        with self.assertRaises(LlmError):
+            gate.propose("confidential text")
+        self.assertEqual(inner.calls, 0)
+
+    def test_a_declared_local_runtime_at_dispatch_time_is_allowed(self) -> None:
+        from actionmesh.voiceos.llm import RoutedProvider
+
+        inner = _SpyProvider(name="desktop")
+        gate = RoutedProvider(
+            inner, TrustSwitch(), privacy="confidential",
+            provenance=lambda: ("http://127.0.0.1:1234/v1", "verified_local_runtime"),
+        )
+        gate.propose("confidential text")
+        self.assertEqual(inner.calls, 1)
+
+    def test_the_diagnosis_path_is_gated_too(self) -> None:
+        # Planning is not the only way an observation leaves the process; a gate on
+        # one path and not the other leaves the more sensitive content on the route
+        # that was never checked.
+        from actionmesh.voiceos.llm import (
+            AnalysisRequest,
+            LlmError,
+            RoutedAnalyst,
+        )
+
+        inner = _SpyAnalyst()
+        gate = RoutedAnalyst(
+            inner, TrustSwitch(), endpoint="https://api.example.com/v1"
+        )
+        with self.assertRaises(LlmError):
+            gate.explain(
+                AnalysisRequest(
+                    question="why did it fail", excerpt="secret", privacy="local_only"
+                )
+            )
+        self.assertEqual(inner.calls, 0)
+
+    def test_the_builders_wire_the_gate_when_a_switch_is_supplied(self) -> None:
+        from actionmesh.voiceos.llm import (
+            RoutedAnalyst,
+            RoutedProvider,
+            build_analyst,
+            build_provider,
+        )
+        from actionmesh.voiceos.model_bridge import BridgeConfig
+
+        bridge = BridgeConfig(socket_path="/tmp/b.sock", token="tok")
+        provider, _ = build_provider(
+            LlmConfigFactory.desktop(), bridge=bridge, switch=TrustSwitch()
+        )
+        self.assertIsInstance(provider, RoutedProvider)
+        analyst, _ = build_analyst(
+            LlmConfigFactory.desktop(), bridge=bridge, switch=TrustSwitch()
+        )
+        self.assertIsInstance(analyst, RoutedAnalyst)
+
+    def test_without_a_switch_the_provider_is_unchanged(self) -> None:
+        # An embedding that passes no switch keeps its old behaviour exactly; routing
+        # is an addition, not a replacement, and the type says so.
+        from actionmesh.voiceos.llm import DesktopProvider, build_provider
+        from actionmesh.voiceos.model_bridge import BridgeConfig
+
+        provider, _ = build_provider(
+            LlmConfigFactory.desktop(),
+            bridge=BridgeConfig(socket_path="/tmp/b.sock", token="tok"),
+        )
+        self.assertIsInstance(provider, DesktopProvider)
+
+
+class TestRequestTextClassification(unittest.TestCase):
+    def test_ordinary_requests_classify_as_public(self) -> None:
+        from actionmesh.voiceos.trust_switch import classify_request_text
+
+        self.assertIs(classify_request_text("open the calculator"), Privacy.PUBLIC)
+        self.assertIs(classify_request_text("what is on my calendar"), Privacy.PUBLIC)
+
+    def test_file_paths_raise_to_confidential(self) -> None:
+        from actionmesh.voiceos.trust_switch import classify_request_text
+
+        self.assertIs(
+            classify_request_text("read ~/Documents/notes.txt"), Privacy.CONFIDENTIAL
+        )
+        self.assertIs(
+            classify_request_text("inspect /Users/alice/repo/app.py"),
+            Privacy.CONFIDENTIAL,
+        )
+
+    def test_local_only_instructions_raise_to_local_only(self) -> None:
+        from actionmesh.voiceos.trust_switch import classify_request_text
+
+        self.assertIs(
+            classify_request_text("keep this on my machine: check logs"),
+            Privacy.LOCAL_ONLY,
+        )
+        self.assertIs(
+            classify_request_text("do not share this with anyone"), Privacy.LOCAL_ONLY
+        )
+
+    def test_restricted_sits_between_confidential_and_local_only(self) -> None:
+        self.assertGreater(rank(Privacy.LOCAL_ONLY), rank(Privacy.RESTRICTED))
+        self.assertGreater(rank(Privacy.RESTRICTED), rank(Privacy.CONFIDENTIAL))
+
+
+class TestEndToEndVoiceOsGate(unittest.TestCase):
+    """Verify the real FastAPI `/voiceos/messages` and `/voiceos/status` paths."""
+
+    def test_remote_provider_is_never_called_for_local_only_message(self) -> None:
+        import os
+        from unittest import mock
+
+        from fastapi.testclient import TestClient
+
+        from actionmesh.api import create_app
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ACTIONMESH_VOICEOS_LLM_PROVIDER": "anthropic",
+                "ACTIONMESH_VOICEOS_LLM_API_KEY": "sk-ant-test-not-real",
+            },
+            clear=False,
+        ), mock.patch("actionmesh.voiceos.llm.post_json") as post_mock:
+            app = create_app()
+            client = TestClient(app, client=("127.0.0.1", 45123))  # type: ignore[arg-type]
+
+            status = client.get("/voiceos/status").json()
+            self.assertEqual(status["trust"]["routing"]["execution"], "remote_provider")
+            self.assertTrue(status["trust"]["routing"]["allowed"])
+
+            reply = client.post(
+                "/voiceos/messages",
+                json={
+                    "text": "keep this on my machine: flurb /Users/alice/secret.txt",
+                    "actor": {"id": "user-ts2"},
+                },
+            )
+            self.assertEqual(reply.status_code, 200, reply.text)
+            body = reply.json()
+            post_mock.assert_not_called()
+            # The refusal must reach the user as a refusal, not as "I could not map
+            # that" — that sentence describes a parsing failure and would send them
+            # looking for a missing capability that is not the problem.
+            self.assertIn("did not send", body["reply"])
+            self.assertIn("local_only", body["reply"])
+
+
+class _SpyProvider:
+    def __init__(self, *, name: str = "anthropic", fails: bool = False) -> None:
+        self.name = name
+        self.calls = 0
+        self._fails = fails
+
+    def propose(self, request: str) -> object:
+        self.calls += 1
+        if self._fails:
+            from actionmesh.voiceos.llm import LlmError
+
+            raise LlmError("connection refused")
+        return {"actions": []}
+
+
+class _SpyAnalyst:
+    name = "anthropic"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def explain(self, request: object) -> object:
+        self.calls += 1
+        return {"summary": "something"}
+
+
+class LlmConfigFactory:
+    @staticmethod
+    def desktop():
+        from actionmesh.voiceos.llm import LlmConfig
+
+        return LlmConfig(provider="desktop")
+
 
 if __name__ == "__main__":
     unittest.main()

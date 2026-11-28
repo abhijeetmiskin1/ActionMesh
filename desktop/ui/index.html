@@ -1116,6 +1116,17 @@
       <input class="form-input" id="cfgBaseUrl" placeholder="https://your-endpoint/v1" autocomplete="off" spellcheck="false">
     </label>
 
+    <label class="form-row checkbox-row" id="cfgLocalInferenceRow" hidden>
+      <input type="checkbox" id="cfgLocalInference">
+      <span class="form-label">This endpoint runs inference on this machine</span>
+      <span class="form-hint">
+        Tick only for a loopback address you own. A localhost URL alone is not proof —
+        a gateway can listen on localhost and forward everything to a cloud API. The
+        planner will not send confidential content (for example a request naming a
+        file path) to an endpoint that has not declared this.
+      </span>
+    </label>
+
     <label class="form-row">
       <span class="form-label">API key</span>
       <input class="form-input" id="cfgApiKey" type="password" autocomplete="off"

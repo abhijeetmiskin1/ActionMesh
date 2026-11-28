@@ -654,6 +654,7 @@ function purposeStatus(purpose) {
     // leaves the base URL blank would write '' over a stored custom endpoint.
     endpoint: fields.endpoint || '',
     timeout: fields.timeout,
+    localInference: Boolean(fields.localInference),
     state,
     text: providers.STATE_TEXT[state] || state,
     detail,
@@ -691,6 +692,7 @@ function purposeFields(purpose) {
     model: String((settings && settings.get(`purpose_${purpose}_model`)) || ''),
     endpoint: String((settings && settings.get(`purpose_${purpose}_endpoint`)) || ''),
     timeout: Number((settings && settings.get(`purpose_${purpose}_timeout`)) || 12),
+    localInference: Boolean(settings && settings.get(`purpose_${purpose}_local_inference`)),
   };
   if (purpose === 'chat'
       && !own.provider && !own.model
@@ -700,6 +702,7 @@ function purposeFields(purpose) {
       model: String(settings.get('providerModel') || ''),
       endpoint: String(settings.get('providerEndpoint') || ''),
       timeout: Number(settings.get('providerTimeout') || 12) || 12,
+      localInference: Boolean(settings.get('providerLocalInference')),
       legacy: true,
     };
   }
@@ -1032,6 +1035,15 @@ function registerIpc() {
     const timeout = Number(payload.timeoutSeconds);
     if (Number.isFinite(timeout)) update[`purpose_${p}_timeout`] = Math.min(Math.max(Math.round(timeout), 1), 60);
 
+    // The operator's statement that this lane's endpoint runs inference on this
+    // machine. It is only meaningful for a loopback endpoint, and it is the one fact
+    // a URL cannot carry — the peer refuses confidential content to an undeclared
+    // localhost listener, because it could be a proxy. Clearing it on every save for
+    // providers that cannot be local keeps a stale tick from outliving its endpoint.
+    update[`purpose_${p}_local_inference`] = (
+      spec.requiresBaseUrl && payload.localInference === true
+    );
+
     // An empty box means "leave the stored key alone"; removal is its own call. The
     // key is written only when the keyring can encrypt it — never as plain text.
     const key = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
@@ -1052,8 +1064,14 @@ function registerIpc() {
     // Remove from the purpose's own slot, and from the legacy chat slot if that is
     // where the chat key actually lives, so "Remove credentials" never leaves a
     // second copy behind.
-    const update = { [`${p}ApiKey`]: '' };
-    if (p === 'chat') update.providerApiKey = '';
+    const update = {
+      [`${p}ApiKey`]: '',
+      [`purpose_${p}_local_inference`]: false,
+    };
+    if (p === 'chat') {
+      update.providerApiKey = '';
+      update.providerLocalInference = false;
+    }
     settings.update(update);
     lastPurposeTests.delete(p);
     return { ok: true, purpose: p, settings: settings.public(), status: purposeStatus(p) };

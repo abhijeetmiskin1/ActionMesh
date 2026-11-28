@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -237,6 +238,118 @@ def validate_proposal(
             continue
         kept.append((action_type, dict(parameters)))
     return LlmProposal(actions=tuple(kept), notes=tuple(notes))
+
+class RoutedProvider:
+    """A provider wrapped so every call is routed before anything is transmitted.
+
+    Routing belongs on the way *in*, not in each adapter: an adapter that forgot to
+    ask would send content and only then discover it was not allowed to. Wrapping the
+    provider means there is one place the decision is made and no call path can skip
+    it -- including a provider added later.
+
+    A refusal is a :class:`LlmError`, not an empty answer. The planner treats an error
+    as "the model did not answer" and falls back with a note, so the user is told the
+    model was not consulted rather than being shown a deterministic plan as though a
+    model had produced it.
+    """
+
+    def __init__(
+        self,
+        inner: LlmProvider,
+        switch: Any,
+        *,
+        privacy: str = "",
+        endpoint: str = "",
+        declared: str = "",
+        provenance: Callable[[], tuple[str, str]] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._switch = switch
+        #: Empty means "classify the request itself". A fixed class is only right for a
+        #: caller that already knows what it is sending (a summary the user asked for,
+        #: say); leaving it empty is the safe default because the classification then
+        #: comes from the bytes that are actually about to be transmitted.
+        self._privacy = privacy
+        self._endpoint = endpoint
+        self._declared = declared
+        self._provenance = provenance
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    def _where(self) -> tuple[str, str]:
+        """The endpoint and provenance to classify *now*, at dispatch time.
+
+        A static endpoint is right for a provider this process dials itself. It is
+        wrong for the desktop bridge, whose real destination is whatever the shell has
+        configured *at this moment* -- so the caller may supply a resolver and it is
+        asked per call. A resolver that fails yields nothing, which classifies as an
+        unknown upstream and is refused confidential content rather than assumed local.
+        """
+        if self._provenance is None:
+            return self._endpoint, self._declared
+        try:
+            return self._provenance()
+        except Exception:
+            return "", ""
+
+    def _classify(self, request: str) -> Any:
+        from actionmesh.voiceos.trust_switch import Privacy, classify_request_text
+
+        if self._privacy:
+            return Privacy(self._privacy)
+        return classify_request_text(request)
+
+    def propose(self, request: str) -> Mapping[str, Any] | None:
+        endpoint, declared = self._where()
+        decision = self._switch.route(
+            configured=self._inner.name,
+            privacy=self._classify(request),
+            endpoint=endpoint,
+            declared=declared,
+        )
+        if not decision.allowed:
+            raise LlmError(f"not sent: {decision.reason}")
+        started = time.monotonic()
+        try:
+            result = self._inner.propose(request)
+        except Exception as exc:
+            self._switch.report(
+                self._inner.name, ok=False, latency_s=time.monotonic() - started,
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        self._switch.report(
+            self._inner.name, ok=True, latency_s=time.monotonic() - started
+        )
+        return result
+
+def routed_provider(
+    inner: LlmProvider,
+    switch: Any,
+    *,
+    privacy: str = "",
+    endpoint: str = "",
+    declared: str = "",
+    provenance: Callable[[], tuple[str, str]] | None = None,
+) -> LlmProvider:
+    """Wrap ``inner`` when a switch is available; otherwise return it unchanged.
+
+    An embedding with no switch keeps working, and the absence is visible in the
+    type: a caller that needs routing must supply one.
+    """
+    if switch is None:
+        return inner
+    return RoutedProvider(
+        inner,
+        switch,
+        privacy=privacy,
+        endpoint=endpoint,
+        declared=declared,
+        provenance=provenance,
+    )
+
 
 
 @dataclass
@@ -479,6 +592,12 @@ class AnalysisRequest:
     The caller — not the model and not this module — decides what ``excerpt`` is; it is
     already redacted, already bounded, and is the *only* observation in the payload.
     Making this a value object means the exact bytes are inspectable in a test.
+
+    ``privacy`` is the caller's classification of those bytes. It defaults to
+    ``internal``: a diagnosis is a step the user asked for, on an excerpt already
+    stripped of credential-shaped strings, so the caller has offered it to the
+    configured provider — but it is still not something to publish. A caller holding
+    something more sensitive says so, and then a remote analyst is refused.
     """
 
     question: str
@@ -487,6 +606,7 @@ class AnalysisRequest:
     computer: str = ""
     source: str = ""
     truncated: bool = False
+    privacy: str = "internal"
 
 
 def _diagnosis_user_text(request: AnalysisRequest) -> str:
@@ -522,6 +642,78 @@ class AnalysisProvider(Protocol):
 
     def explain(self, request: AnalysisRequest) -> Mapping[str, Any] | None:  # pragma: no cover
         ...
+
+
+class RoutedAnalyst:
+    """The analyst's counterpart to :class:`RoutedProvider`.
+
+    Diagnosis is the second path an observation leaves this process by, and it must be
+    gated by the same rule as planning — a gate on one call path and not the other
+    would let the more sensitive content (a log excerpt) travel on the less-checked
+    route. The classification comes from the request rather than the constructor,
+    because it is a property of *those* bytes, not of the analyst.
+    """
+
+    def __init__(
+        self,
+        inner: AnalysisProvider,
+        switch: Any,
+        *,
+        endpoint: str = "",
+        declared: str = "",
+        provenance: Callable[[], tuple[str, str]] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._switch = switch
+        self._endpoint = endpoint
+        self._declared = declared
+        self._provenance = provenance
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    def _where(self) -> tuple[str, str]:
+        if self._provenance is None:
+            return self._endpoint, self._declared
+        try:
+            return self._provenance()
+        except Exception:
+            return "", ""
+
+    def explain(self, request: AnalysisRequest) -> Mapping[str, Any] | None:
+        from actionmesh.voiceos.trust_switch import Privacy, classify_request_text
+
+        endpoint, declared = self._where()
+        # The request already states a privacy class, and the text may raise it (never
+        # lower it): if the question asked to keep it local, an internal excerpt must
+        # become local_only too.
+        stated = Privacy(request.privacy)
+        inferred = classify_request_text(request.question)
+        from actionmesh.voiceos.trust_switch import rank
+
+        privacy = inferred if rank(inferred) > rank(stated) else stated
+        decision = self._switch.route(
+            configured=self._inner.name,
+            privacy=privacy,
+            endpoint=endpoint,
+            declared=declared,
+        )
+        if not decision.allowed:
+            raise LlmError(f"not sent: {decision.reason}")
+        started = time.monotonic()
+        try:
+            result = self._inner.explain(request)
+        except Exception as exc:
+            self._switch.report(
+                self._inner.name, ok=False, latency_s=time.monotonic() - started,
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        self._switch.report(
+            self._inner.name, ok=True, latency_s=time.monotonic() - started
+        )
+        return result
 
 
 @dataclass(frozen=True)
@@ -606,6 +798,39 @@ def _bridge_failure(exc: BridgeError | BridgeUnavailable) -> LlmError:
     if isinstance(exc, BridgeError):
         return LlmError(f"the desktop bridge reported {exc.state}: {exc.detail}".strip())
     return LlmError(str(exc))
+
+
+def bridge_provenance(
+    bridge: BridgeConfig, *, timeout_s: float = 2.0
+) -> Callable[[], tuple[str, str]]:
+    """A resolver that asks the shell where the next request would actually go.
+
+    Called per request, not once at startup: the user can switch providers in Settings
+    and the same bridge then forwards to a different upstream. Asking the shell is the
+    only way to know *now* rather than what was configured when this process started.
+
+    A bridge that cannot answer yields ``("", "")`` — an unknown upstream, which the
+    switch refuses confidential content. It does not fall back to "probably local":
+    the one case where guessing would be least costly is exactly the case where being
+    wrong leaks the content.
+    """
+
+    def resolve() -> tuple[str, str]:
+        if not bridge.configured:
+            return "", ""
+        try:
+            frame = model_bridge.status(bridge, timeout_s=timeout_s)
+        except (BridgeError, BridgeUnavailable):
+            return "", ""
+        provenance = frame.get("provenance")
+        if not isinstance(provenance, Mapping):
+            return "", ""
+        return (
+            str(provenance.get("endpoint", "") or ""),
+            str(provenance.get("classification", "") or ""),
+        )
+
+    return resolve
 
 
 @dataclass(frozen=True)
@@ -762,6 +987,7 @@ def build_provider(
     environ: Mapping[str, str] | None = None,
     catalog: Callable[[], Sequence[tuple[str, str]]] | None = None,
     bridge: BridgeConfig | None = None,
+    switch: Any = None,
 ) -> tuple[LlmProvider | None, str]:
     """Resolve the configured provider, or explain why nothing was resolved.
 
@@ -772,6 +998,13 @@ def build_provider(
     BridgeConfig`). It only matters for ``provider == "desktop"``; passing it when
     another provider is configured is harmless and ignored, so a caller can construct
     it once at startup without branching.
+
+    ``switch`` is the :class:`~actionmesh.voiceos.trust_switch.TrustSwitch`. When it is
+    supplied, the adapter is wrapped so **every** call is routed before transmission:
+    a provider this process dials directly passes its own endpoint, and the desktop
+    bridge passes a resolver that asks the shell where the request would go *now*. The
+    gate lives here rather than in each adapter so a provider added later cannot skip
+    it by forgetting to ask.
     """
     if not config.requested:
         return None, ""
@@ -790,12 +1023,15 @@ def build_provider(
                 "environment; the desktop app supplies both at launch), so the "
                 "deterministic planner answered this request instead"
             )
+        desktop = DesktopProvider(
+            name="desktop",
+            bridge=bridge,
+            model=config.model or DEFAULT_MODEL,
+            catalog=catalog or (lambda: ()),
+        )
         return (
-            DesktopProvider(
-                name="desktop",
-                bridge=bridge,
-                model=config.model or DEFAULT_MODEL,
-                catalog=catalog or (lambda: ()),
+            routed_provider(
+                desktop, switch, provenance=bridge_provenance(bridge)
             ),
             "",
         )
@@ -808,13 +1044,17 @@ def build_provider(
                 "deterministic planner answered this request instead"
             )
         return (
-            AnthropicProvider(
-                name="anthropic",
-                model=config.model or DEFAULT_MODEL,
-                api_key=key,
-                timeout_s=config.timeout_s,
-                max_tokens=config.max_tokens,
-                catalog=catalog or (lambda: ()),
+            routed_provider(
+                AnthropicProvider(
+                    name="anthropic",
+                    model=config.model or DEFAULT_MODEL,
+                    api_key=key,
+                    timeout_s=config.timeout_s,
+                    max_tokens=config.max_tokens,
+                    catalog=catalog or (lambda: ()),
+                ),
+                switch,
+                endpoint=ANTHROPIC_ENDPOINT,
             ),
             "",
         )
@@ -841,6 +1081,7 @@ def build_analyst(
     *,
     environ: Mapping[str, str] | None = None,
     bridge: BridgeConfig | None = None,
+    switch: Any = None,
 ) -> tuple[AnalysisProvider | None, str]:
     """Resolve the provider for the explicit analysis step, or explain why not.
 
@@ -868,14 +1109,16 @@ def build_analyst(
                 "environment; the desktop app supplies both at launch), so the excerpt "
                 "was not sent anywhere"
             )
-        return (
-            DesktopAnalyst(
-                name="desktop",
-                bridge=bridge,
-                model=config.model or DEFAULT_MODEL,
-            ),
-            "",
+        analyst: AnalysisProvider = DesktopAnalyst(
+            name="desktop",
+            bridge=bridge,
+            model=config.model or DEFAULT_MODEL,
         )
+        if switch is not None:
+            analyst = RoutedAnalyst(
+                analyst, switch, provenance=bridge_provenance(bridge)
+            )
+        return analyst, ""
     key = api_key_from_env(environ)
     if not key:
         return None, (
@@ -883,16 +1126,16 @@ def build_analyst(
             f"(set {ENV_API_KEY}, or the conventional {ENV_API_KEY_FALLBACK}), so the "
             "excerpt was not sent anywhere"
         )
-    return (
-        AnthropicAnalyst(
-            name="anthropic",
-            model=config.model or DEFAULT_MODEL,
-            api_key=key,
-            timeout_s=max(config.timeout_s, 20.0),
-            max_tokens=max(config.max_tokens, 1024),
-        ),
-        "",
+    analyst = AnthropicAnalyst(
+        name="anthropic",
+        model=config.model or DEFAULT_MODEL,
+        api_key=key,
+        timeout_s=max(config.timeout_s, 20.0),
+        max_tokens=max(config.max_tokens, 1024),
     )
+    if switch is not None:
+        analyst = RoutedAnalyst(analyst, switch, endpoint=ANTHROPIC_ENDPOINT)
+    return analyst, ""
 
 
 def build_catalogue(
@@ -946,13 +1189,17 @@ __all__ = [
     "LlmPlanner",
     "LlmProposal",
     "LlmProvider",
+    "RoutedAnalyst",
+    "RoutedProvider",
     "UnwiredProvider",
     "api_key_from_env",
     "bridge_config_from_env",
+    "bridge_provenance",
     "build_analyst",
     "build_catalogue",
     "build_planner",
     "build_provider",
     "llm_config_from_env",
+    "routed_provider",
     "validate_proposal",
 ]

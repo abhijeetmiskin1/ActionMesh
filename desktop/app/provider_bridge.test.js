@@ -638,3 +638,40 @@ test('an unconfigured lane produces a stated refusal, not a provider call', asyn
   assert.equal(typeof frame.detail, 'string');
   assert.equal(providers.calls.length, 0);
 });
+
+test('status reports unknown_upstream for an undeclared loopback openai_compatible lane', async (t) => {
+  const settings = laneSettings({
+    lanes: {
+      reasoning: {
+        provider: 'openai_compatible', model: 'local-model',
+        endpoint: 'http://localhost:20128/v1', key: 'local-key',
+      },
+    },
+  });
+  const { socketPath } = await withBridge(t, { settings, providers: fakeProviders() });
+  const frame = await statusOf(socketPath);
+  assert.equal(frame.provenance.classification, 'unknown_upstream');
+  assert.equal(frame.provenance.endpoint, 'http://localhost:20128/v1');
+});
+
+test('status reports verified_local_runtime only when loopback and declared local', async (t) => {
+  const values = {
+    purpose_reasoning_provider: 'openai_compatible',
+    purpose_reasoning_model: 'local-model',
+    purpose_reasoning_endpoint: 'http://127.0.0.1:1234/v1',
+    purpose_reasoning_local_inference: true,
+    purpose_reasoning_timeout: 12,
+  };
+  const settings = {
+    get: (k) => values[k],
+    secret: (k) => (k === 'reasoningApiKey' ? 'local-key' : ''),
+  };
+  const { socketPath } = await withBridge(t, { settings, providers: fakeProviders() });
+  const frame = await statusOf(socketPath);
+  assert.equal(frame.provenance.classification, 'verified_local_runtime');
+
+  // Pointing the same declaration at a public host must not pretend it is local.
+  values.purpose_reasoning_endpoint = 'https://proxy.example.com/v1';
+  const remote = await statusOf(socketPath);
+  assert.equal(remote.provenance.classification, 'unknown_upstream');
+});

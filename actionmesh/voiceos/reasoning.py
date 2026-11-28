@@ -917,6 +917,23 @@ class Reasoner:
         # the action simply is not offered here. Saying "I could not map that" would
         # describe a parsing failure and hide the real one -- an operator who has not
         # enabled the laptop agent. Name the capability and the missing piece.
+        # A privacy refusal is not a parsing failure. The request was understood and
+        # policy declined to send it, so saying "I could not map that" would describe
+        # the wrong problem and send the user looking for a missing capability.
+        withheld = next(
+            (note for note in plan.notes if "not sent:" in note), ""
+        )
+        if withheld:
+            return Understanding(
+                kind="answer",
+                reply=(
+                    "I understood that, but I did not send it to the model: "
+                    f"{withheld.split('not sent:', 1)[1].strip()} "
+                    "The deterministic planner handled the rest of this turn. "
+                    "Nothing has run."
+                ),
+                unresolved=missing,
+            )
         dropped = sorted({
             note.split("'")[1]
             for note in plan.notes

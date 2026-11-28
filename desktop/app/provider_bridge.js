@@ -234,6 +234,7 @@ async function startBridge(options) {
       let endpoint = '';
       let timeout = 0;
       let key = '';
+      let localDeclared = false;
       try {
         providerId = String(settings.get(`purpose_${lane}_provider`) || '');
         model = String(settings.get(`purpose_${lane}_model`) || '');
@@ -245,10 +246,13 @@ async function startBridge(options) {
         // own, and the bridge has to read the same slot or the two surfaces disagree
         // about whether the planner is about to have a credential.
         if (lane === 'chat' && !key) key = String(settings.secret('providerApiKey') || '');
+        // The operator's own statement that this endpoint runs inference locally.
+        // Stored per lane, because two lanes can point at two different listeners.
+        localDeclared = Boolean(settings.get(`purpose_${lane}_local_inference`));
       } catch {
         // Unreadable settings are not a configuration: report the fail-closed answer
         // rather than a half-filled lane.
-        return { lane, provider: '', model: '', endpoint: '', timeout: 0, apiKey: '', configured: false, legacy: false };
+        return { lane, provider: '', model: '', endpoint: '', timeout: 0, apiKey: '', configured: false, legacy: false, localDeclared: false };
       }
       if (providerId) {
         // A lane that names a provider but has no credential cannot answer, and
@@ -269,6 +273,7 @@ async function startBridge(options) {
           apiKey: key,
           configured: true,
           legacy: false,
+          localDeclared,
         };
       }
     }
@@ -280,14 +285,16 @@ async function startBridge(options) {
     let endpoint = '';
     let timeout = 0;
     let key = '';
+    let localDeclared = false;
     try {
       providerId = String(settings.get('providerName') || '');
       model = String(settings.get('providerModel') || '');
       endpoint = String(settings.get('providerEndpoint') || '');
       timeout = Number(settings.get('providerTimeout')) || 0;
       key = String(settings.secret('providerApiKey') || '');
+      localDeclared = Boolean(settings.get('providerLocalInference'));
     } catch {
-      return { lane: 'legacy', provider: '', model: '', endpoint: '', timeout: 0, apiKey: '', configured: false, legacy: true };
+      return { lane: 'legacy', provider: '', model: '', endpoint: '', timeout: 0, apiKey: '', configured: false, legacy: true, localDeclared: false };
     }
     return {
       lane: 'legacy',
@@ -298,6 +305,7 @@ async function startBridge(options) {
       apiKey: key,
       configured: Boolean(providerId),
       legacy: true,
+      localDeclared,
     };
   }
 
@@ -335,6 +343,41 @@ async function startBridge(options) {
     }
   }
 
+  /**
+   * Where the chosen lane's requests actually go, as configuration can establish it.
+   *
+   * A base URL cannot say whether a listener on localhost is a local model or a
+   * gateway that forwards everything to a cloud API. This process *can* see which
+   * provider id was chosen for the lane, and whether the operator declared that
+   * endpoint to be local inference, so it reports both and the peer classifies from
+   * them. It is metadata, never a claim of having verified the upstream: "unknown" is
+   * the honest answer when neither fact establishes locality, and the peer treats it
+   * as such.
+   *
+   * The declaration is honoured only for a loopback endpoint. Someone who ticks
+   * "this is local inference" while pointing at a public hostname has made a mistake,
+   * and the safe reading of a mistake is the one that does not assume confidentiality.
+   */
+  function provenanceFor(spec, endpoint, localDeclared) {
+    if (!spec) return { endpoint: '', classification: 'unknown_upstream' };
+    const base = String(endpoint || '');
+    if (spec.id === 'anthropic' || spec.id === 'openai' || spec.id === 'gemini') {
+      // First-party vendor APIs: no local form, whatever the base URL says.
+      return { endpoint: base, classification: 'remote_provider' };
+    }
+    const loopback = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(base);
+    if (spec.id === 'ollama' && loopback) {
+      return { endpoint: base, classification: 'verified_local_runtime' };
+    }
+    if (localDeclared && loopback) {
+      return { endpoint: base, classification: 'verified_local_runtime' };
+    }
+    // `openai_compatible` is the generic case. A loopback base URL is a loopback
+    // listener, not proof of local inference, so it stays "unknown" unless the operator
+    // says otherwise — the peer must not upgrade it on our behalf.
+    return { endpoint: base, classification: 'unknown_upstream' };
+  }
+
   async function statusFrame() {
     // The lane the next plan would use, not a fixed one: this frame is what
     // /voiceos/status reports as "will a model answer", so it has to be resolved by
@@ -370,6 +413,9 @@ async function startBridge(options) {
       // Which lane answered. Safe metadata the shell uses to say "the planner is on
       // Reasoning" rather than making the user guess which card the planner reads.
       purpose: lane.lane,
+      // Where the next request would go. Read by the peer's TrustSwitch, which refuses
+      // confidential content to anything that is not a verified local runtime.
+      provenance: provenanceFor(spec, lane.endpoint, lane.localDeclared),
       state,
       // The sentence the peer shows when it falls back because of this state. Kept in
       // the shell: it is the same table the header bar uses, so the two surfaces cannot

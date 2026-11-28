@@ -59,6 +59,7 @@ const DEFAULTS = {
   providerModel: '',
   providerTimeout: 12,
   providerDefault: false,
+  providerLocalInference: false,
   // Per-purpose provider routing: chat, reasoning, image, audio. These are settings
   // (not secrets): which provider, which model, which endpoint, how long to wait.
   // `purpose_chat_*` is also the migration home for the legacy single provider.
@@ -66,19 +67,23 @@ const DEFAULTS = {
   purpose_chat_model: '',
   purpose_chat_endpoint: '',
   purpose_chat_timeout: 12,
+  purpose_chat_local_inference: false,
   purpose_reasoning_provider: '',
   purpose_reasoning_model: '',
   purpose_reasoning_endpoint: '',
   purpose_reasoning_timeout: 12,
+  purpose_reasoning_local_inference: false,
   purpose_image_provider: '',
   purpose_image_model: '',
   purpose_image_endpoint: '',
   purpose_image_timeout: 12,
+  purpose_image_local_inference: false,
   voiceTranscriptionLanguage: 'en',
   purpose_audio_provider: '',
   purpose_audio_model: '',
   purpose_audio_endpoint: '',
   purpose_audio_timeout: 12,
+  purpose_audio_local_inference: false,
   // Cached only so a choice survives a restart; never the key itself.
   lastActor: 'desktop-user',
   // First-run onboarding (Agent 6). Never flipped silently — finish writes it once.

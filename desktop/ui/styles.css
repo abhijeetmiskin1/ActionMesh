@@ -956,6 +956,22 @@ h1, h2, h3, h4 { color: var(--ink); }
   box-shadow: 0 0 0 3px rgba(22, 131, 74, .14);
 }
 .form-hint { font-size: 11.5px; color: var(--ink-soft); line-height: 1.45; }
+/* The declaration is a checkbox plus its own explanation: label and box share a row,
+   the hint spans the full width beneath them. Keeps the light theme's tokens. */
+.checkbox-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  row-gap: 4px;
+  align-items: start;
+}
+.checkbox-row > input[type="checkbox"] {
+  margin: 2px 0 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--green);
+}
+.checkbox-row > .form-hint { grid-column: 1 / -1; }
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));

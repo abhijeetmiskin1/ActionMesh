@@ -4964,6 +4964,8 @@ function fillProviderModal(purpose) {
   // the stored provider; if the person has picked a different one it is not theirs to
   // reuse, so it stays blank.
   byId('cfgBaseUrl').value = select.value === status.provider ? (status.endpoint || '') : '';
+  const localBox = byId('cfgLocalInference');
+  if (localBox) localBox.checked = select.value === status.provider && Boolean(status.localInference);
   byId('cfgApiKey').value = '';
   byId('cfgTimeout').value = String(status.timeout || 12);
   applyProviderChoice();
@@ -4992,6 +4994,8 @@ function applyProviderChoice() {
   const spec = specsForModal(p).find((entry) => entry.id === id);
   const baseRow = byId('cfgBaseUrlRow');
   if (baseRow) baseRow.hidden = !(spec && spec.requiresBaseUrl);
+  const localRow = byId('cfgLocalInferenceRow');
+  if (localRow) localRow.hidden = !(spec && spec.requiresBaseUrl);
 
   const list = byId('cfgModelOptions');
   clear(list);
@@ -5030,6 +5034,7 @@ function providerPayload() {
     provider: byId('cfgProvider').value,
     model: byId('cfgModel').value.trim(),
     baseUrl: byId('cfgBaseUrl').value.trim(),
+    localInference: Boolean(byId('cfgLocalInference')?.checked),
     apiKey: byId('cfgApiKey').value,
     timeoutSeconds: Number(byId('cfgTimeout').value) || 12,
   };

@@ -22,6 +22,7 @@ decision a caller can refuse to act on.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -35,6 +36,29 @@ class ProviderKind(StrEnum):
     LOCAL = "local"
     CLOUD = "cloud"
 
+class ExecutionClass(StrEnum):
+    """What a provider *actually does* with a request.
+
+    A loopback URL is not proof of local inference: a proxy can listen on
+    ``localhost`` and forward every request to a cloud API. Treating "the endpoint is
+    local" as "the content stayed here" is the mistake this enum exists to prevent,
+    so the four cases are kept apart rather than collapsed into a boolean.
+
+    ``UNKNOWN_UPSTREAM`` is the fail-closed default. A provider whose configuration
+    does not establish where requests go is not treated as local, because the cost of
+    being wrong is content leaving the machine.
+    """
+
+    VERIFIED_LOCAL_RUNTIME = "verified_local_runtime"
+    LOCAL_PROXY_REMOTE_UPSTREAM = "local_proxy_remote_upstream"
+    REMOTE_PROVIDER = "remote_provider"
+    UNKNOWN_UPSTREAM = "unknown_upstream"
+
+    @property
+    def stays_local(self) -> bool:
+        """True only for the one class that positively establishes local inference."""
+        return self is ExecutionClass.VERIFIED_LOCAL_RUNTIME
+
 #: Providers whose endpoint is this machine. A local runtime is the only thing that
 #: qualifies; everything else is a network destination by definition.
 LOCAL_PROVIDERS: frozenset[str] = frozenset({"lmstudio", "local", "ollama"})
@@ -43,11 +67,13 @@ class Privacy(StrEnum):
     """How far a piece of content is allowed to travel.
 
     Ordered from most to least restrictive. ``CONFIDENTIAL`` content names files or
-    data the user has not offered to a third party; ``LOCAL_ONLY`` means the user
-    said so explicitly.
+    data the user has not offered to a third party; ``RESTRICTED`` is the class above
+    it for content that may be handled at all only under an explicit policy, and
+    ``LOCAL_ONLY`` means the user said it may not leave the machine.
     """
 
     LOCAL_ONLY = "local_only"
+    RESTRICTED = "restricted"
     CONFIDENTIAL = "confidential"
     INTERNAL = "internal"
     PUBLIC = "public"
@@ -57,7 +83,8 @@ _PRIVACY_RANK = {
     Privacy.PUBLIC: 0,
     Privacy.INTERNAL: 1,
     Privacy.CONFIDENTIAL: 2,
-    Privacy.LOCAL_ONLY: 3,
+    Privacy.RESTRICTED: 3,
+    Privacy.LOCAL_ONLY: 4,
 }
 
 def rank(privacy: Privacy) -> int:
@@ -87,21 +114,56 @@ def _host_of(endpoint: str) -> str:
     except ValueError:
         return ""
 
-def is_local(provider: str, endpoint: str = "") -> bool:
-    """True when a call to this provider would not leave the machine.
+def execution_class(provider: str, endpoint: str = "", *, declared: str = "") -> ExecutionClass:
+    """What this provider will do with a request, as far as configuration can say.
 
-    Two ways to qualify: the provider id itself is local-only by construction, or the
-    configured endpoint resolves to a loopback host. A first-party API is never local
-    even if someone points it at localhost, because its adapter talks to the vendor.
+    ``declared`` is the provenance the provider record supplies. It is trusted only to
+    make the answer *more* restrictive than the endpoint implies: a proxy that states it
+    forwards upstream is classified as forwarding even though its listener is loopback,
+    because that statement is exactly the fact a URL cannot show.
+
+    The rules, in order:
+
+    * a first-party vendor API is ``REMOTE_PROVIDER`` whatever the endpoint says --
+      pointing it at localhost does not change which company answers;
+    * a provider the configuration *declares* to be a proxy to a remote upstream is
+      ``LOCAL_PROXY_REMOTE_UPSTREAM``;
+    * a **known local runtime** (LM Studio, Ollama, llama.cpp) at a loopback endpoint is
+      ``VERIFIED_LOCAL_RUNTIME``;
+    * a **generic** provider id (``openai_compatible``, ``desktop``) at a loopback
+      endpoint is ``UNKNOWN_UPSTREAM``. The same listener could be LM Studio or a
+      gateway forwarding every request to a cloud API, and a URL cannot tell them
+      apart. Treating loopback as proof is how confidential content would leave the
+      machine through a proxy that merely happens to be local;
+    * any other endpoint is ``REMOTE_PROVIDER``.
     """
     name = str(provider or "").strip().lower()
+    declared_class = str(declared or "").strip().lower()
     if name in REMOTE_PROVIDERS:
-        return False
+        return ExecutionClass.REMOTE_PROVIDER
+    if declared_class in {item.value for item in ExecutionClass}:
+        return ExecutionClass(declared_class)
+    loopback = bool(endpoint) and _host_of(endpoint) in LOCAL_HOSTS
     if name in LOCAL_PROVIDERS:
-        return True
-    if not endpoint:
-        return False
-    return _host_of(endpoint) in LOCAL_HOSTS
+        if loopback:
+            return ExecutionClass.VERIFIED_LOCAL_RUNTIME
+        # A runtime id pointed somewhere else is not local: "lmstudio" at a public
+        # hostname is a remote destination that happens to be mislabelled.
+        return ExecutionClass.REMOTE_PROVIDER if endpoint else ExecutionClass.UNKNOWN_UPSTREAM
+    if loopback:
+        # The case this enum exists for. Not proven local, so not treated as local.
+        return ExecutionClass.UNKNOWN_UPSTREAM
+    if endpoint:
+        return ExecutionClass.REMOTE_PROVIDER
+    return ExecutionClass.UNKNOWN_UPSTREAM
+
+def is_local(provider: str, endpoint: str = "", *, declared: str = "") -> bool:
+    """True only when the provider positively establishes local inference.
+
+    Delegates to :func:`execution_class`, so a proxy to a remote upstream and an
+    unknown upstream both read as *not local* even when their listener is loopback.
+    """
+    return execution_class(provider, endpoint, declared=declared).stays_local
 
 def classify(*, project_files: bool = False, explicit: str = "") -> Privacy:
     """The privacy class of a request.
@@ -119,6 +181,50 @@ def classify(*, project_files: bool = False, explicit: str = "") -> Privacy:
             raise LlmError(f"unknown privacy class {explicit!r}") from exc
     implied = Privacy.CONFIDENTIAL if project_files else Privacy.PUBLIC
     return stated if rank(stated) > rank(implied) else implied
+
+#: Phrases that mean the user is talking about a *place*, not asking a general
+#: question. Deliberately narrow: a false positive costs a slower answer from the
+#: deterministic planner, a false negative can put a filename on a cloud API.
+_PATHLIKE = re.compile(
+    r"""(?:~|\$\{?HOME\}?|/Users/|/home/|/Volumes/|/private/|/tmp/)[^\s'"]*""",
+    re.VERBOSE,
+)
+
+#: Unambiguous requests to keep something on this machine. Matched as whole words so
+#: "privately" counts but "private" inside a product name does not become a policy.
+_LOCAL_ONLY = re.compile(
+    r"\b(?:local[\s-]?only|keep this (?:on my machine|local|private)|"
+    r"don'?t (?:send|share|upload) (?:this|it)|do not (?:send|share|upload) (?:this|it)|"
+    r"offline only|never leaves? (?:my|this) (?:machine|computer|device))\b",
+    re.IGNORECASE,
+)
+
+def classify_request_text(text: str) -> Privacy:
+    """The classification of a request *from its own words*.
+
+    This is how the ladder gets a non-default input on the planning path. The payload
+    of a planning call is the user's sentence plus action names, so the sentence is
+    the only thing that can raise the class — and it should, because a request that
+    names a path is asking about a file the user has not offered to anyone.
+
+    It is intentionally conservative in one direction only: it can raise the class,
+    never lower one. The cost of over-classifying is that a request that could have
+    been planned by a cloud model falls back to the deterministic planner with a
+    stated reason; the cost of under-classifying is a path or a private instruction
+    leaving the machine. The first is an inconvenience, the second is a leak.
+
+    The patterns are narrow on purpose. "What is on my calendar" must not classify as
+    confidential just because it is personal-sounding, or every ordinary request would
+    stop reaching a model and the gate would be turned off by whoever found it
+    annoying.
+    """
+    if not text:
+        return Privacy.PUBLIC
+    if _LOCAL_ONLY.search(text):
+        return Privacy.LOCAL_ONLY
+    if _PATHLIKE.search(text):
+        return Privacy.CONFIDENTIAL
+    return Privacy.PUBLIC
 
 @dataclass
 class CircuitBreaker:
@@ -205,6 +311,22 @@ class TokenBudget:
         self.requests += 1
         self.used_tokens += max(0, int(tokens))
 
+    def snapshot(self) -> dict[str, object]:
+        """What was measured, with unknown values stated as unknown.
+
+        ``max_tokens``/``max_requests`` of zero mean unlimited, and are reported as
+        ``None`` rather than ``0`` so a client cannot render them as "no budget left".
+        Cost is deliberately absent: this layer counts tokens and requests, which
+        providers report; it does not invent a price for a model it did not bill.
+        """
+        return {
+            "max_tokens": self.max_tokens or None,
+            "used_tokens": self.used_tokens,
+            "max_requests": self.max_requests or None,
+            "requests": self.requests,
+            "exhausted": self.exhausted(),
+        }
+
 @dataclass(frozen=True)
 class RoutingDecision:
     """Where a request may go, and why — or why it may not go anywhere.
@@ -219,6 +341,9 @@ class RoutingDecision:
     privacy: Privacy = Privacy.PUBLIC
     reason: str = ""
     fallback_used: bool = False
+    #: What the accepted provider will do with the request. Carried on the decision so
+    #: a caller can show the user *why* it was allowed, rather than only that it was.
+    execution: ExecutionClass = ExecutionClass.UNKNOWN_UPSTREAM
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -227,6 +352,7 @@ class RoutingDecision:
             "privacy": self.privacy.value,
             "reason": self.reason,
             "fallback_used": self.fallback_used,
+            "execution": self.execution.value,
         }
 
 class TrustSwitch:
@@ -281,6 +407,7 @@ class TrustSwitch:
         configured: str,
         privacy: Privacy,
         endpoint: str = "",
+        declared: str = "",
         fallbacks: tuple[str, ...] = (),
         now: float | None = None,
     ) -> RoutingDecision:
@@ -289,6 +416,9 @@ class TrustSwitch:
         ``configured`` is what the user asked for. It is honoured whenever policy
         permits, because a routing layer that quietly overrode the user's choice
         would be indistinguishable from a broken setting.
+
+        ``declared`` is the provider's own provenance. A proxy that states it forwards
+        upstream is refused confidential content even though its listener is loopback.
         """
         spent = self.budget.exhausted()
         if spent:
@@ -309,10 +439,11 @@ class TrustSwitch:
             if not self.health(name).breaker.allows(now=now):
                 refused.append(f"{name}: circuit open after repeated failures")
                 continue
-            local = is_local(name, endpoint)
-            if rank(privacy) >= rank(Privacy.CONFIDENTIAL) and not local:
+            execution = execution_class(name, endpoint, declared=declared)
+            if rank(privacy) >= rank(Privacy.CONFIDENTIAL) and not execution.stays_local:
                 refused.append(
-                    f"{name}: content is {privacy.value} and this provider is remote"
+                    f"{name}: content is {privacy.value} and this provider is "
+                    f"{execution.value}"
                 )
                 continue
             return RoutingDecision(
@@ -321,8 +452,9 @@ class TrustSwitch:
                 privacy=privacy,
                 reason=(
                     "configured provider" if index == 0 else "fallback provider"
-                ) + ("" if local else " (remote endpoint)"),
+                ) + ("" if execution.stays_local else f" ({execution.value})"),
                 fallback_used=index > 0,
+                execution=execution,
             )
         return RoutingDecision(
             allowed=False,
@@ -332,8 +464,11 @@ class TrustSwitch:
         )
 
 __all__ = [
+    "LOCAL_HOSTS",
     "LOCAL_PROVIDERS",
+    "REMOTE_PROVIDERS",
     "CircuitBreaker",
+    "ExecutionClass",
     "Privacy",
     "ProviderHealth",
     "ProviderKind",
@@ -341,6 +476,8 @@ __all__ = [
     "TokenBudget",
     "TrustSwitch",
     "classify",
+    "classify_request_text",
+    "execution_class",
     "is_local",
     "rank",
 ]

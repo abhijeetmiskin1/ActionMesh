@@ -118,6 +118,7 @@ from actionmesh.voiceos.reasoning import describe_session
 from actionmesh.voiceos.targeting import TargetChoice, default_target
 from actionmesh.voiceos.targeting import current as targeting_current
 from actionmesh.voiceos.targeting import resolve as resolve_target
+from actionmesh.voiceos.trust_switch import TrustSwitch
 from actionmesh.voiceos.workflow_draft import draft as workflow_draft
 from actionmesh.voiceos.workflow_draft import draft_to_body
 from actionmesh.voiceos.workflows import (
@@ -875,6 +876,15 @@ def create_app(
     #: bridge config is `None` and the planner behaves exactly as it did before C41.
     bridge_config = bridge_config_from_env()
 
+    #: TS-2/TS-3 — the one place a model request is authorised before transmission.
+    #:
+    #: The switch is a process-wide singleton because its state is *observed behaviour*:
+    #: circuit breakers and latency are only meaningful if every call to a provider
+    #: reports to the same records. A per-request switch would forget a provider was
+    #: failing the moment the previous request finished.
+    voiceos_trust = TrustSwitch()
+    app.state.voiceos_trust = voiceos_trust
+
     voiceos_llm_config = llm_config_from_env()
     voiceos_provider, app.state.voiceos_llm_note = build_provider(
         voiceos_llm_config,
@@ -883,6 +893,7 @@ def create_app(
         # once is enough and keeps the per-request payload small.
         catalog=build_catalogue(engine.registry.list()),
         bridge=bridge_config,
+        switch=voiceos_trust,
     )
     # What `/voiceos/status` reports when it has no provider object to name.
     app.state.voiceos_llm_config = voiceos_llm_config
@@ -905,7 +916,7 @@ def create_app(
     #: *prose about evidence*. Keeping them separable means a deployment can have one,
     #: the other, or neither without either silently standing in for the other.
     voiceos_analyst, app.state.voiceos_analyst_note = build_analyst(
-        llm_config_from_env(), bridge=bridge_config
+        llm_config_from_env(), bridge=bridge_config, switch=voiceos_trust
     )
     app.state.voiceos_analyst = voiceos_analyst
     app.state.voiceos_template_refusals = ()
@@ -2370,7 +2381,46 @@ def create_app(
             # The shell's last verified connection state for the chosen provider, when
             # the shell is the provider. Safe metadata, not a credential.
             "state": provider_state,
+            # What this process has *observed* of each provider, and what it would do
+            # with the next request. Additive: a client that ignores it sees exactly the
+            # response it saw before. It is here because "configured" and "answering"
+            # diverge in ways a user needs to be able to see — an open circuit refuses
+            # before sending, and that must not look like the provider going quiet.
+            "trust": {
+                "routing": _trust_routing_preview(voiceos_trust, provider_name),
+                "providers": voiceos_trust.snapshot(),
+                "budget": voiceos_trust.budget.snapshot(),
+            },
         }
+
+    def _trust_routing_preview(
+        switch: TrustSwitch, provider_name: str
+    ) -> dict[str, object]:
+        """What the switch would decide for a *public* request to the chosen provider.
+
+        A preview, not a promise: the real decision is made per request, with that
+        request's classification. It is computed with the same function, so the two
+        cannot disagree about anything except the privacy class — which is the one
+        input this route cannot know.
+        """
+        if not provider_name:
+            return {}
+        endpoint, declared = "", ""
+        bridge = getattr(app.state, "voiceos_bridge", None)
+        if provider_name == "desktop" and bridge is not None and bridge.configured:
+            from actionmesh.voiceos.llm import bridge_provenance
+
+            endpoint, declared = bridge_provenance(bridge, timeout_s=1.0)()
+        elif provider_name == "anthropic":
+            from actionmesh.voiceos.llm import ANTHROPIC_ENDPOINT
+
+            endpoint = ANTHROPIC_ENDPOINT
+        from actionmesh.voiceos.trust_switch import Privacy
+
+        return switch.route(
+            configured=provider_name, privacy=Privacy.PUBLIC,
+            endpoint=endpoint, declared=declared,
+        ).as_dict()
 
     @app.get("/voiceos/conversation")
     def voiceos_conversation(request: Request) -> dict[str, Any]:
