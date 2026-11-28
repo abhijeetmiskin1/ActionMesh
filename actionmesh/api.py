@@ -2656,6 +2656,94 @@ def create_app(
             )
         return out
 
+    @app.post("/voiceos/missions")
+    def missions_create(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create a persistent mission. Local operator only.
+
+        A mission names an objective, a resource and how far it may go on its own. It
+        carries **no** authority of its own: a body with `grants` or `permissions` is
+        refused, and every repair the mission dispatches runs as its actor with the
+        consents that actor actually holds. The recovery policy is the ceiling, and a
+        request for a policy this build does not have is refused rather than defaulted.
+        """
+        _continuum_local(request)
+        for forbidden in ("grants", "permissions", "allow_high_risk"):
+            if forbidden in payload:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"a mission cannot carry {forbidden}; authority comes from consents",
+                )
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        from actionmesh.voiceos.continuum_mission import (
+            Lifecycle,
+            Mission,
+            RecoveryPolicy,
+            transition,
+        )
+
+        objective = str(payload.get("objective") or "").strip()
+        resources = payload.get("resources") or []
+        conditions = payload.get("success_conditions") or []
+        if not objective:
+            raise HTTPException(status_code=422, detail="objective is required")
+        if not isinstance(resources, list) or not resources or not all(
+            isinstance(item, str) and item.strip() for item in resources
+        ):
+            raise HTTPException(status_code=422, detail="resources must name at least one")
+        if not isinstance(conditions, list) or not conditions or not all(
+            isinstance(item, dict) and item.get("kind") for item in conditions
+        ):
+            raise HTTPException(
+                status_code=422, detail="success_conditions must each name a kind"
+            )
+        try:
+            recovery = RecoveryPolicy(str(payload.get("recovery") or "observe_only"))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"unknown recovery policy: {exc}"
+            ) from exc
+        raw_bound = payload.get("max_repairs", 0)
+        if isinstance(raw_bound, bool) or not isinstance(raw_bound, int) or raw_bound < 0:
+            raise HTTPException(status_code=422, detail="max_repairs must be 0 or more")
+        if recovery.may_repair and raw_bound < 1:
+            raise HTTPException(
+                status_code=422,
+                detail="a repairing mission needs at least one repair attempt",
+            )
+        expires_at = payload.get("expires_at")
+        if expires_at is not None and not isinstance(expires_at, (int, float)):
+            raise HTTPException(status_code=422, detail="expires_at must be a timestamp")
+        # A repairing mission names the device it acts on; without one a proposal has no
+        # target to bind, and the approval boundary would have nothing to revalidate.
+        device_id = payload.get("device_id")
+        if not isinstance(device_id, str) or not device_id.strip():
+            device_id = _voiceos_local_device_id() if recovery.may_repair else ""
+        if recovery.may_repair and not device_id:
+            raise HTTPException(
+                status_code=409, detail="enable the local laptop agent before creating a repairing mission"
+            )
+        mission = Mission(
+            mission_id=str(payload.get("mission_id") or f"mission_{uuid.uuid4().hex[:10]}"),
+            objective=objective,
+            actor_id=str(payload.get("actor_id") or "voiceos-local"),
+            project_id=str(payload.get("project_id") or ""),
+            device_id=device_id or "",
+            resources=tuple(str(item) for item in resources),
+            success_conditions=tuple(dict(item) for item in conditions),
+            recovery=recovery,
+            state=Lifecycle.READY,
+            max_repairs=int(raw_bound),
+            expires_at=float(expires_at) if expires_at is not None else None,
+        )
+        transition(mission, Lifecycle.ACTIVE, reason="a person created the mission",
+                   now=time.time())
+        # Observed immediately rather than after one whole interval, so a client that
+        # created a mission sees it move instead of an idle row.
+        store.save_mission(mission, next_observation_at=time.time())
+        return mission.as_dict()
+
     @app.get("/voiceos/missions")
     def missions_list(request: Request, limit: int = 50) -> dict[str, Any]:
         """Persistent missions, newest first. Local operator only, like the rest."""

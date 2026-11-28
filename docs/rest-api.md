@@ -25,6 +25,7 @@ simulated providers. Deployments and tests may inject an `ExecutionEngine`.
 | POST | `/voiceos/sessions/{session_id}/cancel` | Ask ActionMesh to stop the live step. Answers `requested` (or `nothing_running`); the record confirms what actually stopped |
 | GET | `/voiceos/runtime` | What the persistent-mission runtime is doing: storage, observation, recovery, coordinator and mission counts, each reported separately |
 | GET | `/voiceos/missions` | Persistent missions, newest first. Local operator only |
+| POST | `/voiceos/missions` | Create a mission. Carries no authority: a body with grants or permissions is `403`; `recovery` is the ceiling and an unknown policy is `422` |
 | GET | `/voiceos/missions/{mission_id}` | One mission with its recovery attempts and the actions still awaiting a decision |
 | POST | `/voiceos/missions/{mission_id}/cancel` | Stop a mission for real: closes its parked actions so no approval can resume them, asks its in-flight executions to stop, then marks it cancelled. `409` if the lifecycle forbids it |
 | POST | `/voiceos/missions/{mission_id}/pause` | Stop dispatching for a mission, leaving it resumable. `409` if the lifecycle forbids it |

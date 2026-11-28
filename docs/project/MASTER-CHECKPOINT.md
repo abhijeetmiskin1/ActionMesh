@@ -101,12 +101,15 @@ inline — it does not take a service id.
 
 ## Next executable requirement
 
-**Live restart acceptance for a managed service.** Run the recorded managed-service
-acceptance in one app instance, kill the backend while the repair is parked, restart it
-against the same profile, and confirm through the API that the parked repair is either
-answerable exactly once or closed as interrupted — then repeat with the kill placed after
-the approval and after the effect. Everything needed exists; nothing about it has been
-exercised against a real backend process yet.
+**Live restart acceptance for a managed service.** A script exists at
+`scripts/acceptance/restart_live.py`. It starts a real backend, registers a
+disposable service, creates a mission, then kills and restarts the backend with the
+kill placed in three different spots (parked / after approval / after the effect) and
+confirms: the service is not started twice, the restarted process observes the
+resource instead of replaying the effect, and the receipt over whatever happened
+verifies. **It is running end to end but has not yet been confirmed green** — that is
+the open item. Note the script starts a `POST /voiceos/missions` route (documented),
+which does not itself carry authority: `grants`/`permissions` in a mission body are 403.
 
 ## Remaining (not started or partial)
 

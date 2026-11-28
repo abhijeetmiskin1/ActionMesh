@@ -38,6 +38,14 @@ principal checks are server-side.*
 | GET | `/audit` | Audit records | `api.py:1640` |
 | GET | `/audit/verify` | Verify the hash chain | `api.py:1662` |
 | POST | `/voiceos/messages` | VoiceOS message turn | `api.py:1801` |
+| GET | `/voiceos/runtime` | Runtime readiness and mission counts | `api.py` |
+| GET | `/voiceos/missions` | List persistent missions | `api.py` |
+| POST | `/voiceos/missions` | Create a mission (no client authority) | `api.py` |
+| GET | `/voiceos/missions/{mission_id}` | One mission, attempts, pending actions | `api.py` |
+| POST | `/voiceos/missions/{mission_id}/cancel` | Cancel a mission for real | `api.py` |
+| POST | `/voiceos/missions/{mission_id}/pause` | Pause a mission | `api.py` |
+| POST | `/voiceos/missions/{mission_id}/resume` | Resume a paused mission | `api.py` |
+| GET | `/voiceos/missions/{mission_id}/receipts` | Recovery receipts for a mission | `api.py` |
 | POST | `/voiceos/guide` | Command guide/help | `api.py:1881` |
 | GET | `/voiceos/status` | Provider/planner status | `api.py:1946` |
 | GET | `/voiceos/conversation` | Conversation state | `api.py:2050` |
