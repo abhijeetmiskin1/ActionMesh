@@ -41,21 +41,51 @@ Permission scopes are concrete catalog entries: `device.server.control`,
 `device.server.read`. `device.server.start` requires `name` **and** `command`
 inline — it does not take a service id.
 
+## Verified this session (managed-service recovery)
+
+One app instance, one registry, one disposable service, all IDs from one run:
+
+| Step | Result |
+|---|---|
+| Service absent initially | confirmed |
+| Started via `device.server.start` after approval | `proc_0001`, agent-owned |
+| HTTP health | real 200 |
+| Coordinator verdict | `met` |
+| Stopped via `device.server.stop` | `up: False` |
+| Verdict | `violated` |
+| Real pending approval | parked, action id recorded |
+| **No side effect before approval** | service still down |
+| Approved via `POST /approvals` | execution `success` |
+| Service after approval | `up: True` |
+| Verdict after re-observation | `met`, repairs `1 of 2` |
+| Continued monitoring | `state: active` |
+
+Approval boundary: approving after cancelling the mission now returns `409`
+"the mission is cancelled, so it may not initiate this repair" and the service
+is **not** started.
+
+Three defects were found by tracing, not guessing: `target_for` still took one
+argument while `propose` called it with two (and `TypeError` was swallowed as
+"unresolvable"); arguments were resolved once and reused across candidates so a
+start was dispatched with a status check's parameters; `reserve_repair`
+returned bare `False` for four different situations and every one was reported
+as "no repair attempt remained".
+
 ## Open defects
 
-1. **`RuntimeObserver._verdict` reads the wrong level for `http_service`.**
-   `device.server.status` returns `{servers: [{label, http_healthy, ...}]}` but
-   the observer reads `observed.get("http_healthy")` at the top level, so a
-   healthy managed service reports `UNKNOWN`. Needs to read the matching row.
-2. Managed-service mission has not yet completed the full
-   healthy → violate → approve → recover → verify cycle end to end.
+- A passed `device.server.start` resume runs verification immediately, so a
+  service that starts slowly can be verified before it answers. Acceptance
+  passed because the stub listens at once; a real slow service would need a
+  retry or a bounded verification timeout.
+- The recovery receipt (ProofRoute binding) is not yet persisted for a
+  managed-service recovery.
 
 ## Next executable requirement
 
-**AP-11** — the controlled managed-service approval-required recovery
-acceptance, after fixing defect 1. Evidence to capture: mission id, proposal
-digest, approval id, execution id, before/after observation, repair budget,
-receipt, subsequent scheduler observation.
+**RS-02/RS-03** — restart while awaiting approval and restart after
+reservation, in separate real backend processes against one persistent store.
+The action link added for the approval boundary is the natural place to
+reconcile from.
 
 ## Remaining (not started or partial)
 
