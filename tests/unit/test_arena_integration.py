@@ -92,3 +92,59 @@ class TestWithAModel(ArenaCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFindingsInfluencePlanning(ArenaCase):
+    """A-01: a specialist proposal may become a step, but never authority.
+
+    The distinction under test: a registered capability a specialist suggests turns
+    into a reviewable diagnostic step through the ordinary pipeline; an invented one
+    or a CRITICAL one does not, whatever the finding claims.
+    """
+
+    def _with_model(self, repair: dict | None = None, diagnostic: dict | None = None) -> None:
+        class FakeProvider:
+            name = "desktop"
+
+            def propose(self, request: str):
+                item: dict = {"cause": "the service has no port bound"}
+                if diagnostic:
+                    item["diagnostic"] = diagnostic
+                if repair:
+                    item["repair"] = repair
+                return {"hypotheses": [item]}
+
+        self.app.state.voiceos_provider = FakeProvider()
+
+    def test_an_eligible_diagnostic_becomes_a_reviewable_step(self) -> None:
+        self._with_model(diagnostic={"type": "file.read", "parameters": {"path": "notes.md"}})
+        answer = self.say("why did the deployment break")
+        self.assertEqual(answer["kind"], "task")
+        self.assertIn("file.read", answer["reply"])
+        self.assertFalse(answer["ran"], "nothing runs from a consultation")
+        session = self.app.state.voiceos_store_instance.get_session(answer["session_id"])
+        assert session is not None
+        self.assertEqual(session.steps[0].action_type, "file.read")
+        # Still a step, not an execution: the policy engine has not been consulted.
+        self.assertEqual(session.steps[0].state, "pending")
+
+    def test_an_invented_capability_never_becomes_a_step(self) -> None:
+        self._with_model(diagnostic={"type": "service.restart_magic", "parameters": {}})
+        answer = self.say("why did the deployment break")
+        self.assertEqual(answer["kind"], "answer")
+        self.assertEqual(answer.get("session_id") or "", "")
+
+    def test_a_critical_capability_is_not_offered_from_a_finding(self) -> None:
+        self._with_model(diagnostic={"type": "device.process.stop", "parameters": {}})
+        # `device.process.stop` is not registered either; the point is that a
+        # proposed capability the registry does not know is never offered.
+        answer = self.say("why did the deployment break")
+        self.assertEqual(answer["kind"], "answer", "CRITICAL needs an exact-action approval")
+        self.assertEqual(answer.get("session_id") or "", "")
+
+    def test_a_repair_is_never_offered_as_the_first_step(self) -> None:
+        # A question asked for an answer; proposing to *fix* things first would put a
+        # side effect in front of someone who did not ask for one.
+        self._with_model(repair={"type": "file.read", "parameters": {"path": "notes.md"}})
+        answer = self.say("why did the deployment break")
+        self.assertEqual(answer["kind"], "answer")

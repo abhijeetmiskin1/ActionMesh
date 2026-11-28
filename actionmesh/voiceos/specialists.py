@@ -136,6 +136,78 @@ def _claims_from(role: Role, raw: Any) -> tuple[Claim, ...]:
     return tuple(claims)
 
 
+def findings_from(role: Role, raw: Any, *, resource: str = "") -> tuple[Any, ...]:
+    """Turn a model's JSON answer into typed findings.
+
+    Each specialist's schema is shaped by the question it was asked, so the mapping is
+    by field name rather than by position. A field this function does not recognise is
+    dropped: a finding that carried arbitrary model text as a hidden field would move
+    unvetted content to the planner, the UI and possibly another model.
+
+    A proposed action is taken only when it names a capability and is shaped like one —
+    whether it is *eligible* is a separate question answered by the registry, and this
+    function deliberately does not guess.
+    """
+    from actionmesh.voiceos.findings import (
+        Confidence,
+        Finding,
+        FindingStatus,
+        ProposedAction,
+    )
+
+    if not isinstance(raw, Mapping):
+        return ()
+    findings: list[Finding] = []
+
+    def action(value: Any) -> ProposedAction | None:
+        if not isinstance(value, Mapping):
+            return None
+        action_type = str(value.get("type") or value.get("action") or "").strip()
+        if not action_type:
+            return None
+        params = value.get("parameters") or {}
+        return ProposedAction(action_type, dict(params) if isinstance(params, Mapping) else {})
+
+    # The keys the specialist prompts use, mapped to what they mean in a finding.
+    for index, value in enumerate(raw.values()):
+        if len(findings) >= MAX_CLAIMS:
+            break
+        statements = value if isinstance(value, list) else [value]
+        for item in statements:
+            if len(findings) >= MAX_CLAIMS:
+                break
+            if isinstance(item, str):
+                text, extra = item.strip(), {}
+            elif isinstance(item, Mapping):
+                text = str(item.get("cause") or item.get("description") or item.get("claim") or "").strip()
+                extra = dict(item)
+            else:
+                continue
+            if not text:
+                continue
+            findings.append(
+                Finding(
+                    finding_id=f"{role.value}-{index}-{len(findings)}",
+                    role=role.value,
+                    claim=text[:MAX_CLAIM_CHARS],
+                    resource=str(extra.get("resource") or resource or ""),
+                    evidence=tuple(
+                        str(ref) for ref in (extra.get("evidence") or [])
+                        if isinstance(ref, str)
+                    )[:4],
+                    missing=tuple(
+                        str(ref) for ref in (extra.get("evidence_needed") or [])
+                        if isinstance(ref, str)
+                    )[:4],
+                    repair=action(extra.get("repair")),
+                    diagnostic=action(extra.get("diagnostic")),
+                    confidence=Confidence.INFERRED,
+                    status=FindingStatus.PROPOSED,
+                )
+            )
+    return tuple(findings)
+
+
 def model_specialist(
     role: Role, ask: Callable[[str, str], str | None]
 ) -> Callable[[str], tuple[Claim, ...]]:

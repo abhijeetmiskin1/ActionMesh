@@ -13,6 +13,7 @@ work by guessing at a process, and it never becomes an approval.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import uuid
@@ -24,6 +25,7 @@ from actionmesh.agent.apps import MAC_APP_ACTION, MAC_APP_STATUS, MAC_APPS
 from actionmesh.agent.connectors import DRIVE_SEARCH, GITHUB_ISSUES, GITHUB_REPOS
 from actionmesh.core.intent_compiler import resume_intent
 from actionmesh.core.planner import Plan, Planner
+from actionmesh.voiceos.arena import Claim
 from actionmesh.voiceos.models import Conversation, GoalBinding, TaskSession, TaskStep
 from actionmesh.voiceos.targeting import TargetChoice, describe_choice
 from actionmesh.voiceos.tasks import TaskTemplate, match_template
@@ -213,6 +215,7 @@ class Reasoner:
         compiler: Any = None,
         specialist_ask: Callable[[str, str], str | None] | None = None,
         mission: Any = None,
+        definition_for: Callable[[str], Any] | None = None,
     ) -> None:
         self.planner = planner
         self.known_action = known_action
@@ -238,6 +241,15 @@ class Reasoner:
         #: The mission ledger, so an arena consultation cannot spend past the mission
         #: it belongs to.
         self.mission = mission
+        #: How to reach a capability's definition, so a specialist proposal can be
+        #: checked against its declared risk. Absent means only the registry's
+        #: "does this exist" test applies, and the CRITICAL rule cannot fire — so the
+        #: caller wires this from the same registry the planner uses.
+        self.definition_for = definition_for
+        #: The typed findings from the most recent consultation, empty when the
+        #: last turn did not consult. A caller reads this to let an eligible
+        #: proposal influence the plan; nothing here has any authority.
+        self.last_findings: tuple[Any, ...] = ()
 
     # -- entry point -------------------------------------------------------
 
@@ -991,6 +1003,27 @@ class Reasoner:
         # nothing here may become one.
         investigated = self._consult_arena(request, len(plan.actions))
         if investigated is not None:
+            # A proposal the registry knows and policy may permit can become a *real*
+            # step here — a diagnostic the person reviews before pressing run. It is
+            # not executed by this branch: it is a TaskStep like any other, so it goes
+            # through the same policy, approval and verification as everything else.
+            proposed = self._eligible_finding_step()
+            if proposed is not None:
+                session = self._session(request, [proposed], conversation,
+                                        compiled=self.compiler.compile(request)
+                                        if self.compiler is not None else None)
+                return Understanding(
+                    kind="task",
+                    reply=(
+                        "I could not map that directly, but an investigation suggested "
+                        f"one check: {proposed.action_type}. Review it before running — "
+                        "nothing has happened yet.\n"
+                        + "\n".join(f"• {line}" for line in investigated)
+                    ),
+                    session=session,
+                    notes=investigated,
+                    device_id=session.device_id,
+                )
             return Understanding(
                 kind="answer",
                 reply=(
@@ -1162,10 +1195,37 @@ class Reasoner:
         arena = ArenaRun(mission=request[:120], needs=mission_class.situations)
         for spec in chosen:
             arena.runs.append(SpecialistRun(role=spec.role))
-        implementations = {
-            spec.role: model_specialist(spec.role, self.specialist_ask) for spec in chosen
-        }
+        findings: list[Any] = []
+
+        def implementation(role: Any) -> Any:
+            """Ask the model, and keep the structured findings as well as the claims."""
+            from actionmesh.voiceos.specialists import SYSTEM_PROMPTS, findings_from
+
+            def run(text: str) -> Any:
+                answer = self.specialist_ask(SYSTEM_PROMPTS[role], text) if self.specialist_ask else None
+                if answer:
+                    try:
+                        parsed = json.loads(answer[answer.find("{"): answer.rfind("}") + 1])
+                    except (ValueError, TypeError):
+                        parsed = None
+                    built = findings_from(role, parsed) if parsed is not None else ()
+                    findings.extend(built)
+                    if built:
+                        # The claim list mirrors the findings so arbitration and the
+                        # notes below see the same content.
+                        return tuple(
+                            Claim(role=role, statement=item.claim, evidence=item.evidence)
+                            for item in built
+                        )
+                return model_specialist(role, lambda system, user: answer)(text)
+
+            return run
+
+        implementations = {spec.role: implementation(spec.role) for spec in chosen}
         run_arena(arena, request=request, specialists=implementations, budget=self.mission)
+        # Remember what the specialists concluded, so the caller can let an eligible
+        # proposal influence the plan. Held on the instance for this call only.
+        self.last_findings = tuple(findings)
         lines: list[str] = []
         for item in arena.runs:
             if item.state.value == "failed":
@@ -1184,6 +1244,39 @@ class Reasoner:
             "were contested — see below."
         )
         return (header, *lines[:6])
+
+    def _eligible_finding_step(self) -> TaskStep | None:
+        """A real step from a specialist's proposed *diagnostic*, if it is eligible.
+
+        Only a ``diagnostic`` proposal is considered, never a ``repair``: a check the
+        user reviews is a reasonable thing for an investigation to suggest, while
+        offering to fix the problem as the first step would put a side effect in front
+        of someone who asked a question.
+
+        Eligibility is the registry's and the risk model's decision, not the finding's
+        confidence. A proposed capability this deployment does not register, or one
+        declared CRITICAL, is refused — and the refusal is a note, so the user sees
+        that something was suggested and why it was not offered.
+        """
+        from actionmesh.voiceos.findings import eligible_proposal
+
+        for finding in reversed(getattr(self, "last_findings", ())):
+            if finding.diagnostic is None:
+                continue
+            verdict = eligible_proposal(
+                finding.diagnostic,
+                known=self.known_action,
+                definition_for=getattr(self, "definition_for", None),
+            )
+            if not verdict.eligible:
+                continue
+            return TaskStep(
+                index=0,
+                label=f"Check {verdict.action_type}",
+                action_type=verdict.action_type,
+                parameters=dict(finding.diagnostic.parameters),
+            )
+        return None
 
     def _resolve_reference(
         self, request: str, conversation: Conversation

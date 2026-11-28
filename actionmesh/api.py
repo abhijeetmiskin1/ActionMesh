@@ -1024,6 +1024,7 @@ def create_app(
             # investigate rather than inventing findings.
             specialist_ask=_specialist_ask(voiceos_trust),
             mission=voiceos_mission,
+            definition_for=engine.registry.get,
         )
 
     app.state.voiceos_reasoner = _voiceos_reasoner
