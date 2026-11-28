@@ -24,7 +24,7 @@ from actionmesh.agent.apps import MAC_APP_ACTION, MAC_APP_STATUS, MAC_APPS
 from actionmesh.agent.connectors import DRIVE_SEARCH, GITHUB_ISSUES, GITHUB_REPOS
 from actionmesh.core.intent_compiler import resume_intent
 from actionmesh.core.planner import Planner
-from actionmesh.voiceos.models import Conversation, TaskSession, TaskStep
+from actionmesh.voiceos.models import Conversation, GoalBinding, TaskSession, TaskStep
 from actionmesh.voiceos.targeting import TargetChoice, describe_choice
 from actionmesh.voiceos.tasks import TaskTemplate, match_template
 from actionmesh.voiceos.website_workflows import (
@@ -763,7 +763,7 @@ class Reasoner:
             return None, still_missing
         if not steps:
             return None, ()
-        return self._session(intent, steps, conversation), ()
+        return self._session(intent, steps, conversation, compiled=resumed), ()
 
     def _task(self, request: str, conversation: Conversation) -> Understanding:
         compare = re.match(r"compare workspace files\s+(.+)", request, re.I)
@@ -1050,7 +1050,14 @@ class Reasoner:
             device_id=session.device_id,
         )
 
-    def _session(self, request: str, steps: list[TaskStep], conversation: Conversation) -> TaskSession:
+    def _session(
+        self,
+        request: str,
+        steps: list[TaskStep],
+        conversation: Conversation,
+        *,
+        compiled: Any = None,
+    ) -> TaskSession:
         target = self.device_id or conversation.device_id
         for step in steps:
             # A step built from a reference inherits the target at *run* time (it
@@ -1065,6 +1072,7 @@ class Reasoner:
             request=request,
             device_id=target,
             steps=steps,
+            goal=_bind_goal(compiled, request, target),
         )
         conversation.active_session_id = session.session_id
         return session
@@ -1100,6 +1108,37 @@ class Reasoner:
             return None
         chosen = pool[index]
         return (kind if kind != "one" else chosen.get("kind", "one"), chosen.get("id", ""))
+
+
+def _bind_goal(compiled: Any, request: str, device_id: str) -> GoalBinding | None:
+    """The goal a session is for, when one was compiled.
+
+    ``compiled`` is a :class:`~actionmesh.core.intent_compiler.CompiledGoal` or ``None``.
+    A session built by a template, a reference or a raw plan has no compiled goal, and
+    binding an invented one would make "did the goal succeed" answerable about
+    something the user never asked for. ``None`` says that plainly.
+
+    Constraints are carried as the strings the compiler recorded. They are *not*
+    interpreted into policy here — the compiler says as much — so they are held for
+    the verifier and for display, never treated as a permission or a prohibition the
+    engine enforces.
+    """
+    if compiled is None:
+        return None
+    state = getattr(compiled, "state", None)
+    return GoalBinding(
+        intent=str(getattr(compiled, "intent", "") or request),
+        state=str(getattr(state, "value", state) or ""),
+        success=tuple(
+            condition.as_dict() for condition in getattr(compiled, "success", ())
+        ),
+        constraints=tuple(
+            note.split(":", 1)[1].strip()
+            for note in getattr(compiled, "notes", ())
+            if note.startswith("constraints were recorded but not interpreted:")
+        ),
+        device_id=device_id,
+    )
 
 
 def describe_session(session: TaskSession) -> str:

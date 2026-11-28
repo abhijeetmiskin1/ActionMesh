@@ -166,6 +166,77 @@ class TaskStep:
 
 
 @dataclass
+class GoalBinding:
+    """What a session is *for*, kept beside the steps that try to achieve it.
+
+    IC-3. A plan says which actions to take. It does not say what the user wanted,
+    how anyone would know it worked, or what must remain true while it runs — so
+    "every step returned 200" was the only notion of done, and that is a statement
+    about execution, not about the goal.
+
+    This binds those facts to the session so they persist with it: the intent as it
+    was compiled, the observation that would confirm success, the constraints that
+    are *not* to be violated, and the mission budget the work spends from. It is a
+    record, not an authority: it cannot permit an action, and nothing reads it to
+    decide whether one may run. Its only job is to make "did this succeed" a question
+    about the goal rather than about the transport.
+
+    ``satisfied`` starts ``None`` — unanswered — and stays ``None`` until an
+    observation of the *goal's own condition* says otherwise. A step succeeding never
+    sets it; that upgrade has to be earned by :mod:`actionmesh.core.verification`.
+    """
+
+    intent: str = ""
+    #: ``GoalState`` from the compiler, as a plain string so the record survives a
+    #: format change without failing to load.
+    state: str = ""
+    #: ``success[].kind`` values the compiler produced, each naming an observation the
+    #: verification layer knows how to make.
+    success: tuple[dict[str, Any], ...] = ()
+    #: Statements the goal must not violate, e.g. "do not stop the production server".
+    #: Held for reporting and for the verifier to check; never a permission.
+    constraints: tuple[str, ...] = ()
+    project_id: str = ""
+    device_id: str = ""
+    #: ``None`` until observed. ``True``/``False`` must come from checking the
+    #: condition, never from a step's state.
+    satisfied: bool | None = None
+    #: Why the current answer is what it is, in the words of whoever observed it.
+    evidence: str = ""
+
+    @property
+    def answered(self) -> bool:
+        return self.satisfied is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "intent": self.intent,
+            "state": self.state,
+            "success": [dict(item) for item in self.success],
+            "constraints": list(self.constraints),
+            "project_id": self.project_id,
+            "device_id": self.device_id,
+            "satisfied": self.satisfied,
+            "evidence": self.evidence,
+        }
+
+    @staticmethod
+    def from_dict(raw: dict[str, Any]) -> GoalBinding:
+        return GoalBinding(
+            intent=str(raw.get("intent") or ""),
+            state=str(raw.get("state") or ""),
+            success=tuple(
+                dict(item) for item in raw.get("success") or [] if isinstance(item, dict)
+            ),
+            constraints=tuple(str(item) for item in raw.get("constraints") or []),
+            project_id=str(raw.get("project_id") or ""),
+            device_id=str(raw.get("device_id") or ""),
+            satisfied=raw.get("satisfied") if isinstance(raw.get("satisfied"), bool) else None,
+            evidence=str(raw.get("evidence") or ""),
+        )
+
+
+@dataclass
 class TaskSession:
     """A request, the steps proposed for it, and who asked."""
 
@@ -180,6 +251,10 @@ class TaskSession:
     summary: str = ""
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
+    #: IC-3 — what this session is trying to achieve, bound at compile time. ``None``
+    #: for a session built by a path that never compiled a goal (a template, a
+    #: continuation), which is honest: those sessions have steps but no stated goal.
+    goal: GoalBinding | None = None
 
     def touch(self) -> None:
         self.updated_at = _now()
@@ -216,6 +291,10 @@ class TaskSession:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "steps": [step.to_dict() for step in self.steps],
+            # The bound goal is a fact about the *request*, not about any one step, so
+            # a client reading the session sees what it was for. `None` when the
+            # session has no compiled goal.
+            "goal": self.goal.as_dict() if self.goal is not None else None,
         }
 
     def to_storage(self) -> dict[str, Any]:
@@ -234,6 +313,7 @@ class TaskSession:
 
     @staticmethod
     def from_dict(raw: dict[str, Any]) -> TaskSession:
+        goal_raw = raw.get("goal")
         return TaskSession(
             session_id=str(raw.get("session_id", "")),
             actor_id=str(raw.get("actor_id", "")),
@@ -246,6 +326,7 @@ class TaskSession:
             created_at=str(raw.get("created_at") or _now()),
             updated_at=str(raw.get("updated_at") or _now()),
             steps=[TaskStep.from_dict(item) for item in raw.get("steps") or []],
+            goal=GoalBinding.from_dict(goal_raw) if isinstance(goal_raw, dict) else None,
         )
 
 
