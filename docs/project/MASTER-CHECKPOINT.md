@@ -66,6 +66,7 @@ acceptance in one app instance — see "Evidence state" below.
 |---|---|
 | Managed-service recovery, end to end | `VERIFIED_LIVE` (recorded above) |
 | Restart in three placements (parked / after approval / after effect) | `VERIFIED_LIVE` — 43/43, `scripts/acceptance/restart_live.py` |
+| Cancellation and revocation | `VERIFIED_LIVE` — 23/23, `scripts/acceptance/cancel_revoke_live.py` |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
@@ -92,6 +93,19 @@ whole budget before anyone approved), and `ACTIONMESH_EXECUTION_DB` — a variab
 reads — left the execution and mission stores in memory, so an earlier version of the
 script would have "passed" a restart with nothing durable behind it.
 
+## Live cancellation and revocation acceptance (2026-11-28)
+
+| Withdrawal | Result |
+|---|---|
+| Cancel while the repair is parked | approval refused (`409 already decided (cancelled)`), service never started, mission unresumable |
+| Revoke the repair's consent after approval | resume refused, service never started |
+| Cancel an observe-only mission | stays cancelled and unscheduled |
+
+One defect found live: revoking `device.server.control` after approval still started the
+service. `engine.resume` re-authorises from the context captured when the action parked,
+so the revoked grant was invisible. The approval route now reads the actor's current
+grants and asks the same policy engine the dispatch uses.
+
 ## Acceptance environment (needed to reproduce a live run)
 
 ```bash
@@ -112,18 +126,19 @@ inline — it does not take a service id.
 
 - A recovery receipt is computed on request from stored attempt rows; it is not written
   to the audit chain, so it is reproducible but not tamper-evident history.
-- Not yet exercised live: revoking a permission between approval and dispatch, and two
-  backend processes receiving the same approval concurrently (the single-app case is
-  covered by the one-shot claim).
-- The acceptance's scenario 3 depends on a 3-second startup delay to place the kill
-  after the effect; it is timing-dependent rather than synchronised on an event.
+- Not yet exercised live: two backend processes receiving the same approval concurrently
+  (the single-process case is covered by the one-shot claim and the two-worker test).
+- The restart acceptance's third scenario depends on a 3-second startup delay to place
+  the kill after the effect; it is timing-dependent rather than synchronised on an event.
+- `tests/unit/test_processes.py::TestChildCap::test_the_cap_refuses_rather_than_queues`
+  flakes under full-suite load (passes in isolation and on a clean re-run); the cap is
+  enforced, but the assertion about a freed slot is timing-sensitive.
 
 ## Next executable requirement
 
-**Cancellation and revocation acceptance** (SF-01..07): cancel a mission while its repair
-is parked and confirm the approval can no longer act, revoke the consent a repair needs
-after approval and confirm the resume is refused, and do both against a real backend.
-The mission-control API and the reservation guard exist; the live evidence does not.
+**MissionForge typed templates** (MF-01..08): typed templates that compile into the
+existing mission lifecycle rather than a second one. The mission store, the create route
+and the control surface exist; a template layer does not.
 
 ## Remaining (not started or partial)
 
