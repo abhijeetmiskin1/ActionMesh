@@ -33,7 +33,8 @@
     "build:acceptance:v68r8": "node scripts/build_acceptance_v68r8.js",
     "build:acceptance:v68r9": "node scripts/build_acceptance_v68r9.js",
     "build:acceptance:v68r10": "node scripts/build_acceptance_v68r10.js",
-    "build:acceptance:v68r11": "node scripts/build_acceptance_v68r11.js"
+    "build:acceptance:v68r11": "node scripts/build_acceptance_v68r11.js",
+    "build:acceptance:v68r12": "node scripts/build_acceptance_v68r12.js"
   },
   "devDependencies": {
     "electron": "45.2.1",
