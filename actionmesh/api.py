@@ -466,6 +466,61 @@ def _mission_move(store: Any, mission: Any, action: str, request: Request) -> di
     return {"mission": mission.as_dict(), "state": mission.state.value}
 
 
+def _resume_authorization_refusal(
+    app: Any, action_id: str, mission_id: str, parameters: dict[str, Any]
+) -> str:
+    """Whether the mission's actor may *still* perform this repair, or why not.
+
+    `engine.resume` re-authorizes from the context captured when the action parked, so a
+    consent revoked in between is invisible to it — and the effect happens anyway. This
+    reads the actor's grants now and asks the same policy engine the dispatch will use.
+    A grant that cannot be confirmed is a refusal, not a pass.
+    """
+    authorizer = getattr(app.state, "mission_authorizer", None)
+    registry = getattr(app.state.engine, "registry", None)
+    if authorizer is None or registry is None:
+        # No recovery authorizer means this build cannot vouch for the repair; that is a
+        # reason to refuse only if the action is bound to a mission, which the caller
+        # already established.
+        return "the repair cannot be re-authorised by this deployment"
+    action_type = ""
+    binding = None
+    store = getattr(app.state, "mission_store", None)
+    if store is not None and hasattr(store, "action_binding"):
+        with contextlib.suppress(Exception):
+            binding = store.action_binding(action_id)
+    if binding is not None:
+        action_type = str(binding.get("action_type") or "")
+        recorded = binding.get("parameters")
+        if isinstance(recorded, dict) and recorded:
+            parameters = recorded
+    if not action_type:
+        return "the recorded repair names no action to authorise"
+    try:
+        definition = registry.get(action_type)
+    except Exception:
+        return f"{action_type!r} is no longer registered"
+    from actionmesh.core.permissions.context import build_context
+    from actionmesh.protocol.models import Action, ActionTarget, Identity
+
+    actor = Identity(id=authorizer.actor_id, kind="user", display="")
+    action = Action(
+        type=action_type,
+        parameters=dict(parameters),
+        target=ActionTarget(type="device", id=str(binding.get("device_id") or "")) if binding and binding.get("device_id") else None,
+        risk_level=definition.risk_level,
+    )
+    context = build_context(
+        action, definition, actor, grants=authorizer.grants_now(),
+        policy=app.state.standing_policy,
+    )
+    outcome = app.state.engine.engine.evaluate(context)
+    if outcome.authorizes_execution() or outcome.requires_approval:
+        return ""
+    reasons = "; ".join(str(item) for item in outcome.reasons or ())
+    return reasons or "the mission's actor may no longer perform this repair"
+
+
 async def _reconcile_missions(app: FastAPI) -> None:
     """Say what can honestly be said about missions a previous process left behind.
 
@@ -2354,6 +2409,11 @@ def create_app(
                     refusal = _recovery_resume_refusal(
                         action_id, store, pending=engine.pending_graph(execution_id)
                     )
+                    if not refusal and bound and store is not None:
+                        binding = store.action_binding(action_id) or {}
+                        refusal = _resume_authorization_refusal(
+                            app, action_id, str(binding.get("mission_id") or ""), {},
+                        )
                 except Exception:
                     refusal = "the repair could not be revalidated, so it was not resumed"
                 if refusal:
@@ -3779,6 +3839,9 @@ def create_app(
         app.state.mission_coordinator = coordinator
         app.state.mission_observer = observer
         app.state.mission_recovery = recovery_runner
+        #: Kept so the approval route can re-authorise a repair against the actor's
+        #: *current* grants, which the engine's stored context cannot see.
+        app.state.mission_authorizer = authorizer
 
     laptop_provider = next(
         (item for item in getattr(engine, "providers", ()) if isinstance(item, LaptopProvider)), None,

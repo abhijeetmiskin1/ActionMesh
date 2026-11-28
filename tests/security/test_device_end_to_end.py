@@ -45,6 +45,37 @@ def free_port() -> int:
         return int(probe.getsockname()[1])
 
 
+class TestWithdrawingPermissionStopsTheRepair(unittest.TestCase):
+    """A consent revoked after an approval must stop the effect it was granted for.
+
+    Found live: `engine.resume` re-authorises from the context captured when the action
+    parked, so a grant revoked in between was invisible to it and the service started
+    anyway. The approval route now asks the actor's *current* grants before resuming.
+    This is the store-level half of that; the live acceptance is the other half.
+    """
+
+    def test_grants_are_read_fresh_not_carried_by_the_parked_context(self) -> None:
+        from actionmesh.core.permissions import ConsentStore
+        from actionmesh.voiceos.recovery_adapters import PolicyAuthorizer
+
+        store = ConsentStore()
+        store.grant(
+            __import__("actionmesh.core.permissions", fromlist=["Consent"]).Consent(
+                scope="device.server.control", granted_by="voiceos-local", max_risk="high",
+            )
+        )
+        authorizer = PolicyAuthorizer(
+            engine=object(), registry=object(), consent_store=store, actor_id="voiceos-local",
+        )
+        self.assertEqual([grant.scope for grant in authorizer.grants_now()],
+                         ["device.server.control"])
+        self.assertEqual(store.revoke("device.server.control", granted_by="voiceos-local"), 1)
+        self.assertEqual(
+            authorizer.grants_now(), [],
+            "a revoked consent must not be served from anything remembered",
+        )
+
+
 class TestPhoneControlsLaptop(unittest.TestCase):
     def setUp(self) -> None:
         for name in (

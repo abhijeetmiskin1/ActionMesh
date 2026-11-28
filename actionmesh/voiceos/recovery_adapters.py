@@ -51,6 +51,25 @@ class PolicyAuthorizer:
         self.policy = policy
         self._continuum = continuum
 
+    def grants_now(self) -> list[Any]:
+        """The actor's grants *now*, read from the store rather than remembered.
+
+        A consent withdrawn between the repair being parked and a person approving it
+        has to stop the effect. The context captured when the action parked carries the
+        grants it was built with, so re-authorising from that context would re-affirm a
+        permission the actor no longer has — found live: revoking device.server.control
+        after approval still started the service.
+        """
+        getter = getattr(self.consent_store, "grants_for", None)
+        if not callable(getter):
+            return []
+        try:
+            return list(getter(self.actor_id))
+        except Exception:
+            # A store that cannot answer means no grant can be confirmed, which fails
+            # closed — the same rule the engine applies when it cannot read one.
+            return []
+
     def dispatch_policy(self) -> Any:
         if self.policy is not None:
             return self.policy
