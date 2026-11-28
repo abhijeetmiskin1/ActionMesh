@@ -112,6 +112,7 @@ from actionmesh.voiceos.llm import (
     build_provider,
     llm_config_from_env,
 )
+from actionmesh.voiceos.mission_budget import MissionBudget, MissionLimits
 from actionmesh.voiceos.models import Conversation
 from actionmesh.voiceos.project_goals import ProjectGoalStore
 from actionmesh.voiceos.reasoning import describe_session
@@ -876,13 +877,43 @@ def create_app(
     #: bridge config is `None` and the planner behaves exactly as it did before C41.
     bridge_config = bridge_config_from_env()
 
+    #: TS-5 — the ceiling every model call in this process's missions spends from.
+    #:
+    #: One root budget for the process, and every mission (one user request and
+    #: everything done for it) gets a child *view* of it. A child shares the ledger by
+    #: reference, so a helper spawned mid-mission cannot reset the count, and two
+    #: helpers cannot each spend the full allowance. Limits come from the environment
+    #: and default to unlimited: this is a guard an operator turns on, not a behaviour
+    #: change forced on everyone. A malformed value is ignored rather than crashing
+    #: the service, because a typo in one ceiling must not take the product down.
+    def _num(name: str, default: float) -> float:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return default
+
+    voiceos_mission = MissionBudget(
+        MissionLimits(
+            max_calls=int(_num("ACTIONMESH_VOICEOS_MAX_CALLS", 0)),
+            max_tokens=int(_num("ACTIONMESH_VOICEOS_MAX_TOKENS", 0)),
+            max_seconds=_num("ACTIONMESH_VOICEOS_MAX_SECONDS", 0.0),
+            max_failures=int(_num("ACTIONMESH_VOICEOS_MAX_FAILURES", 0)),
+        ),
+        label="process",
+    )
+    app.state.voiceos_mission = voiceos_mission
+
     #: TS-2/TS-3 — the one place a model request is authorised before transmission.
     #:
     #: The switch is a process-wide singleton because its state is *observed behaviour*:
     #: circuit breakers and latency are only meaningful if every call to a provider
     #: reports to the same records. A per-request switch would forget a provider was
-    #: failing the moment the previous request finished.
-    voiceos_trust = TrustSwitch()
+    #: failing the moment the previous request finished. It is charged to the mission
+    #: above, so the ceiling covers every model call this process makes.
+    voiceos_trust = TrustSwitch(mission=voiceos_mission)
     app.state.voiceos_trust = voiceos_trust
 
     voiceos_llm_config = llm_config_from_env()
@@ -2390,6 +2421,14 @@ def create_app(
                 "routing": _trust_routing_preview(voiceos_trust, provider_name),
                 "providers": voiceos_trust.snapshot(),
                 "budget": voiceos_trust.budget.snapshot(),
+                # What this process has actually spent, and the ceiling it is under.
+                # `tokens` and `cost` are null when unmeasured — a provider that does
+                # not report usage makes the total unknown, never zero.
+                "mission": (
+                    voiceos_mission.snapshot()
+                    if (voiceos_mission := getattr(app.state, "voiceos_mission", None))
+                    else None
+                ),
             },
         }
 

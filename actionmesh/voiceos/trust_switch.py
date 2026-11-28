@@ -26,6 +26,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 from actionmesh.voiceos.llm import AVAILABLE_PROVIDERS, LlmError
 
@@ -364,9 +365,13 @@ class TrustSwitch:
     budget is spent. When nothing survives, the decision says so.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, mission: Any = None) -> None:
         self._health: dict[str, ProviderHealth] = {}
         self.budget = TokenBudget()
+        #: The mission whose ledger every call is charged to, when one is attached.
+        #: ``None`` keeps the switch usable standalone (tests, an embedding), and the
+        #: absence is visible rather than silently defaulting to an unlimited mission.
+        self.mission = mission
 
     # -- observation -------------------------------------------------------
     def health(self, provider: str) -> ProviderHealth:
@@ -378,12 +383,17 @@ class TrustSwitch:
 
     def report(
         self, provider: str, *, ok: bool, latency_s: float | None = None,
-        detail: str = "", tokens: int = 0,
+        detail: str = "", tokens: int | None = None,
     ) -> None:
         """Record what actually happened when a provider was called.
 
         This is the only writer of health, and it exists so circuit breaking and
         latency reporting are based on real calls rather than assumptions.
+
+        ``tokens`` is ``None`` by default: a provider that does not report usage is
+        the common case, and recording that as 0 would make a token budget look
+        unspent. The mission budget, when one is attached, treats ``None`` the same
+        way — as unknown rather than free.
         """
         record = self.health(provider)
         record.requests += 1
@@ -395,7 +405,13 @@ class TrustSwitch:
             record.failures += 1
             record.last_failure = detail[:200]
             record.breaker.record_failure()
-        self.budget.record(tokens)
+        self.budget.record(tokens or 0)
+        # The mission ledger is separate from the token counter above on purpose: the
+        # TokenBudget is a per-process token/request ceiling that predates missions,
+        # and the mission budget is the thing helpers share. Both are told about every
+        # call so neither can be bypassed by a caller that reports to only one.
+        if self.mission is not None:
+            self.mission.record(tokens=tokens, failed=not ok)
 
     def snapshot(self) -> list[dict[str, object]]:
         return [record.as_dict() for record in self._health.values()]
@@ -425,6 +441,18 @@ class TrustSwitch:
             return RoutingDecision(
                 allowed=False, privacy=privacy, reason=f"refusing to start work: {spent}"
             )
+        if self.mission is not None:
+            # The mission ceiling is checked here, before a candidate is chosen, so a
+            # spent mission declines the call rather than routing it and discovering
+            # the refusal afterwards. This is the only place a mission can refuse a
+            # request, and every model path goes through route().
+            mission_spent = self.mission.exhausted()
+            if mission_spent:
+                return RoutingDecision(
+                    allowed=False,
+                    privacy=privacy,
+                    reason=f"refusing to start work: {mission_spent}",
+                )
         candidates = [configured, *fallbacks]
         refused: list[str] = []
         for index, candidate in enumerate(candidates):

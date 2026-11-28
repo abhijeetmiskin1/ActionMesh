@@ -924,13 +924,15 @@ class Reasoner:
             (note for note in plan.notes if "not sent:" in note), ""
         )
         if withheld:
+            # The note is `the model did not answer this request (not sent: <reason>)`,
+            # so the reason is everything after the marker, minus that closing paren.
+            reason = withheld.split("not sent:", 1)[1].strip().rstrip(")").strip()
             return Understanding(
                 kind="answer",
                 reply=(
                     "I understood that, but I did not send it to the model: "
-                    f"{withheld.split('not sent:', 1)[1].strip()} "
-                    "The deterministic planner handled the rest of this turn. "
-                    "Nothing has run."
+                    f"{reason}. The deterministic planner handled the rest of this "
+                    "turn. Nothing has run."
                 ),
                 unresolved=missing,
             )
