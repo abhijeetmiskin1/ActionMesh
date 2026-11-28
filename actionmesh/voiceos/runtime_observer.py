@@ -114,7 +114,7 @@ class RuntimeObserver:
                     f"({step.state})"
                 ),
             )
-        observed = step.observed or {}
+        observed = self._flatten(contract, step.observed or {}, parameters)
         fault = self._attribute(contract, observed, field)
         verdict = self._verdict(contract, observed, field, expected)
         return ObservationResult(
@@ -123,6 +123,31 @@ class RuntimeObserver:
             fault=fault,
             reason="" if verdict is Verdict.MET else f"{contract} observed as not holding",
         )
+
+    def _flatten(self, contract: str, observed: dict[str, Any],
+                 parameters: dict[str, Any]) -> dict[str, Any]:
+        """Lift the answer for *this* resource out of a multi-resource observation.
+
+        ``device.server.status`` reports every managed process it knows about, as
+        ``servers: [{label, http_healthy, ...}]``. Reading ``http_healthy`` from the top
+        level found nothing, so a healthy managed service was reported UNKNOWN — an
+        answer about the wrong level of the payload. The row is matched on the label
+        the mission named, and only that row is read: a different process on the same
+        port is not evidence about this one.
+        """
+        rows = observed.get("servers")
+        if not isinstance(rows, list):
+            return observed
+        wanted = str(parameters.get("name") or "").lower()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if wanted and str(row.get("label") or "").lower() != wanted:
+                continue
+            return {**observed, **row}
+        # The named resource is not in the report at all. That is a real answer about
+        # its absence for a managed process, and the caller decides what it means.
+        return {**observed, "absent": True}
 
     async def _run(self, action_type: str, parameters: dict[str, Any]) -> Any:
         """Execute one observation through the existing runner, or ``None``."""
@@ -167,6 +192,11 @@ class RuntimeObserver:
     def _verdict(self, contract: str, observed: dict[str, Any], field: str, expected: Any) -> Verdict:
         """Compare the verified observation with what the mission asked for."""
         value = observed.get(field)
+        if observed.get("absent") and contract in {"managed_process", "http_service"}:
+            # The service the mission names is not in the agent's own registry. For a
+            # managed process that is an observable stopped state, not an unknown one:
+            # the registry is authoritative about what it started.
+            return Verdict.VIOLATED
         if contract == "managed_process":
             # A managed process's goal is "running"; every other lifecycle state is a
             # violation, and an unrecognised one is not evidence of either.

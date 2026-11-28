@@ -53,7 +53,7 @@ from actionmesh.core.pairing import PairingError, PairingService, format_code
 from actionmesh.core.permissions import Consent, ConsentStore, PolicyContext, PolicyEngine
 from actionmesh.core.planner import Planner, RuleBasedPlanner
 from actionmesh.core.ratelimit import RateLimiter
-from actionmesh.core.registry import ActionRegistry
+from actionmesh.core.registry import ActionRegistry, check_params
 from actionmesh.core.secret import load_key
 from actionmesh.core.storage import SQLiteStore
 from actionmesh.core.streaming import StreamTicketStore
@@ -269,15 +269,41 @@ def _resolve_mission_resource(state: Any) -> Any:
     that thing is healthy.
     """
 
-    def resolve(mission: Any, contract: str, resource: str) -> tuple[dict[str, Any] | None, Any]:
+    def resolve(mission: Any, contract: str, resource: str,
+                action_type: str = "") -> tuple[dict[str, Any] | None, Any]:
         if contract in {"http_service", "managed_process"}:
             store = getattr(state, "project_goal_store", None)
             if store is None:
                 return None, None
             service = store.get_service(resource)
             if service is None:
+                # A mission may name a service the way a person does — "demo-api"
+                # rather than its opaque id. Resolve by name *within the mission's
+                # project* so two projects can share a name, and refuse when the name
+                # is ambiguous rather than picking one.
+                matches = [
+                    row for row in store.list_services(mission.project_id)
+                    if str(row.get("name") or "") == resource
+                ] if mission.project_id else []
+                service = matches[0] if len(matches) == 1 else None
+            if service is None:
                 return None, None
             if contract == "http_service":
+                if action_type.endswith(("start", "restart")):
+                    # A start needs the command it was registered with, not the health
+                    # parameters a status check takes. Proposing a start with the
+                    # status arguments produced a repair that was dispatched and could
+                    # not possibly run.
+                    return (
+                        {
+                            "name": service["name"],
+                            "command": service["command"],
+                            "arguments": list(service.get("arguments") or []),
+                            "working_directory": service["working_directory"],
+                            "port": service["port"],
+                        },
+                        service.get("expected_status"),
+                    )
                 return (
                     {
                         "name": service["name"],
@@ -3213,11 +3239,17 @@ def create_app(
                                      device_id=_voiceos_local_device_id())
         resolver = _resolve_mission_resource(app.state)
 
-        def target_for(mission: Any) -> dict[str, Any] | None:
+        def target_for(mission: Any, action_type: str = "") -> dict[str, Any] | None:
+            """Arguments for one capability, shaped by which capability it is.
+
+            ``action_type`` matters: a start needs the command the service was
+            registered with, while a status needs its health path. The proposal path
+            resolves per candidate and passes the candidate here.
+            """
             contract = str(mission.success_conditions[0].get("kind")
                            if mission.success_conditions else "")
             resource = mission.resources[0] if mission.resources else ""
-            parameters, _expected = resolver(mission, contract, resource)
+            parameters, _expected = resolver(mission, contract, resource, action_type)
             return parameters
 
         recovery_runner = RecoveryRunner(
@@ -3234,6 +3266,9 @@ def create_app(
             recovery=recovery_runner,
             known=engine.registry.has,
             resolve_target=target_for,
+            checks=lambda action_type, params: check_params(
+                engine.registry.get(action_type), params
+            ),
         )
         app.state.mission_coordinator = coordinator
         app.state.mission_observer = observer

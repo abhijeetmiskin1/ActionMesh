@@ -140,6 +140,7 @@ class Coordinator:
         recovery: Any = None,
         known: Any = None,
         resolve_target: Any = None,
+        checks: Any = None,
     ) -> None:
         self.store = store
         self.observer = observer
@@ -155,6 +156,9 @@ class Coordinator:
         #: capability arguments. Both are needed only when proposing a repair.
         self.known = known if callable(known) else (lambda _name: False)
         self.resolve_target = resolve_target
+        #: The registry's schema validator, so a proposal is checked against the same
+        #: schema the executor will enforce.
+        self.checks = checks
 
     # -- one cycle ---------------------------------------------------------
     def cycle(self, *, limit: int = 25) -> CycleResult:
@@ -289,6 +293,7 @@ class Coordinator:
             evidence=mission.evidence[-3:],
             known=self._known_capability(),
             resolve_target=self._resolve_target(),
+            checks=getattr(self, "checks", None),
         )
         if proposal is None:
             self._escalate(

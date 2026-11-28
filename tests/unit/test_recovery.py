@@ -172,13 +172,14 @@ class TestProposalNeedsARegisteredCapability(unittest.TestCase):
     def test_no_proposal_when_the_capability_is_not_registered(self) -> None:
         # No generic shell fallback: if nothing registered can repair it, escalate.
         result = propose(self._mission(), fault="process_exited",
-                         known=lambda name: False, resolve_target=lambda m: {"name": "api"})
+                         known=lambda name: False,
+                         resolve_target=lambda m, a="": {"name": "api"})
         self.assertIsNone(result)
 
     def test_a_registered_restart_is_proposed_with_its_reason(self) -> None:
         result = propose(self._mission(), fault="process_exited",
                          known=lambda name: name == "device.server.start",
-                         resolve_target=lambda m: {"name": "api"})
+                         resolve_target=lambda m, a="": {"name": "api"})
         assert result is not None
         self.assertEqual(result.action_type, "device.server.start")
         self.assertIn("not running", result.reason)
@@ -186,8 +187,52 @@ class TestProposalNeedsARegisteredCapability(unittest.TestCase):
 
     def test_an_unresolvable_resource_produces_no_proposal(self) -> None:
         result = propose(self._mission(), fault="process_exited",
-                         known=lambda name: True, resolve_target=lambda m: None)
+                         known=lambda name: True, resolve_target=lambda m, a="": None)
         self.assertIsNone(result)
+
+    def test_arguments_are_resolved_per_capability(self) -> None:
+        # A start takes a command; a status takes a health path. Resolving once and
+        # reusing the result is how a repair was dispatched with arguments it could
+        # not accept.
+        seen: list[str] = []
+
+        def resolve(mission, action_type=""):
+            seen.append(action_type)
+            if action_type.endswith("start"):
+                return {"name": "api", "command": "python3", "working_directory": "/w"}
+            return {"name": "api", "health_path": "/"}
+
+        result = propose(self._mission(), fault="service_unreachable",
+                         known=lambda name: name == "device.server.start",
+                         resolve_target=resolve)
+        assert result is not None
+        self.assertIn("device.server.start", seen)
+        self.assertIn("command", result.parameters)
+        self.assertNotIn("health_path", result.parameters)
+
+    def test_invalid_arguments_prevent_the_proposal(self) -> None:
+        # A proposal the schema would reject must never reach an approver: the user
+        # should not be asked to authorise an operation that cannot run.
+        def reject(action_type, params):
+            raise ValueError("missing required field")
+
+        result = propose(self._mission(), fault="process_exited",
+                         known=lambda name: True,
+                         resolve_target=lambda m, a="": {"name": "api"},
+                         checks=reject)
+        self.assertIsNone(result)
+
+    def test_a_candidate_whose_arguments_fail_is_skipped(self) -> None:
+        # Two candidates; the first cannot be built, so the second is chosen.
+        def resolve(mission, action_type=""):
+            return None if action_type == "device.service.restart" else {"name": "api"}
+
+        result = propose(self._mission(), fault="process_exited",
+                         known=lambda name: name in {"device.service.restart",
+                                                     "device.server.start"},
+                         resolve_target=resolve)
+        assert result is not None
+        self.assertEqual(result.action_type, "device.server.start")
 
 
 

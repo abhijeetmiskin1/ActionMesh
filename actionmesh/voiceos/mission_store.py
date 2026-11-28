@@ -293,8 +293,23 @@ class MissionStore:
         Read-modify-write inside ``BEGIN IMMEDIATE``. Two coordinators racing to repair
         the same mission cannot both consume the last attempt — the second reads the
         post-decrement value and is refused.
+
+        ``False`` covers four different situations, so the caller needs
+        :meth:`reserve_repair_detail` when it wants to explain the refusal rather than
+        just act on it: an unknown mission, a spent budget, a repair-forbidding policy,
+        or an internal error. Reporting all of them as "the budget is spent" told a user
+        their attempts were used up when the mission had never been saved.
         """
-        from actionmesh.voiceos.continuum_mission import begin_repair
+        return self.reserve_repair_detail(mission_id, now=now)[0]
+
+    @guarded
+    def reserve_repair_detail(self, mission_id: str, *, now: float) -> tuple[bool, str]:
+        """As :meth:`reserve_repair`, but says why a refusal is a refusal."""
+        from actionmesh.voiceos.continuum_mission import (
+            Mission,
+            TransitionError,
+            begin_repair,
+        )
 
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -302,19 +317,20 @@ class MissionStore:
                 "SELECT payload FROM missions WHERE mission_id = ?", (mission_id,)
             ).fetchone()
             if row is None:
-                return False
-            from actionmesh.voiceos.continuum_mission import Mission
-
+                return False, f"mission {mission_id!r} is not stored, so no attempt can be reserved"
             mission = Mission.from_dict(json.loads(row[0]))
             try:
                 begin_repair(mission, now=now)
-            except Exception:
-                return False
+            except TransitionError as exc:
+                # The lifecycle refuses it: budget spent, or a policy that may not repair.
+                return False, str(exc)
+            except Exception as exc:
+                return False, f"the attempt could not be reserved: {type(exc).__name__}"
             self.connection.execute(
                 "UPDATE missions SET payload = ?, updated_at = ? WHERE mission_id = ?",
                 (json.dumps(mission.as_dict()), mission.updated_at, mission_id),
             )
-        return True
+        return True, ""
 
     # -- resource edges ----------------------------------------------------
     @guarded

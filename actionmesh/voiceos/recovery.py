@@ -193,6 +193,7 @@ def propose(
     evidence: tuple[str, ...] = (),
     known: Any,
     resolve_target: Any,
+    checks: Any = None,
 ) -> Proposal | None:
     """Build a repair proposal for ``mission``, or ``None`` when none is supported.
 
@@ -202,13 +203,21 @@ def propose(
     """
     contract = str(mission.success_conditions[0].get("kind") if mission.success_conditions else "")
     candidates = _RECOVERY_CAPABILITIES.get(contract, ())
-    target = resolve_target(mission) if callable(resolve_target) else None
-    if target is None:
+    if not callable(resolve_target):
         return None
+    # Each candidate is resolved *against its own schema*, because a start takes the
+    # command and working directory while a status takes the health path. Resolving
+    # once and reusing the result for whichever action was picked is how a repair got
+    # dispatched with arguments its capability could not accept.
     for action_type in candidates:
         if not known(action_type):
             continue
-        parameters = dict(target)
+        parameters = _arguments_for(mission, action_type, resolve_target, checks)
+        if parameters is None:
+            # The resolver could not build arguments this capability accepts — an
+            # unavailable resource, or a schema mismatch. Try the next candidate
+            # rather than dispatching something that cannot run.
+            continue
         return Proposal(
             proposal_id=f"prop_{uuid.uuid4().hex[:12]}",
             mission_id=mission.mission_id,
@@ -223,6 +232,39 @@ def propose(
             requires_approval=mission.recovery is RecoveryPolicy.APPROVAL_REQUIRED,
         )
     return None
+
+
+def _arguments_for(
+    mission: Mission, action_type: str, resolve_target: Any, checks: Any = None
+) -> dict[str, Any] | None:
+    """Arguments for one capability, validated against that capability's schema.
+
+    The resolver returns the parameters it believes the action takes; validating them
+    here means an unbuildable proposal is refused at *proposal* time rather than after
+    an approval has been granted and a repair attempt reserved. A user is never asked to
+    approve an operation that could not run.
+
+    ``checks`` is the registry's own validator when the caller supplies one. Using it
+    rather than a copy is the point: the schema enforced here is the schema the executor
+    will enforce, so the two cannot disagree about what a valid repair looks like.
+    """
+    try:
+        resolved = resolve_target(mission, action_type)
+    except TypeError:
+        # A resolver whose signature does not match this call is a wiring defect, not
+        # an unresolvable resource. Swallowing it as "no proposal" is how a mismatched
+        # signature looked like a policy refusal for an entire session. Let it out.
+        raise
+    except Exception:
+        return None
+    if not isinstance(resolved, dict) or not resolved:
+        return None
+    if checks is not None:
+        try:
+            checks(action_type, resolved)
+        except Exception:
+            return None
+    return resolved
 
 
 def _describe(fault: str, parameters: dict[str, Any]) -> str:
@@ -288,9 +330,14 @@ class RecoveryRunner:
             return record
 
         # 3. Spend the attempt atomically. A second worker cannot spend it too.
-        if not self.store.reserve_repair(mission.mission_id, now=now):
+        detail_method = getattr(self.store, "reserve_repair_detail", None)
+        if callable(detail_method):
+            reserved, why = detail_method(mission.mission_id, now=now)
+        else:
+            reserved, why = self.store.reserve_repair(mission.mission_id, now=now), ""
+        if not reserved:
             record.state = RecoveryState.ESCALATED
-            record.detail = "no repair attempt remained"
+            record.detail = why or "no repair attempt remained"
             return record
         # `reserve_repair` increments the *stored* mission inside its transaction. This
         # object is a separate copy, so without this line the caller's later save would
