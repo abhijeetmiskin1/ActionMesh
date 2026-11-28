@@ -120,7 +120,12 @@ def profile(workdir: str, workspace: str) -> dict[str, str]:
         "ACTIONMESH_WORKSPACE_ROOT": workspace,
         "ACTIONMESH_AUDIT_DB": os.path.join(data, "audit.db"),
         "ACTIONMESH_VOICEOS_DB": os.path.join(data, "voiceos.db"),
-        "ACTIONMESH_EXECUTION_DB": os.path.join(data, "executions.db"),
+        # The execution store path is derived from ACTIONMESH_DATABASE_URL, and the mission
+    # store sits beside it — so this single setting is what makes executions and
+    # missions durable enough to survive the kill. ACTIONMESH_EXECUTION_DB is not read
+    # by anything; setting it would leave both stores in memory and the restart would
+    # prove nothing.
+    "ACTIONMESH_DATABASE_URL": "sqlite:///" + os.path.join(data, "executions.db"),
         "ACTIONMESH_POLICY_FILE": policy_path,
         "ACTIONMESH_MISSION_INTERVAL_S": "1",
         "ACTIONMESH_MISSION_READINESS_S": "8",
@@ -208,9 +213,9 @@ def scenario(kill_when: str) -> None:
         # The mission acts as `voiceos-local`, and a grant is a *concrete* scope for a
         # named actor — so the observer and the repair need real consents. Without them
         # the observation is denied and the mission never reaches a violation, which is
-        # the fail-closed behaviour working, not a test setup detail.
-        for scope in ("device.server.read", "device.server.control",
-                      "system.app.read", "system.app.control"):
+        # the fail-closed behaviour working, not a test setup detail. Only scopes that
+        # exist in the catalog are listed; a wildcard is refused by the store itself.
+        for scope in ("device.server.read", "device.server.control"):
             status, granted = req(
                 "POST", api_port, "/consents",
                 {"actor_id": ACTOR, "scope": scope, "max_risk": "high",
@@ -247,7 +252,7 @@ def scenario(kill_when: str) -> None:
         if not parked:
             return
         action_id = parked[0]
-        approvals = req(api_port, "/approvals")[1]
+        approvals = req("GET", api_port, "/approvals")[1]
         waiting = next((entry for entry in approvals if any(
             candidate.get("action_id") == action_id for candidate in entry.get("actions", [])
         )), None)

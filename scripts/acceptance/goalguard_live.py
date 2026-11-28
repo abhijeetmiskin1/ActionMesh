@@ -43,7 +43,7 @@ env = {**os.environ, "ACTIONMESH_AGENT": "1",
        "ACTIONMESH_WORKSPACE_ROOT": ws,
        "ACTIONMESH_AUDIT_DB": os.path.join(data, "audit.db"),
        "ACTIONMESH_VOICEOS_DB": os.path.join(data, "voiceos.db"),
-       "ACTIONMESH_EXECUTION_DB": os.path.join(data, "executions.db"),
+       "ACTIONMESH_DATABASE_URL": "sqlite:///" + os.path.join(data, "executions.db"),
        "PYTHONPATH": REPO}
 proc = subprocess.Popen([PY_BIN, "-m", "uvicorn", "actionmesh.api:app",
                          "--host", "127.0.0.1", "--port", str(port)],

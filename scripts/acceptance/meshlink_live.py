@@ -87,7 +87,7 @@ def main() -> int:
         "ACTIONMESH_WORKSPACE_ROOT": workspace,
         "ACTIONMESH_AUDIT_DB": os.path.join(data, "audit.db"),
         "ACTIONMESH_VOICEOS_DB": os.path.join(data, "voiceos.db"),
-        "ACTIONMESH_EXECUTION_DB": os.path.join(data, "executions.db"),
+        "ACTIONMESH_DATABASE_URL": "sqlite:///" + os.path.join(data, "executions.db"),
         "PYTHONPATH": REPO,
     }
     server = subprocess.Popen(
