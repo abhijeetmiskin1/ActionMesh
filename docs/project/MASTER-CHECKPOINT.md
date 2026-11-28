@@ -71,7 +71,7 @@ acceptance in one app instance — see "Evidence state" below.
 | CausalXRay incidents | `VERIFIED_INTEGRATION` (coordinator loop, real store; two negative controls bite) |
 | ResourceGraph + dependency-aware recovery | `VERIFIED_UNIT` (population against a real project store; not yet exercised live) |
 | RealityFork apply + compensation | `VERIFIED_INTEGRATION` (real filesystem: rollback restores, and refuses over newer work) |
-| Native Mission Control | `VERIFIED_UNIT` (renderer module, DOM harness + boot test); not yet opened in the packaged app |
+| Native Mission Control | `VERIFIED_UNIT` renderer + `VERIFIED_LIVE` endpoints — 17/17, `scripts/acceptance/mission_control_live.py`; the window itself has not been opened |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
@@ -141,12 +141,13 @@ inline — it does not take a service id.
 
 ## Next executable requirement
 
-**Open Mission Control in the running app.** The backend serves it and the renderer
-module has unit coverage; what has not happened is a person opening the view against a
-real backend. Start the app with the acceptance environment above, create a mission
-from a template for a disposable service, and confirm the list, detail, incidents and
-receipts render real values and that cancel reaches the backend. That converts
-`VERIFIED_UNIT` to `VERIFIED_NATIVE_UI`, or finds what a DOM harness cannot.
+**Open Mission Control in a real window.** Every call the view makes is live-verified
+against a real backend (17/17), and the renderer module is unit-tested, but no person has
+opened the view: a GUI cannot be inspected from a script. `npm start` in `desktop/` opens
+the app; the view is the **Missions** tab. Create a template mission for a disposable
+service and confirm the list, detail, incidents and receipts render real values. That
+converts the renderer from `VERIFIED_UNIT` to `VERIFIED_NATIVE_UI`, or finds what a DOM
+harness cannot.
 
 ## Remaining (not started or partial)
 
