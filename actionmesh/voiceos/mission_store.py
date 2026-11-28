@@ -161,7 +161,8 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
         " action_type TEXT NOT NULL, parameters TEXT NOT NULL, proposal_digest TEXT NOT NULL, "
         " execution_id TEXT NOT NULL DEFAULT '', action_id TEXT NOT NULL DEFAULT '', "
         " before_json TEXT NOT NULL DEFAULT '{}', after_json TEXT NOT NULL DEFAULT '{}', "
-        " detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+        " detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        " fault TEXT NOT NULL DEFAULT '', proposal_id TEXT NOT NULL DEFAULT '')"
     )
     connection.execute(
         "CREATE INDEX IF NOT EXISTS mission_attempts_mission "
@@ -179,6 +180,22 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
     if "readiness_wait" not in columns:
         connection.execute(
             "ALTER TABLE missions ADD COLUMN readiness_wait REAL NOT NULL DEFAULT 0"
+        )
+    # What the repair answered, and which proposal it was. Both belong on the attempt
+    # because a receipt binds the fault a person was told about and the proposal they
+    # approved; recovering either from the mission afterwards would let a later incident
+    # be attributed to an earlier repair.
+    attempt_columns = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(mission_attempts)").fetchall()
+    }
+    if "fault" not in attempt_columns:
+        connection.execute(
+            "ALTER TABLE mission_attempts ADD COLUMN fault TEXT NOT NULL DEFAULT ''"
+        )
+    if "proposal_id" not in attempt_columns:
+        connection.execute(
+            "ALTER TABLE mission_attempts ADD COLUMN proposal_id TEXT NOT NULL DEFAULT ''"
         )
 
 
@@ -675,8 +692,8 @@ class MissionStore:
         self.connection.execute(
             "INSERT INTO mission_attempts (attempt_id, mission_id, state, action_type, "
             " parameters, proposal_digest, execution_id, action_id, before_json, after_json, "
-            " detail, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " detail, created_at, updated_at, fault, proposal_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state, "
             " execution_id=excluded.execution_id, action_id=excluded.action_id, "
             " after_json=excluded.after_json, detail=excluded.detail, "
@@ -695,6 +712,8 @@ class MissionStore:
                 str(payload.get("detail") or ""),
                 float(payload.get("created_at") or 0.0),
                 float(payload.get("updated_at") or 0.0),
+                str(proposal.get("fault") or ""),
+                str(proposal.get("proposal_id") or ""),
             ),
         )
         self.connection.commit()
@@ -762,7 +781,8 @@ class MissionStore:
         """The mission's attempts, newest first — the record a receipt is built from."""
         rows = self.connection.execute(
             "SELECT attempt_id, state, action_type, parameters, proposal_digest, execution_id, "
-            " action_id, before_json, after_json, detail, created_at, updated_at "
+            " action_id, before_json, after_json, detail, created_at, updated_at, fault, "
+            " proposal_id "
             "FROM mission_attempts WHERE mission_id = ? ORDER BY created_at DESC LIMIT ?",
             (mission_id, limit),
         ).fetchall()
@@ -778,6 +798,7 @@ class MissionStore:
                 "execution_id": row[5], "action_id": row[6],
                 "before": _loads(row[7]), "after": _loads(row[8]),
                 "detail": row[9], "created_at": row[10], "updated_at": row[11],
+                "fault": row[12] or "", "proposal_id": row[13] or "",
             })
         return out
 

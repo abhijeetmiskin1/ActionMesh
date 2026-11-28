@@ -2770,6 +2770,53 @@ def create_app(
             raise HTTPException(status_code=404, detail="mission not found")
         return _mission_move(store, loaded[0], "resume", request)
 
+    @app.get("/voiceos/missions/{mission_id}/receipts")
+    def missions_receipts(request: Request, mission_id: str) -> dict[str, Any]:
+        """Recovery receipts for a mission's settled attempts.
+
+        Each receipt binds the proposal, the approval that named it, the attempt, the
+        execution and the independent observations that bracket it. An attempt whose
+        outcome cannot be attributed — no after-observation, no proposal digest — is
+        reported in ``unavailable`` with the reason rather than issued hollow.
+        """
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        loaded = store.get_mission(mission_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        mission, _due = loaded
+        from actionmesh.core.audit.recovery_receipt import MissingRecord, build
+
+        receipts: list[dict[str, Any]] = []
+        unavailable: list[dict[str, str]] = []
+        for attempt in store.attempts_for(mission_id, limit=50):
+            approval = None
+            action_id = str(attempt.get("action_id") or "")
+            if action_id and hasattr(store, "action_binding"):
+                with contextlib.suppress(Exception):
+                    approval = store.action_binding(action_id)
+            execution = (
+                engine.record(str(attempt.get("execution_id")))
+                if attempt.get("execution_id") else None
+            )
+            try:
+                receipt = build(mission=mission, attempt=attempt, execution=execution,
+                                approval=approval)
+            except MissingRecord as exc:
+                unavailable.append({
+                    "attempt_id": str(attempt.get("attempt_id") or ""),
+                    "reason": str(exc),
+                })
+                continue
+            receipts.append(receipt.as_dict())
+        return {
+            "mission_id": mission_id,
+            "receipts": receipts,
+            "unavailable": unavailable,
+        }
+
     @app.get("/voiceos/runtime")
     def voiceos_runtime(request: Request) -> dict[str, Any]:
         """What the persistent-mission runtime is actually doing, right now.
