@@ -862,3 +862,49 @@ test('voice readiness distinguishes configured speech from verified action acces
   assert.match(result, /Grant system.app.status/);
   assert.match(result, /Enable browser drive/);
 });
+
+test('opening a task shows the goal verdict from the server, not just step states', async () => {
+  // The whole point of the panel: a task whose steps all verified can still have an
+  // unobserved goal, and opening it must say so. This drives the real Task Center
+  // click path, so it fails if the panel stops rendering the server's verdict.
+  const { document } = await bootPage({ beforeLoad(bridge) {
+    const readState = bridge.state;
+    bridge.state = async () => {
+      const value = await readState();
+      return { ...value, backend: { ...value.backend, status: 'ready' } };
+    };
+    const session = {
+      session_id: 'task-9', actor_id: 'u1', status: 'completed',
+      request: 'Open Calculator', updated_at: new Date().toISOString(),
+      steps: [{
+        index: 0, label: 'Open Calculator', action_type: 'device.app.launch_native',
+        state: 'succeeded', verified: true, observed: {},
+      }],
+      goal: { intent: 'open calculator', success: [{ kind: 'app_running' }], satisfied: null },
+      goal_evidence: {
+        outcome: 'unknown', answered: false,
+        reason: 'no condition has been observed',
+        checked: [{ kind: 'app_running', answered: false, holds: null }],
+      },
+      receipts: [],
+    };
+    bridge.request = async ({ path }) => {
+      if (path.startsWith('/voiceos/sessions?')) return { ok: true, body: [session] };
+      if (path === '/voiceos/sessions/task-9') return { ok: true, body: session };
+      return { ok: false, status: 503, error: 'fixture route unavailable' };
+    };
+  } });
+  document.querySelector('[data-view="tasks"]').click();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const row = document.querySelector('#taskList li');
+  assert.ok(row, 'the task list rendered the session');
+  row.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  const detail = document.getElementById('taskDetail');
+  assert.match(
+    detail.textContent || '',
+    /not been observed|not met|unknown/i,
+    'the evidence panel reports the unobserved goal',
+  );
+});

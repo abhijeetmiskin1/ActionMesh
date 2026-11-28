@@ -852,6 +852,7 @@ function renderTaskEvidence(session) {
   });
   return el('section', { class: 'verification-timeline', 'aria-label': 'Execution evidence' }, [
     el('h3', { text: 'Execution evidence' }),
+    renderGoalEvidence(session),
     verify,
     result,
     el('details', { class: 'secondary-panel' }, [
@@ -860,6 +861,44 @@ function renderTaskEvidence(session) {
         class: 'textarea', rows: 6, readonly: true, 'aria-label': 'Execution receipt JSON',
       }, JSON.stringify(receipt, null, 2)),
     ]),
+    // The server's own per-execution receipts, shown apart from the summary above.
+    // They are what the backend actually issued and can be validated; the summary is
+    // a client-side convenience and says so by being separate.
+    ...(session.receipts && session.receipts.length ? [
+      el('details', { class: 'secondary-panel' }, [
+        el('summary', { text: `Signed receipts (${session.receipts.length})` }),
+        el('pre', { class: 'mono', text: JSON.stringify(session.receipts, null, 2) }),
+      ]),
+    ] : []),
+  ]);
+}
+
+/**
+ * What the goal looks like from observation, when the session states one.
+ *
+ * Deliberately not folded into the step list: "every step succeeded" and "the goal was
+ * met" are different claims, and a session can honestly be one without the other. A
+ * goal with no observation reads "unknown" rather than "done".
+ */
+function renderGoalEvidence(session) {
+  const evidence = session.goal_evidence;
+  if (!evidence || evidence.outcome === 'unknown') {
+    return el('p', { class: 'fine', text: session.goal
+      ? 'The goal has not been observed yet, so it is not reported as met.'
+      : 'This task states no goal to check.' });
+  }
+  const unmet = Array.isArray(evidence.checked)
+    ? evidence.checked.filter((row) => row.answered && row.holds === false)
+    : [];
+  return el('div', { class: 'goal-evidence' }, [
+    el('p', {
+      class: 'fine',
+      text: `Goal: ${evidence.outcome.replaceAll('_', ' ')} — ${evidence.reason || ''}`.trim(),
+    }),
+    ...unmet.map((row) => el('p', {
+      class: 'fine',
+      text: `Not met: ${row.description || row.kind}`,
+    })),
   ]);
 }
 
