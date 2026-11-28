@@ -1,0 +1,492 @@
+"""Durable missions, edges, operation journals and incidents.
+
+Same discipline as :mod:`actionmesh.voiceos.store`: a versioned schema that can tell a
+fresh database from a current one from a newer program's, and an upgrade path that only
+ever adds. A mission that only exists in memory is a mission that a restart forgets, and
+an autonomous workflow that forgets what it was doing is worse than one that never
+started.
+
+Two rules shape the write path:
+
+* **Consequential transitions are transactional.** Claiming a mission, spending a repair
+  attempt, and recording a dispatch all happen inside one ``BEGIN IMMEDIATE`` so two
+  workers cannot both succeed. SQLite's default deferred transaction would let both read
+  the same row and only discover the conflict at commit.
+* **No transaction spans a slow call.** The store never holds a transaction across an
+  execution, an observation or a model request. A reservation is committed before the
+  work starts, so a crash leaves a durable "this was being attempted" rather than an
+  open transaction that blocks everyone else.
+
+Sensitive captured content is stored in its own column with a retention timestamp, never
+in the mission payload, so a query that lists missions cannot accidentally return it.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from actionmesh.core.sqlite_guard import guarded, make_lock
+
+#: Bump by one with each migration appended below.
+SCHEMA_VERSION = 1
+
+
+def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS missions "
+        "(mission_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, state TEXT NOT NULL, "
+        " objective TEXT NOT NULL, next_observation_at REAL, updated_at REAL NOT NULL, "
+        " payload TEXT NOT NULL)"
+    )
+    # The scheduler's query is "due, ordered by when" — an index on exactly that keeps
+    # it proportional to the due missions rather than to every mission ever created.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS missions_due "
+        "ON missions (state, next_observation_at)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS mission_leases "
+        "(mission_id TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, "
+        " expires_at REAL NOT NULL, acquired_at REAL NOT NULL)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS resource_edges "
+        "(edge_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, target_key TEXT NOT NULL, "
+        " kind TEXT NOT NULL, provenance TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', "
+        " stale INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS resource_edges_source ON resource_edges (source_key, stale)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS resource_edges_target ON resource_edges (target_key, stale)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS operation_journal "
+        "(edge_id TEXT PRIMARY KEY, manifest_id TEXT NOT NULL, preview_id TEXT NOT NULL, "
+        " state TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL DEFAULT '', "
+        " compensable INTEGER NOT NULL DEFAULT 0, expires_at REAL, payload TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS operation_journal_manifest "
+        "ON operation_journal (manifest_id, state)"
+    )
+    # Captured pre-operation content lives apart from the journal row: a query listing
+    # operations must not be able to return a file's contents by accident, and retention
+    # is enforced by deleting from this table alone.
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS operation_captures "
+        "(manifest_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT, "
+        " digest TEXT NOT NULL, captured_at REAL NOT NULL, expires_at REAL, "
+        " PRIMARY KEY (manifest_id, path))"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS incidents "
+        "(incident_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, resource TEXT NOT NULL, "
+        " state TEXT NOT NULL, opened_at REAL NOT NULL, payload TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS incidents_mission ON incidents (mission_id, opened_at DESC)"
+    )
+
+
+MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_migrate_v0_to_v1,)
+
+
+class SchemaError(RuntimeError):
+    """The stored schema is not one this program can safely open."""
+
+
+class MissionStore:
+    """Durable state for persistent missions and everything they touch.
+
+    Kept as its own store rather than added to ``VoiceOsStore`` because the two have
+    different retention: a conversation is interaction history a person may clear, while
+    a mission's journal is the record of what the system did to their machine. Separating
+    them means clearing conversations cannot delete operational evidence.
+
+    Both can live in the same database file — the caller decides — but neither reads the
+    other's tables.
+    """
+
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.path = str(path)
+        self.connection = sqlite3.connect(self.path, check_same_thread=False, timeout=10.0)
+        self._lock = make_lock()
+        self._open_schema()
+
+    def _open_schema(self) -> None:
+        version = self._user_version()
+        if version > len(MIGRATIONS):
+            self.connection.close()
+            raise SchemaError(
+                f"mission store is schema {version}; this program knows {len(MIGRATIONS)}"
+            )
+        for step in range(version, len(MIGRATIONS)):
+            MIGRATIONS[step](self.connection)
+            self._set_user_version(step + 1)
+        self.connection.commit()
+
+    def _user_version(self) -> int:
+        row = self.connection.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row else 0
+
+    def _set_user_version(self, version: int) -> None:
+        self.connection.execute(f"PRAGMA user_version={int(version)}")
+
+    def close(self) -> None:
+        self.connection.close()
+
+    @guarded
+    def schema_version(self) -> int:
+        return self._user_version()
+
+    # -- missions ----------------------------------------------------------
+    @guarded
+    def save_mission(self, mission: Any, *, next_observation_at: float | None = None) -> None:
+        """Write a mission's current state.
+
+        ``next_observation_at`` is its own column, not a field inside the payload,
+        because the scheduler's query filters and orders on it — a value buried in JSON
+        could only be filtered by reading every row.
+        """
+        payload = mission.as_dict()
+        self.connection.execute(
+            "INSERT INTO missions (mission_id, actor_id, state, objective, "
+            " next_observation_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(mission_id) DO UPDATE SET actor_id=excluded.actor_id, "
+            " state=excluded.state, objective=excluded.objective, "
+            " next_observation_at=excluded.next_observation_at, "
+            " updated_at=excluded.updated_at, payload=excluded.payload",
+            (
+                mission.mission_id,
+                mission.actor_id,
+                mission.state.value,
+                mission.objective,
+                next_observation_at,
+                mission.updated_at,
+                json.dumps(payload),
+            ),
+        )
+        self.connection.commit()
+
+    @guarded
+    def get_mission(self, mission_id: str) -> tuple[Any, float | None] | None:
+        row = self.connection.execute(
+            "SELECT payload, next_observation_at FROM missions WHERE mission_id = ?",
+            (mission_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        from actionmesh.voiceos.continuum_mission import Mission
+
+        return Mission.from_dict(json.loads(row[0])), row[1]
+
+    @guarded
+    def due_missions(self, *, now: float, limit: int = 25) -> list[tuple[Any, float | None]]:
+        """Missions whose next observation is due, oldest first.
+
+        Only states that may dispatch are returned. A paused or cancelled mission is
+        filtered in SQL rather than after loading, so a large archive of finished
+        missions costs nothing to skip.
+        """
+        from actionmesh.voiceos.continuum_mission import Mission
+
+        rows = self.connection.execute(
+            "SELECT payload, next_observation_at FROM missions "
+            "WHERE next_observation_at IS NOT NULL AND next_observation_at <= ? "
+            "AND state IN ('active', 'observing', 'recovering', 'verifying', "
+            "'waiting_approval') "
+            "ORDER BY next_observation_at ASC LIMIT ?",
+            (now, limit),
+        ).fetchall()
+        return [(Mission.from_dict(json.loads(row[0])), row[1]) for row in rows]
+
+    @guarded
+    def list_missions(self, *, limit: int = 50, include_terminal: bool = True) -> list[Any]:
+        from actionmesh.voiceos.continuum_mission import Mission
+
+        sql = "SELECT payload FROM missions"
+        if not include_terminal:
+            sql += " WHERE state NOT IN ('completed', 'cancelled', 'expired')"
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        rows = self.connection.execute(sql, (limit,)).fetchall()
+        return [Mission.from_dict(json.loads(row[0])) for row in rows]
+
+    # -- atomic claim and budget ------------------------------------------
+    @guarded
+    def claim(self, mission_id: str, holder: str, *, now: float, lease_s: float) -> int | None:
+        """Take the mission's lease transactionally. Returns the new epoch, or ``None``.
+
+        ``BEGIN IMMEDIATE`` takes the write lock before reading, so two workers cannot
+        both see a free lease and both write one. The careful part is the compare: a
+        lease is claimable when it is absent, expired, or already ours — never when
+        another live holder has it.
+
+        The epoch increments on every acquisition, including the same holder's, so a
+        stale worker that reconnects cannot reuse a number it held before.
+        """
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                "SELECT holder, epoch, expires_at FROM mission_leases WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if row is not None:
+                other_holder, epoch, expires_at = row
+                if other_holder != holder and expires_at > now:
+                    return None
+                new_epoch = int(epoch) + 1
+            else:
+                new_epoch = 1
+            self.connection.execute(
+                "INSERT INTO mission_leases (mission_id, holder, epoch, expires_at, acquired_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(mission_id) DO UPDATE SET holder=excluded.holder, "
+                " epoch=excluded.epoch, expires_at=excluded.expires_at, "
+                " acquired_at=excluded.acquired_at",
+                (mission_id, holder, new_epoch, now + lease_s, now),
+            )
+        return new_epoch
+
+    @guarded
+    def holds(self, mission_id: str, holder: str, epoch: int, *, now: float) -> bool:
+        """Whether ``holder`` may still write. Checked before every consequential step."""
+        row = self.connection.execute(
+            "SELECT holder, epoch, expires_at FROM mission_leases WHERE mission_id = ?",
+            (mission_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        current_holder, current_epoch, expires_at = row
+        return (
+            current_holder == holder
+            and int(current_epoch) == epoch
+            and expires_at > now
+        )
+
+    @guarded
+    def release(self, mission_id: str, holder: str) -> bool:
+        cursor = self.connection.execute(
+            "DELETE FROM mission_leases WHERE mission_id = ? AND holder = ?",
+            (mission_id, holder),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
+
+    @guarded
+    def abandoned(self, *, now: float) -> list[str]:
+        rows = self.connection.execute(
+            "SELECT mission_id FROM mission_leases WHERE expires_at <= ?", (now,)
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    @guarded
+    def reserve_repair(self, mission_id: str, *, now: float) -> bool:
+        """Spend one repair attempt, or refuse. Transactional so it cannot double-spend.
+
+        Read-modify-write inside ``BEGIN IMMEDIATE``. Two coordinators racing to repair
+        the same mission cannot both consume the last attempt — the second reads the
+        post-decrement value and is refused.
+        """
+        from actionmesh.voiceos.continuum_mission import begin_repair
+
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                "SELECT payload FROM missions WHERE mission_id = ?", (mission_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            from actionmesh.voiceos.continuum_mission import Mission
+
+            mission = Mission.from_dict(json.loads(row[0]))
+            try:
+                begin_repair(mission, now=now)
+            except Exception:
+                return False
+            self.connection.execute(
+                "UPDATE missions SET payload = ?, updated_at = ? WHERE mission_id = ?",
+                (json.dumps(mission.as_dict()), mission.updated_at, mission_id),
+            )
+        return True
+
+    # -- resource edges ----------------------------------------------------
+    @guarded
+    def save_edge(self, edge: Any) -> None:
+        self.connection.execute(
+            "INSERT INTO resource_edges (edge_id, source_key, target_key, kind, provenance, "
+            " scope, stale, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(edge_id) DO UPDATE SET stale=excluded.stale, payload=excluded.payload",
+            (
+                edge.edge_id,
+                edge.source.key(),
+                edge.target.key(),
+                edge.kind.value,
+                edge.provenance.value,
+                edge.target.scope or edge.source.scope,
+                1 if edge.stale else 0,
+                json.dumps(edge.as_dict()),
+            ),
+        )
+        self.connection.commit()
+
+    @guarded
+    def edges_from(self, source_key: str, *, include_stale: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT payload FROM resource_edges WHERE source_key = ?"
+        if not include_stale:
+            sql += " AND stale = 0"
+        rows = self.connection.execute(sql, (source_key,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    @guarded
+    def load_edges(self, *, include_stale: bool = True) -> list[dict[str, Any]]:
+        sql = "SELECT payload FROM resource_edges"
+        if not include_stale:
+            sql += " WHERE stale = 0"
+        rows = self.connection.execute(sql).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    # -- operation journal -------------------------------------------------
+    @guarded
+    def save_operation(self, entry: Any, *, scope: str = "", device_id: str = "",
+                       expires_at: float | None = None, preview_id: str = "") -> None:
+        self.connection.execute(
+            "INSERT INTO operation_journal (edge_id, manifest_id, preview_id, state, scope, "
+            " device_id, compensable, expires_at, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(edge_id) DO UPDATE SET state=excluded.state, payload=excluded.payload",
+            (
+                f"{entry.manifest_id}:{entry.operation.get('path', '')}",
+                entry.manifest_id,
+                preview_id,
+                entry.state,
+                scope,
+                device_id,
+                1 if entry.compensable else 0,
+                expires_at,
+                json.dumps(entry.as_dict()),
+            ),
+        )
+        self.connection.commit()
+
+    @guarded
+    def operations_for(self, manifest_id: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT payload FROM operation_journal WHERE manifest_id = ? ORDER BY edge_id",
+            (manifest_id,),
+        ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    @guarded
+    def uncertain_operations(self) -> list[dict[str, Any]]:
+        """Operations whose effect may or may not have happened.
+
+        These are what a reconciler looks at after a crash. They are never retried
+        blindly; the caller re-reads the resource to find out what actually happened.
+        """
+        rows = self.connection.execute(
+            "SELECT payload FROM operation_journal WHERE state IN "
+            "('dispatching', 'dispatched', 'observing', 'interrupted', 'uncertain')"
+        ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    @guarded
+    def save_capture(self, manifest_id: str, path: str, *, content: str, digest: str,
+                     now: float, retention_s: float | None = None) -> None:
+        """Store captured pre-operation content, with its own retention window.
+
+        Kept in its own table so a listing endpoint cannot return a file's contents by
+        accident, and so retention can be enforced by deleting from one place.
+        """
+        self.connection.execute(
+            "INSERT INTO operation_captures (manifest_id, path, content, digest, "
+            " captured_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(manifest_id, path) DO UPDATE SET content=excluded.content, "
+            " digest=excluded.digest, captured_at=excluded.captured_at, "
+            " expires_at=excluded.expires_at",
+            (manifest_id, path, content, digest, now,
+             (now + retention_s) if retention_s else None),
+        )
+        self.connection.commit()
+
+    @guarded
+    def get_capture(self, manifest_id: str, path: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT content, digest, captured_at, expires_at FROM operation_captures "
+            "WHERE manifest_id = ? AND path = ?",
+            (manifest_id, path),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"content": row[0], "digest": row[1], "captured_at": row[2], "expires_at": row[3]}
+
+    @guarded
+    def purge_expired_captures(self, *, now: float) -> int:
+        cursor = self.connection.execute(
+            "DELETE FROM operation_captures WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,),
+        )
+        self.connection.commit()
+        return cursor.rowcount
+
+    # -- incidents ---------------------------------------------------------
+    @guarded
+    def save_incident(self, incident: Any, *, mission_id: str = "", state: str = "open") -> None:
+        self.connection.execute(
+            "INSERT INTO incidents (incident_id, mission_id, resource, state, opened_at, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(incident_id) DO UPDATE SET state=excluded.state, payload=excluded.payload",
+            (
+                incident.incident_id,
+                mission_id or getattr(incident, "mission_id", ""),
+                incident.resource,
+                state,
+                incident.at,
+                json.dumps(incident.as_dict()),
+            ),
+        )
+        self.connection.commit()
+
+    @guarded
+    def incidents_for(self, mission_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT payload FROM incidents WHERE mission_id = ? "
+            "ORDER BY opened_at DESC LIMIT ?",
+            (mission_id, limit),
+        ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    @guarded
+    def active_incident(self, mission_id: str, resource: str) -> dict[str, Any] | None:
+        """The open incident for a resource, so a continuing failure is one incident.
+
+        Without this, a service that stays down for an hour produces sixty incidents
+        for one condition, and the timeline becomes unreadable.
+        """
+        row = self.connection.execute(
+            "SELECT payload FROM incidents WHERE mission_id = ? AND resource = ? "
+            "AND state IN ('open', 'investigating', 'waiting_approval', 'recovering') "
+            "ORDER BY opened_at DESC LIMIT 1",
+            (mission_id, resource),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+
+def cleanup_expired(store: MissionStore, *, now: float | None = None) -> int:
+    """Delete expired captures. Called at startup so a long-idle store shrinks."""
+    return store.purge_expired_captures(now=now if now is not None else time.time())
+
+
+__all__ = [
+    "MIGRATIONS",
+    "SCHEMA_VERSION",
+    "MissionStore",
+    "SchemaError",
+    "cleanup_expired",
+]
