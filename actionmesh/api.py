@@ -3640,9 +3640,11 @@ def create_app(
         # The repair adapters. Authorization asks the policy engine as the actor the
         # plain GoalContract monitor uses; dispatch is the same continuum runner every
         # other action goes through, so a recovery cannot do anything an ordinary
-        # action could not.
+        # action could not. The engine carries its own policy engine, which is the one
+        # that decides at dispatch — an injected engine has no module-level local here,
+        # and asking a different one would authorise things the run then refuses.
         authorizer = PolicyAuthorizer(
-            engine=policy_engine,
+            engine=engine.engine,
             registry=engine.registry,
             consent_store=app.state.consent_store,
             actor_id="voiceos-local",

@@ -511,6 +511,18 @@ class MissionStore:
             if row is None:
                 return False, f"mission {mission_id!r} is not stored, so no attempt can be reserved"
             mission = Mission.from_dict(json.loads(row[0]))
+            # The stored mission, not the caller's copy, decides whether this may run. A
+            # person may have cancelled, paused or blocked it while the attempt was
+            # deciding; reserving against a stale object would dispatch a repair for a
+            # mission that has since stopped. Only the states that *forbid* new work are
+            # refused here — which lifecycle step the caller reached is its own business,
+            # and asserting one would break callers that reserve from a different state.
+            if mission.state.terminal or not mission.state.may_dispatch:
+                return False, (
+                    f"the mission is {mission.state.value}, so it may not initiate this repair"
+                )
+            if mission.expires_at is not None and now >= mission.expires_at:
+                return False, "the mission has expired, so it may not initiate this repair"
             try:
                 begin_repair(mission, now=now)
             except TransitionError as exc:
