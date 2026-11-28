@@ -33,7 +33,7 @@ from typing import Any
 from actionmesh.core.sqlite_guard import guarded, make_lock
 
 #: Bump by one with each migration appended below.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 
 def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
@@ -41,7 +41,7 @@ def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS missions "
         "(mission_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, state TEXT NOT NULL, "
         " objective TEXT NOT NULL, next_observation_at REAL, updated_at REAL NOT NULL, "
-        " payload TEXT NOT NULL)"
+        " payload TEXT NOT NULL, readiness_wait REAL NOT NULL DEFAULT 0)"
     )
     # The scheduler's query is "due, ordered by when" — an index on exactly that keeps
     # it proportional to the due missions rather than to every mission ever created.
@@ -114,14 +114,94 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+    """Bind a parked action to everything an approval must not be able to drift from.
+
+    The link added in v2 recorded only the mission and a digest. That let the approval
+    route ask "is the mission still allowed to act?" but not "is this still the
+    operation that was approved?" — so a parked action could in principle be resumed
+    against re-prepared arguments, and there was no durable record that the decision had
+    already been taken. The columns added here are the binding: the principal, project,
+    device and resource the proposal was made for, the exact parameters, and the
+    decision state that makes a second approval refuse rather than dispatch again.
+
+    ``mission_attempts`` is the other half. A recovery proposal that exists only in
+    memory is forgotten by a crash at exactly the moment its effect is unconfirmed, and
+    the next cycle would then repair over an effect nobody established. Persisting every
+    attempt from reservation onward is what lets a restart say "this was being attempted
+    and the outcome is unknown" instead of starting over.
+    """
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN action_type TEXT NOT NULL DEFAULT ''"
+    )
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN parameters TEXT NOT NULL DEFAULT '{}'"
+    )
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''"
+    )
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''"
+    )
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN project_id TEXT NOT NULL DEFAULT ''"
+    )
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN resource TEXT NOT NULL DEFAULT ''"
+    )
+    # 'pending' until a person decides. A decided action never returns to pending, so a
+    # repeated or concurrent approval finds it taken rather than dispatching twice.
+    connection.execute(
+        "ALTER TABLE mission_actions ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'"
+    )
+    connection.execute("ALTER TABLE mission_actions ADD COLUMN decided_at REAL")
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS mission_attempts "
+        "(attempt_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, state TEXT NOT NULL, "
+        " action_type TEXT NOT NULL, parameters TEXT NOT NULL, proposal_digest TEXT NOT NULL, "
+        " execution_id TEXT NOT NULL DEFAULT '', action_id TEXT NOT NULL DEFAULT '', "
+        " before_json TEXT NOT NULL DEFAULT '{}', after_json TEXT NOT NULL DEFAULT '{}', "
+        " detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS mission_attempts_mission "
+        "ON mission_attempts (mission_id, created_at DESC)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS mission_attempts_state ON mission_attempts (state)"
+    )
+    # How long a dispatched repair's own start-up grace has left. A restart that lands
+    # mid-grace must keep waiting rather than reading "not healthy yet" as a violation
+    # and dispatching a second repair over a service that is still coming up.
+    columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(missions)").fetchall()
+    }
+    if "readiness_wait" not in columns:
+        connection.execute(
+            "ALTER TABLE missions ADD COLUMN readiness_wait REAL NOT NULL DEFAULT 0"
+        )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v0_to_v1,
     _migrate_v1_to_v2,
+    _migrate_v2_to_v3,
 )
 
 
 class SchemaError(RuntimeError):
     """The stored schema is not one this program can safely open."""
+
+
+def _loads(raw: Any) -> dict[str, Any]:
+    """JSON in a payload column, or an empty object when it is unreadable."""
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 class MissionStore:
@@ -208,6 +288,79 @@ class MissionStore:
         from actionmesh.voiceos.continuum_mission import Mission
 
         return Mission.from_dict(json.loads(row[0])), row[1]
+
+    @guarded
+    def save_mission_if_current(
+        self, mission: Any, *, expected_updated_at: float, next_observation_at: float | None = None,
+        readiness_wait: float | None = None,
+    ) -> bool:
+        """Write a mission only if nobody else has saved it since it was read.
+
+        Every cycle reads a mission, spends a repair attempt through a *separate*
+        transaction, and then saves its own copy back. Without a compare here, a
+        coordinator holding a pre-reservation copy writes it back after another worker
+        has already advanced the mission — refunding a spent attempt, or reviving a
+        state a person just cancelled. The expected ``updated_at`` is the read-side
+        version; the write lands only when the stored row still carries it.
+        """
+        cursor = self.connection.execute(
+            "UPDATE missions SET actor_id = ?, state = ?, objective = ?, "
+            " next_observation_at = ?, readiness_wait = COALESCE(?, readiness_wait), "
+            " updated_at = ?, payload = ? "
+            "WHERE mission_id = ? AND updated_at = ?",
+            (
+                mission.actor_id, mission.state.value, mission.objective,
+                next_observation_at, readiness_wait,
+                mission.updated_at, json.dumps(mission.as_dict()),
+                mission.mission_id, float(expected_updated_at),
+            ),
+        )
+        self.connection.commit()
+        return cursor.rowcount == 1
+
+    @guarded
+    def mark_readiness_deadline(self, mission_id: str, *, at: float) -> None:
+        """Record when a just-dispatched repair's start-up grace expires.
+
+        The value stored is the absolute deadline the reader compares against, so a
+        restart continues the countdown rather than restarting it.
+        """
+        self.connection.execute(
+            "UPDATE missions SET readiness_wait = ? WHERE mission_id = ?",
+            (float(at), mission_id),
+        )
+        self.connection.commit()
+
+    @guarded
+    def readiness_wait(self, mission_id: str) -> float | None:
+        """The stored start-up grace for a mission, or ``None`` when unknown."""
+        row = self.connection.execute(
+            "SELECT readiness_wait FROM missions WHERE mission_id = ?", (mission_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return float(row[0] or 0.0)
+        except (TypeError, ValueError):
+            return None
+
+    @guarded
+    def readiness_remaining(self, mission_id: str) -> float | None:
+        """Seconds left of a just-dispatched repair's start-up grace, or ``None``.
+
+        Stored as an absolute deadline (``readiness_wait``) rather than a duration, so a
+        restart mid-grace continues the countdown instead of restarting it.
+        """
+        row = self.connection.execute(
+            "SELECT readiness_wait FROM missions WHERE mission_id = ?", (mission_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            deadline = float(row[0] or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, deadline - time.time())
 
     @guarded
     def due_missions(self, *, now: float, limit: int = 25) -> list[tuple[Any, float | None]]:
@@ -356,13 +509,43 @@ class MissionStore:
 
     # -- mission actions ---------------------------------------------------
     @guarded
-    def link_action(self, action_id: str, mission_id: str, digest: str, *, now: float) -> None:
-        """Record that ``action_id`` would perform ``mission_id``'s proposal."""
+    def link_action(
+        self,
+        action_id: str,
+        mission_id: str,
+        digest: str,
+        *,
+        now: float,
+        action_type: str = "",
+        parameters: dict[str, Any] | None = None,
+        actor_id: str = "",
+        device_id: str = "",
+        project_id: str = "",
+        resource: str = "",
+    ) -> None:
+        """Record that ``action_id`` would perform ``mission_id``'s proposal.
+
+        Everything an approval must remain bound to is written here, at the moment the
+        action parks: "restart the api" for a different resource, a different device or a
+        different principal is a different approval even if the action type matches.
+        Only the *pending* state is written, so re-linking an action that a person has
+        already decided cannot quietly reopen it.
+        """
         self.connection.execute(
-            "INSERT INTO mission_actions (action_id, mission_id, proposal_digest, created_at) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT(action_id) DO UPDATE SET "
-            " mission_id=excluded.mission_id, proposal_digest=excluded.proposal_digest",
-            (action_id, mission_id, digest, now),
+            "INSERT INTO mission_actions (action_id, mission_id, proposal_digest, created_at, "
+            " action_type, parameters, actor_id, device_id, project_id, resource, state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending') "
+            "ON CONFLICT(action_id) DO UPDATE SET "
+            " mission_id=excluded.mission_id, proposal_digest=excluded.proposal_digest, "
+            " action_type=excluded.action_type, parameters=excluded.parameters, "
+            " actor_id=excluded.actor_id, device_id=excluded.device_id, "
+            " project_id=excluded.project_id, resource=excluded.resource "
+            " WHERE mission_actions.state = 'pending'",
+            (
+                action_id, mission_id, digest, now, action_type,
+                json.dumps(parameters or {}, sort_keys=True, default=str),
+                actor_id, device_id, project_id, resource,
+            ),
         )
         self.connection.commit()
 
@@ -376,9 +559,176 @@ class MissionStore:
         return (str(row[0]), str(row[1])) if row else None
 
     @guarded
+    def action_binding(self, action_id: str) -> dict[str, Any] | None:
+        """Everything the parked action was bound to, for a dispatch-boundary check."""
+        row = self.connection.execute(
+            "SELECT mission_id, proposal_digest, action_type, parameters, actor_id, "
+            " device_id, project_id, resource, state, decided_at "
+            "FROM mission_actions WHERE action_id = ?",
+            (action_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            parameters = json.loads(row[3]) if row[3] else {}
+        except ValueError:
+            parameters = {}
+        return {
+            "mission_id": str(row[0]),
+            "proposal_digest": str(row[1]),
+            "action_type": str(row[2]),
+            "parameters": parameters if isinstance(parameters, dict) else {},
+            "actor_id": str(row[4]),
+            "device_id": str(row[5]),
+            "project_id": str(row[6]),
+            "resource": str(row[7]),
+            "state": str(row[8]),
+            "decided_at": row[9],
+        }
+
+    @guarded
+    def claim_action_decision(
+        self, action_id: str, *, decision: str, now: float
+    ) -> tuple[bool, str]:
+        """Take the one decision this action may receive. Atomic and one-shot.
+
+        ``BEGIN IMMEDIATE`` before the read is the whole point: two approval requests
+        arriving at once both see ``pending`` under a deferred transaction and both
+        dispatch, which is a repair performed twice for one approval. The first claim
+        flips the row; the second reads a decided action and is refused.
+        """
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                "SELECT state FROM mission_actions WHERE action_id = ?", (action_id,)
+            ).fetchone()
+            if row is None:
+                return False, "this action is not bound to a mission"
+            if str(row[0]) != "pending":
+                return False, f"this action was already decided ({row[0]})"
+            cursor = self.connection.execute(
+                "UPDATE mission_actions SET state = ?, decided_at = ? "
+                "WHERE action_id = ? AND state = 'pending'",
+                (decision, now, action_id),
+            )
+            if cursor.rowcount != 1:  # pragma: no cover - lost race inside the lock
+                return False, "this action was already decided"
+        return True, ""
+
+    @guarded
+    def release_action_decision(self, action_id: str, *, now: float) -> None:
+        """Put a decided action back, when the resume it authorised did not happen.
+
+        Only used when the mission refused the resume *after* the decision was claimed:
+        refusing to resume and then leaving the action decided would consume an approval
+        that produced no effect.
+        """
+        self.connection.execute(
+            "UPDATE mission_actions SET state = 'pending', decided_at = NULL "
+            "WHERE action_id = ? AND state IN ('approved', 'rejected')",
+            (action_id,),
+        )
+        self.connection.commit()
+
+    @guarded
     def forget_action(self, action_id: str) -> None:
         self.connection.execute("DELETE FROM mission_actions WHERE action_id = ?", (action_id,))
         self.connection.commit()
+
+    # -- recovery attempts -------------------------------------------------
+    @guarded
+    def save_attempt(self, attempt: Any) -> None:
+        """Persist one recovery attempt as it moves through the pipeline.
+
+        Written from the reservation onward — before the effect, not after — so a crash
+        leaves "this was being attempted" rather than no trace of it. Never contains
+        captured content: parameters are the capability's own arguments, which the
+        registry already accepted.
+        """
+        payload = attempt.as_dict() if hasattr(attempt, "as_dict") else dict(attempt)
+        proposal = payload.get("proposal") or {}
+        self.connection.execute(
+            "INSERT INTO mission_attempts (attempt_id, mission_id, state, action_type, "
+            " parameters, proposal_digest, execution_id, action_id, before_json, after_json, "
+            " detail, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state, "
+            " execution_id=excluded.execution_id, action_id=excluded.action_id, "
+            " after_json=excluded.after_json, detail=excluded.detail, "
+            " updated_at=excluded.updated_at",
+            (
+                str(payload.get("attempt_id") or ""),
+                str(payload.get("mission_id") or proposal.get("mission_id") or ""),
+                str(payload.get("state") or ""),
+                str(proposal.get("action_type") or ""),
+                json.dumps(proposal.get("parameters") or {}, sort_keys=True, default=str),
+                str(proposal.get("digest") or ""),
+                str(payload.get("execution_id") or ""),
+                str(payload.get("action_id") or ""),
+                json.dumps(payload.get("before") or {}, sort_keys=True, default=str),
+                json.dumps(payload.get("after") or {}, sort_keys=True, default=str),
+                str(payload.get("detail") or ""),
+                float(payload.get("created_at") or 0.0),
+                float(payload.get("updated_at") or 0.0),
+            ),
+        )
+        self.connection.commit()
+
+    @guarded
+    def unresolved_attempts(self) -> list[dict[str, Any]]:
+        """Attempts a restart inherited with an unknown outcome.
+
+        A dispatched or reserved attempt whose record still says in-flight is exactly
+        the case the design forbids replaying: the effect may have happened. The
+        reconciler re-observes the resource instead of re-dispatching.
+        """
+        rows = self.connection.execute(
+            "SELECT attempt_id, mission_id, state, action_type, execution_id, action_id, "
+            " detail, created_at FROM mission_attempts WHERE state IN "
+            "('reserved', 'dispatching', 'dispatched', 'verifying', 'waiting_approval') "
+            "ORDER BY created_at"
+        ).fetchall()
+        return [
+            {
+                "attempt_id": row[0], "mission_id": row[1], "state": row[2],
+                "action_type": row[3], "execution_id": row[4], "action_id": row[5],
+                "detail": row[6], "created_at": row[7],
+            }
+            for row in rows
+        ]
+
+    @guarded
+    def settle_attempt(self, attempt_id: str, *, state: str, detail: str, now: float) -> None:
+        self.connection.execute(
+            "UPDATE mission_attempts SET state = ?, detail = ?, updated_at = ? "
+            "WHERE attempt_id = ?",
+            (state, detail, now, attempt_id),
+        )
+        self.connection.commit()
+
+    @guarded
+    def attempts_for(self, mission_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """The mission's attempts, newest first — the record a receipt is built from."""
+        rows = self.connection.execute(
+            "SELECT attempt_id, state, action_type, parameters, proposal_digest, execution_id, "
+            " action_id, before_json, after_json, detail, created_at, updated_at "
+            "FROM mission_attempts WHERE mission_id = ? ORDER BY created_at DESC LIMIT ?",
+            (mission_id, limit),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parameters = json.loads(row[3]) if row[3] else {}
+            except ValueError:
+                parameters = {}
+            out.append({
+                "attempt_id": row[0], "state": row[1], "action_type": row[2],
+                "parameters": parameters, "proposal_digest": row[4],
+                "execution_id": row[5], "action_id": row[6],
+                "before": _loads(row[7]), "after": _loads(row[8]),
+                "detail": row[9], "created_at": row[10], "updated_at": row[11],
+            })
+        return out
 
     # -- resource edges ----------------------------------------------------
     @guarded

@@ -158,40 +158,70 @@ def _enum(enum_type: type, value: Any, field: str) -> Any:
         raise ValueError(f"invalid {field}: {value!r}") from exc
 
 
-def _recovery_resume_refusal(action_id: str, store: Any) -> str:
+def _recovery_resume_refusal(
+    action_id: str, store: Any, *, pending: Any = None
+) -> str:
     """Why a parked autonomous repair must not resume, or ``""`` when it may.
 
     An ordinary parked action has no mission behind it and returns ``""`` — this gate
     only governs repairs. For one that does, the mission has to still be in a state
-    that may act: active or already waiting, not paused, cancelled or expired, and with
-    a repair attempt still available. Checking here — before ``engine.resume`` produces
-    the effect — is the difference between an approval and an unexamined bypass.
+    that may act, and the operation about to run has to be the operation a person
+    approved. Checking here — before ``engine.resume`` produces the effect — is the
+    difference between an approval and an unexamined bypass.
 
-    The digest the action was parked with is compared too, so an approval given for one
-    proposal cannot resume an action that has since been re-prepared as another.
+    ``pending`` is the engine's parked graph, when the caller can supply it. It lets the
+    binding be compared against what is actually about to be dispatched rather than only
+    against what was written down: if the parked action's arguments no longer hash to the
+    digest the approval was recorded against, it is not the same operation.
     """
-    if store is None or not hasattr(store, "mission_for_action"):
+    if store is None or not hasattr(store, "action_binding"):
         return ""
     try:
-        linked = store.mission_for_action(action_id)
+        binding = store.action_binding(action_id)
     except Exception:
         return "the mission behind this action could not be read, so it was not resumed"
-    if linked is None:
+    if binding is None:
         # Not a recovery action; the ordinary approval path governs it.
         return ""
-    mission_id, _digest = linked
+    mission_id = str(binding.get("mission_id") or "")
     loaded = store.get_mission(mission_id)
     if loaded is None:
         return f"the mission {mission_id!r} behind this repair no longer exists"
     mission, _due = loaded
     if mission.state.terminal or mission.state.value in {"paused", "blocked", "escalated"}:
-        return (
-            f"the mission is {mission.state.value}, so it may not initiate this repair"
-        )
+        return f"the mission is {mission.state.value}, so it may not initiate this repair"
     if mission.expires_at is not None and time.time() >= mission.expires_at:
         return "the mission has expired, so it may not initiate this repair"
     if mission.repairs >= mission.max_repairs:
         return "the mission's repair budget is spent"
+    # The operation about to run must be the one that was recorded. This is checked
+    # last, because a mission that may not act at all is the more useful refusal.
+    recorded = str(binding.get("proposal_digest") or "")
+    action_type = str(binding.get("action_type") or "")
+    parameters = binding.get("parameters") or {}
+    if action_type and recorded:
+        from actionmesh.voiceos.recovery import proposal_digest
+
+        if proposal_digest(action_type, parameters, mission_id) != recorded:
+            return "the recorded repair no longer matches the arguments it was approved for"
+    if pending is not None:
+        try:
+            parked_graph = pending[0]
+        except Exception:
+            parked_graph = None
+        node_action = None
+        if parked_graph is not None:
+            for node in getattr(parked_graph, "nodes", ()):
+                if getattr(node, "action", None) is not None:
+                    node_action = node.action
+                    break
+        if node_action is not None and action_type and recorded:
+            from actionmesh.voiceos.recovery import proposal_digest
+
+            if proposal_digest(
+                node_action.type, dict(node_action.parameters or {}), mission_id
+            ) != recorded:
+                return "the parked operation is not the one this approval was given for"
     return ""
 
 
@@ -2165,6 +2195,24 @@ def create_app(
                 candidate.get("action_id") == action_id
                 for candidate in waiting[execution_id]["actions"]
             ):
+                store = getattr(app.state, "mission_store", None)
+                # Rejecting an ordinary parked action is unchanged. Rejecting a repair
+                # also closes its binding, and does so one-shot, so two rejects cannot
+                # both act on a decision that only needed taking once.
+                if (
+                    store is not None
+                    and hasattr(store, "action_binding")
+                    and store.action_binding(action_id) is not None
+                ):
+                    decided = store.claim_action_decision(
+                        action_id, decision="rejected", now=time.time()
+                    )
+                    if not decided[0]:
+                        raise HTTPException(status_code=409, detail=decided[1])
+                    # A rejected approval must not leave the run advertised, or a later
+                    # approval would resume a decision the person already declined.
+                    engine.forget_pending(execution_id)
+                    return out
                 engine.request_cancel(execution_id)
             # A parked action may be an autonomous repair. Resuming it here would
             # otherwise produce the consequential effect without anyone re-checking
@@ -2172,17 +2220,38 @@ def create_app(
             # approval is a decision about one operation, not a licence that outlives
             # the mission's own state.
             if status == "approved":
-                refusal = _recovery_resume_refusal(
-                    action_id, getattr(app.state, "mission_store", None)
+                store = getattr(app.state, "mission_store", None)
+                bound = (
+                    store is not None
+                    and hasattr(store, "action_binding")
+                    and store.action_binding(action_id) is not None
                 )
+                # Claim the one decision this action may receive *before* anything runs.
+                # Two concurrent approvals of the same repair both reach this line; the
+                # store lets exactly one through, so it cannot be dispatched twice. An
+                # ordinary action has no binding, so its path is untouched.
+                if bound:
+                    allowed, why = store.claim_action_decision(
+                        action_id, decision="approved", now=time.time()
+                    )
+                    if not allowed:
+                        raise HTTPException(status_code=409, detail=why)
+                try:
+                    refusal = _recovery_resume_refusal(
+                        action_id, store, pending=engine.pending_graph(execution_id)
+                    )
+                except Exception:
+                    refusal = "the repair could not be revalidated, so it was not resumed"
                 if refusal:
+                    # The decision was real but the mission refused it: put the binding
+                    # back so a person may still reject it, and drop the parked run so
+                    # it stops advertising an approval that can never happen.
+                    if bound:
+                        with contextlib.suppress(Exception):
+                            store.release_action_decision(action_id, now=time.time())
+                    engine.forget_pending(execution_id)
                     raise HTTPException(status_code=409, detail=refusal)
             resumed = await engine.resume(execution_id)
-            store = getattr(app.state, "mission_store", None)
-            if store is not None and status in {"approved", "rejected"} and hasattr(
-                store, "forget_action"
-            ):
-                store.forget_action(action_id)
             if resumed is not None:
                 out["execution"] = resumed.to_dict()
         return out

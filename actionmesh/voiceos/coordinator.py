@@ -18,9 +18,9 @@ Three properties are structural:
   separate decisions, and the policy on the mission decides the second. Seeing a
   violation is never itself permission to fix it.
 
-The coordinator holds no state between cycles. Everything it needs is in the store, so
-a restart resumes where the last cycle left off rather than from what this process
-happened to be holding.
+`readiness_hold_s` is the start-up grace a dispatched repair gets before the next
+cycle may treat "not healthy yet" as a new violation. It is set from configuration and
+written to the mission's own row, so a restart mid-grace continues waiting.
 """
 
 from __future__ import annotations
@@ -141,6 +141,7 @@ class Coordinator:
         known: Any = None,
         resolve_target: Any = None,
         checks: Any = None,
+        readiness_hold_s: float = 0.0,
     ) -> None:
         self.store = store
         self.observer = observer
@@ -159,6 +160,13 @@ class Coordinator:
         #: The registry's schema validator, so a proposal is checked against the same
         #: schema the executor will enforce.
         self.checks = checks
+        #: How long a just-dispatched repair keeps the mission in a "still starting"
+        #: hold. Without it, the next cycle observes a service that is still binding and
+        #: reads it as a fresh violation — dispatching a second start over the first.
+        self.readiness_hold_s = max(0.0, float(readiness_hold_s))
+        #: The version each in-flight mission had when this cycle read it, so a save can
+        #: be compared against what was actually loaded rather than the mutated object.
+        self._read_versions: dict[str, float] = {}
 
     # -- one cycle ---------------------------------------------------------
     def cycle(self, *, limit: int = 25) -> CycleResult:
@@ -192,6 +200,10 @@ class Coordinator:
     # -- one mission -------------------------------------------------------
     def _observe_one(self, mission: Mission, epoch: int, result: CycleResult) -> None:
         now = self.clock()
+        # The version this cycle read. Anything the cycle does afterwards advances the
+        # in-memory ``updated_at``, so the stored row can only be compared against the
+        # value it had when it was loaded — captured here, before the first mutation.
+        self._read_versions[mission.mission_id] = mission.updated_at
         # The lease is checked again here, because a cycle may be long and another
         # worker may have taken over between the claim and this moment.
         if not self.store.holds(mission.mission_id, self.holder, epoch, now=now):
@@ -230,6 +242,14 @@ class Coordinator:
         next_at = now + self.interval_s
         if observation.verdict is Verdict.MET:
             self._settle(mission, Lifecycle.ACTIVE, next_at, result)
+        elif observation.verdict is Verdict.VIOLATED and self._still_starting(mission, now):
+            # The service a repair just started has not finished starting. This is not
+            # permission to repair again, and not a recovered service either: keep the
+            # mission active, look again soon, and say why in the reason.
+            mission.reason = (
+                "a repair was dispatched recently and the resource is still starting"
+            )
+            self._settle(mission, Lifecycle.ACTIVE, now + min(self.interval_s, 2.0), result)
         elif observation.verdict is Verdict.VIOLATED:
             self._on_violation(mission, next_at, result)
         else:
@@ -305,6 +325,11 @@ class Coordinator:
             return
         attempt = self.recovery.attempt_now(mission, proposal)
         mission.reason = attempt.detail or mission.reason
+        # A repair that was actually dispatched gets a start-up grace. Until it expires
+        # the next cycles treat "not healthy yet" as in-progress rather than as a new
+        # violation, so a slow-binding service is not started twice.
+        if attempt.state.value in {"dispatched", "verifying", "recovered"}:
+            self._start_readiness_grace(mission)
         if attempt.state.value == "interrupted":
             # The dispatch may have happened. Leaving the mission active would let the
             # next cycle repair again over an effect nobody established.
@@ -320,6 +345,31 @@ class Coordinator:
     def _resolve_target(self) -> Any:
         return self.resolve_target
 
+    def _still_starting(self, mission: Mission, now: float) -> bool:
+        """Whether a recent repair's start-up grace has not expired yet."""
+        if self.readiness_hold_s <= 0:
+            return False
+        remaining = None
+        getter = getattr(self.store, "readiness_remaining", None)
+        if callable(getter):
+            try:
+                remaining = getter(mission.mission_id)
+            except Exception:
+                remaining = None
+        if remaining is None:
+            return False
+        return float(remaining) > 0.0
+
+    def _start_readiness_grace(self, mission: Mission) -> None:
+        """Mark the moment a dispatched repair's start-up grace expires."""
+        if self.readiness_hold_s <= 0:
+            return
+        marker = getattr(self.store, "mark_readiness_deadline", None)
+        if not callable(marker):
+            return
+        with contextlib.suppress(Exception):
+            marker(mission.mission_id, at=self.clock() + self.readiness_hold_s)
+
     def _settle(self, mission: Mission, to: Lifecycle, next_at: float,
                 result: CycleResult) -> None:
         try:
@@ -327,8 +377,41 @@ class Coordinator:
         except TransitionError:
             mission.state = to
             mission.updated_at = self.clock()
-        self.store.save_mission(mission, next_observation_at=next_at)
+        self._save(mission, next_at=next_at)
         result.transitions.append((mission.mission_id, mission.state.value))
+
+    def _save(self, mission: Mission, *, next_at: float | None, readiness: float | None = None) -> None:
+        """Persist this cycle's outcome without overwriting a concurrent writer.
+
+        A cycle reads the mission, and a repair inside it advances the same row through
+        a separate transaction (spending an attempt). Saving this object blindly would
+        write the pre-repair version back and refund the attempt. When the compare fails
+        the stored mission is re-read and this cycle's intent re-applied to it, so the
+        schedule still lands and nothing is rolled back.
+        """
+        guard = getattr(self.store, "save_mission_if_current", None)
+        if not callable(guard):
+            self.store.save_mission(mission, next_observation_at=next_at)
+            return
+        expected = self._read_versions.pop(mission.mission_id, mission.updated_at)
+        if guard(mission, expected_updated_at=expected, next_observation_at=next_at,
+                 readiness_wait=readiness):
+            return
+        loaded = self.store.get_mission(mission.mission_id)
+        if loaded is None:
+            return
+        stored, _ = loaded
+        # Another writer has the newer row. Adopt its counters and state, then re-apply
+        # only what this cycle concluded, which is the schedule and (when allowed) the
+        # transition it already made.
+        stored.repairs = max(stored.repairs, mission.repairs)
+        stored.reason = mission.reason or stored.reason
+        if mission.state is not stored.state:
+            with contextlib.suppress(TransitionError):
+                transition(stored, mission.state, reason=mission.reason, now=self.clock())
+        if not guard(stored, expected_updated_at=stored.updated_at,
+                     next_observation_at=next_at, readiness_wait=readiness):
+            self.store.save_mission(stored, next_observation_at=next_at)
 
     def _wait_for_approval(self, mission: Mission, next_at: float,
                            result: CycleResult) -> None:
@@ -337,7 +420,7 @@ class Coordinator:
                        reason="a repair needs approval before it can run", now=self.clock())
         except TransitionError:
             return
-        self.store.save_mission(mission, next_observation_at=next_at)
+        self._save(mission, next_at=next_at)
         result.transitions.append((mission.mission_id, mission.state.value))
 
     def _escalate(self, mission: Mission, reason: str, next_at: float,
@@ -348,7 +431,7 @@ class Coordinator:
             return
         # An escalated mission keeps its schedule: the escalation is for a person to
         # read, and the mission may still recover on its own if the resource does.
-        self.store.save_mission(mission, next_observation_at=next_at)
+        self._save(mission, next_at=next_at)
         result.transitions.append((mission.mission_id, mission.state.value))
 
     def _pause(self, mission: Mission, reason: str, now: float) -> None:

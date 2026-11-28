@@ -401,6 +401,28 @@ class ExecutionEngine:
         request = self._approvals.get(action_id)
         return bool(request and request.status == "approved")
 
+    def pending_graph(self, execution_id: str) -> tuple[ActionGraph, PolicyContext] | None:
+        """The graph and context a parked execution would resume with, or ``None``.
+
+        Read-only, and read *before* a decision is taken, so a caller can check the
+        operation it is about to authorise against what was actually prepared. Without
+        this the only way to inspect a parked repair was to resume it, which performs
+        the effect.
+        """
+        return self._pending.get(execution_id)
+
+    def forget_pending(self, execution_id: str) -> bool:
+        """Drop a parked execution that will never run. Returns whether one was there.
+
+        An approval for a repair that the mission boundary refused must not leave the
+        execution parked: it would keep announcing itself at ``/approvals`` forever,
+        and a later approval would resume a decision the mission already rejected.
+        """
+        removed = self._pending.pop(execution_id, None)
+        if removed is not None and self.store is not None:
+            self.store.drop_body(execution_id)
+        return removed is not None
+
     # -- waiting executions -----------------------------------------------
     def awaiting_approval(self) -> list[dict[str, Any]]:
         """Executions stopped for a human, and the action ids they are waiting on.

@@ -170,6 +170,10 @@ class RecoveryAttempt:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
+    @property
+    def mission_id(self) -> str:
+        return self.proposal.mission_id
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "attempt_id": self.attempt_id,
@@ -300,12 +304,62 @@ class RecoveryRunner:
         execute: Any,
         authorize: Any,
         clock: Any = time.time,
+        readiness_grace_s: float = 0.0,
+        readiness_poll_s: float = 0.5,
     ) -> None:
         self.store = store
         self.observer = observer
         self.execute = execute
         self.authorize = authorize
         self.clock = clock
+        #: How long a passed ``start`` gets, from dispatch, before "not healthy yet" is
+        #: read as a failed recovery. Zero keeps the old immediate-verify behaviour for
+        #: a caller that does not want the wait.
+        self.readiness_grace_s = max(0.0, float(readiness_grace_s))
+        #: Between observations during the grace. Bounded so a mission never spins.
+        self.readiness_poll_s = max(0.05, float(readiness_poll_s))
+
+    def _persist(self, record: RecoveryAttempt) -> None:
+        """Write the attempt where a restart will find it. Never fatal to the attempt.
+
+        A store that cannot record the attempt must not turn a real dispatch into a
+        phantom: the effect has already happened by the time most of these are written,
+        so a failure to journal is reported on the record and never used to unwind a
+        decision.
+        """
+        save = getattr(self.store, "save_attempt", None)
+        if not callable(save):
+            return
+        try:
+            save(record)
+        except Exception as exc:
+            record.detail = (
+                f"{record.detail}; the attempt could not be journalled "
+                f"({type(exc).__name__})"
+            ).strip("; ")
+
+    def _link(self, record: RecoveryAttempt, mission: Mission) -> bool:
+        """Bind the parked action to its mission, or say why the repair must not stand."""
+        link = getattr(self.store, "link_action", None)
+        if not callable(link) or not record.action_id:
+            # An action with no durable association can never be safely resumed: the
+            # approval route would have nothing to revalidate the mission against.
+            return False
+        proposal = record.proposal
+        try:
+            link(
+                record.action_id, mission.mission_id, proposal.digest,
+                now=self.clock(), action_type=proposal.action_type,
+                parameters=dict(proposal.parameters), actor_id=mission.actor_id,
+                device_id=proposal.device_id or mission.device_id,
+                project_id=mission.project_id, resource=proposal.resource,
+            )
+        except TypeError:
+            # A store too old to take the binding cannot enforce it either.
+            raise
+        except Exception:
+            return False
+        return True
 
     async def attempt(self, mission: Mission, proposal: Proposal) -> RecoveryAttempt:
         """Propose, authorize, re-observe, dispatch, re-observe, and record what happened."""
@@ -347,10 +401,16 @@ class RecoveryRunner:
 
         record.state = RecoveryState.RESERVED
         record.updated_at = now
+        # From here on the attempt is durable. A crash between here and verification
+        # leaves "reserved"/"dispatching" on disk, which is what tells the next process
+        # an effect may have happened and must not be replayed.
+        self._persist(record)
 
         # 4. Dispatch through the caller's executor, recording the id before awaiting so
         # a crash leaves a durable reference rather than a mystery.
         record.state = RecoveryState.DISPATCHING
+        record.updated_at = self.clock()
+        self._persist(record)
         result = None
         try:
             result = await self.execute(mission, proposal)
@@ -358,6 +418,8 @@ class RecoveryRunner:
         except Exception as exc:
             record.state = RecoveryState.INTERRUPTED
             record.detail = f"dispatch failed: {type(exc).__name__}"
+            record.updated_at = self.clock()
+            self._persist(record)
             return record
 
         # The executor parks an action that policy wants a human to approve. That is
@@ -371,20 +433,15 @@ class RecoveryRunner:
                 "the repair needs approval; the execution is waiting on action "
                 f"{record.action_id}"
             )
-            # Record which mission this action would act for, so the approval route
-            # can check the mission's state before the effect happens rather than
-            # resuming a repair for a mission that has since been cancelled or expired.
-            link = getattr(self.store, "link_action", None)
-            if callable(link) and record.action_id:
-                try:
-                    link(record.action_id, mission.mission_id, proposal.digest,
-                         now=self.clock())
-                except Exception:
-                    # A store that cannot record the link must not grant the repair:
-                    # without it the approval boundary cannot verify anything.
-                    record.state = RecoveryState.ESCALATED
-                    record.detail = "the approval could not be linked to its mission"
-                    return record
+            record.updated_at = self.clock()
+            # Record which mission this action would act for, and everything else the
+            # approval must stay bound to, so the dispatch boundary can revalidate it.
+            if not self._link(record, mission):
+                record.state = RecoveryState.ESCALATED
+                record.detail = "the approval could not be bound to its mission"
+                self._persist(record)
+                return record
+            self._persist(record)
             # The mission may already be waiting on an earlier approval; leaving it
             # there is correct, and forcing the transition would raise.
             with contextlib.suppress(TransitionError):
@@ -394,7 +451,9 @@ class RecoveryRunner:
 
         # 5. A fresh observation decides. The execution's own success does not.
         record.state = RecoveryState.VERIFYING
-        after = await _observe(self.observer, mission)
+        record.updated_at = self.clock()
+        self._persist(record)
+        after = await self._verify(mission, record)
         record.after = after.as_dict()
         record_observation(mission, after.verdict, evidence=after.evidence, now=self.clock())
         if after.verdict is Verdict.MET:
@@ -409,8 +468,40 @@ class RecoveryRunner:
                 "the repair ran but the condition still does not hold, so it is not recovered"
             )
         record.updated_at = self.clock()
+        self._persist(record)
         _reflect(mission, record, now=self.clock())
         return record
+
+    async def _verify(self, mission: Mission, record: RecoveryAttempt) -> ObservationResult:
+        """Re-observe until the condition holds, the start-up grace expires, or it ends.
+
+        A managed service that was just started is not a service that is already
+        healthy: the child is still importing, and checking once would record a
+        perfectly good restart as a failed recovery. The wait is bounded by the
+        mission's own stored ``readiness_wait`` — set when the repair was dispatched —
+        so a restart mid-grace continues waiting rather than starting over, and a
+        repair on a resource that never becomes healthy still settles.
+        """
+        after = await _observe(self.observer, mission)
+        if after.verdict is not Verdict.VIOLATED:
+            return after
+        remaining: float | None = None
+        for getter_name in ("readiness_remaining", "readiness_wait"):
+            getter = getattr(self.store, getter_name, None)
+            if callable(getter):
+                try:
+                    remaining = getter(mission.mission_id)
+                except Exception:
+                    remaining = None
+                if remaining is not None:
+                    break
+        wait = self.readiness_grace_s if remaining is None else float(remaining)
+        wait = max(0.0, min(wait, self.readiness_grace_s or wait))
+        deadline = self.clock() + wait
+        while after.verdict is Verdict.VIOLATED and self.clock() < deadline:
+            await _sleep(self.readiness_poll_s)
+            after = await _observe(self.observer, mission)
+        return after
 
 
     def attempt_now(self, mission: Mission, proposal: Proposal) -> RecoveryAttempt:
@@ -424,6 +515,13 @@ class RecoveryRunner:
         import asyncio
 
         return asyncio.run(self.attempt(mission, proposal))
+
+
+async def _sleep(seconds: float) -> None:
+    """Wait between readiness observations without blocking the caller's loop."""
+    import asyncio
+
+    await asyncio.sleep(max(0.0, float(seconds)))
 
 
 async def _observe(observer: Observer, mission: Mission) -> ObservationResult:
