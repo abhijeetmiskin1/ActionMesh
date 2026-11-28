@@ -43,7 +43,15 @@ class ExecutionClass(StrEnum):
     A loopback URL is not proof of local inference: a proxy can listen on
     ``localhost`` and forward every request to a cloud API. Treating "the endpoint is
     local" as "the content stayed here" is the mistake this enum exists to prevent,
-    so the four cases are kept apart rather than collapsed into a boolean.
+    so the cases are kept apart rather than collapsed into a boolean.
+
+    ``VERIFIED_LOCAL_RUNTIME`` and ``DECLARED_LOCAL_RUNTIME`` both permit confidential
+    content, but they are not the same claim and are reported apart. The first is
+    established by configuration itself — a runtime whose whole purpose is local
+    inference, at a loopback address, which is two independent facts. The second
+    rests on the operator's own word about a generic endpoint, which is worth acting
+    on but is not evidence this code produced, and a UI that showed them identically
+    would be overstating what is known.
 
     ``UNKNOWN_UPSTREAM`` is the fail-closed default. A provider whose configuration
     does not establish where requests go is not treated as local, because the cost of
@@ -51,13 +59,22 @@ class ExecutionClass(StrEnum):
     """
 
     VERIFIED_LOCAL_RUNTIME = "verified_local_runtime"
+    DECLARED_LOCAL_RUNTIME = "declared_local_runtime"
     LOCAL_PROXY_REMOTE_UPSTREAM = "local_proxy_remote_upstream"
     REMOTE_PROVIDER = "remote_provider"
     UNKNOWN_UPSTREAM = "unknown_upstream"
 
     @property
     def stays_local(self) -> bool:
-        """True only for the one class that positively establishes local inference."""
+        """Whether content may be kept here, per what is known about this provider."""
+        return self in {
+            ExecutionClass.VERIFIED_LOCAL_RUNTIME,
+            ExecutionClass.DECLARED_LOCAL_RUNTIME,
+        }
+
+    @property
+    def verified(self) -> bool:
+        """Whether *this code* established locality, rather than taking someone's word."""
         return self is ExecutionClass.VERIFIED_LOCAL_RUNTIME
 
 #: Providers whose endpoint is this machine. A local runtime is the only thing that
@@ -123,6 +140,11 @@ def execution_class(provider: str, endpoint: str = "", *, declared: str = "") ->
     forwards upstream is classified as forwarding even though its listener is loopback,
     because that statement is exactly the fact a URL cannot show.
 
+    A declaration of local inference is honoured but reported as
+    ``DECLARED_LOCAL_RUNTIME``, never ``VERIFIED_LOCAL_RUNTIME``: this code did not
+    establish it, and a caller that shows the two identically would be presenting an
+    operator's belief as a measurement.
+
     The rules, in order:
 
     * a first-party vendor API is ``REMOTE_PROVIDER`` whatever the endpoint says --
@@ -130,27 +152,36 @@ def execution_class(provider: str, endpoint: str = "", *, declared: str = "") ->
     * a provider the configuration *declares* to be a proxy to a remote upstream is
       ``LOCAL_PROXY_REMOTE_UPSTREAM``;
     * a **known local runtime** (LM Studio, Ollama, llama.cpp) at a loopback endpoint is
-      ``VERIFIED_LOCAL_RUNTIME``;
-    * a **generic** provider id (``openai_compatible``, ``desktop``) at a loopback
-      endpoint is ``UNKNOWN_UPSTREAM``. The same listener could be LM Studio or a
-      gateway forwarding every request to a cloud API, and a URL cannot tell them
-      apart. Treating loopback as proof is how confidential content would leave the
-      machine through a proxy that merely happens to be local;
+      ``VERIFIED_LOCAL_RUNTIME`` -- two independent facts, both from configuration;
+    * a **generic** provider id whose operator *declares* local inference at a loopback
+      endpoint is ``DECLARED_LOCAL_RUNTIME`` -- acted on, but labelled as a belief;
+    * a **generic** provider id at a loopback endpoint with no declaration is
+      ``UNKNOWN_UPSTREAM``. The same listener could be LM Studio or a gateway
+      forwarding every request to a cloud API, and a URL cannot tell them apart.
+      Treating loopback as proof is how confidential content would leave the machine
+      through a proxy that merely happens to be local;
     * any other endpoint is ``REMOTE_PROVIDER``.
     """
     name = str(provider or "").strip().lower()
     declared_class = str(declared or "").strip().lower()
     if name in REMOTE_PROVIDERS:
         return ExecutionClass.REMOTE_PROVIDER
-    if declared_class in {item.value for item in ExecutionClass}:
-        return ExecutionClass(declared_class)
     loopback = bool(endpoint) and _host_of(endpoint) in LOCAL_HOSTS
+    # A declaration is honoured only for the classes it can legitimately assert. An
+    # operator saying "remote" about a loopback listener makes the answer stricter,
+    # which is allowed; an operator saying "verified" about a generic endpoint cannot
+    # upgrade the label, because that word is this module's to earn. That upgrade is
+    # applied below, after the known-runtime rule has had its turn.
+    if declared_class == ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM.value:
+        return ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM
     if name in LOCAL_PROVIDERS:
         if loopback:
             return ExecutionClass.VERIFIED_LOCAL_RUNTIME
         # A runtime id pointed somewhere else is not local: "lmstudio" at a public
         # hostname is a remote destination that happens to be mislabelled.
         return ExecutionClass.REMOTE_PROVIDER if endpoint else ExecutionClass.UNKNOWN_UPSTREAM
+    if loopback and declared_class == ExecutionClass.VERIFIED_LOCAL_RUNTIME.value:
+        return ExecutionClass.DECLARED_LOCAL_RUNTIME
     if loopback:
         # The case this enum exists for. Not proven local, so not treated as local.
         return ExecutionClass.UNKNOWN_UPSTREAM

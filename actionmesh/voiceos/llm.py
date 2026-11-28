@@ -303,9 +303,10 @@ class RoutedProvider:
 
     def propose(self, request: str) -> Mapping[str, Any] | None:
         endpoint, declared = self._where()
+        privacy = self._classify(request)
         decision = self._switch.route(
             configured=self._inner.name,
-            privacy=self._classify(request),
+            privacy=privacy,
             endpoint=endpoint,
             declared=declared,
         )
@@ -313,7 +314,12 @@ class RoutedProvider:
             raise LlmError(f"not sent: {decision.reason}")
         started = time.monotonic()
         try:
-            result = self._inner.propose(request)
+            # Hand the adapter the classification this was authorised *for*, so a
+            # provider whose destination can change between the check and the call
+            # (the desktop bridge, whose lane the user may switch live) can re-check
+            # it. An adapter that ignores the argument is as safe as it was before;
+            # one that honours it closes the gap.
+            result = self._dispatch(request, decision.privacy)
         except Exception as exc:
             self._switch.report(
                 self._inner.name, ok=False, latency_s=time.monotonic() - started,
@@ -324,6 +330,18 @@ class RoutedProvider:
             self._inner.name, ok=True, latency_s=time.monotonic() - started
         )
         return result
+
+    def _dispatch(self, request: str, privacy: Any) -> Mapping[str, Any] | None:
+        """Call the adapter, telling it what was authorised when it can use that.
+
+        ``DesktopProvider`` forwards to the Electron shell, so it is the one adapter
+        that takes the classification. A direct adapter is a static destination this
+        process dials itself; there is no lane to switch under it.
+        """
+        dispatch = getattr(self._inner, "propose_authorised", None)
+        if callable(dispatch):
+            return dispatch(request, privacy=str(getattr(privacy, "value", privacy)))
+        return self._inner.propose(request)
 
 def routed_provider(
     inner: LlmProvider,
@@ -853,12 +871,23 @@ class DesktopProvider:
         :func:`validate_proposal`, and it can only be tested against the untrusted
         shape if every adapter passes that shape through unchanged.
         """
+        return self.propose_authorised(request, privacy="")
+
+    def propose_authorised(self, request: str, *, privacy: str = "") -> Mapping[str, Any] | None:
+        """The same call, telling the shell what the content was classified as.
+
+        The shell reads the lane live, so the provider it dispatches to may not be the
+        one this request was authorised against. Sending the classification lets it
+        refuse a switch that would carry confidential content somewhere new, which is
+        the one check the peer cannot make itself.
+        """
         try:
             return model_bridge.generate(
                 self.bridge,
                 purpose="plan",
                 system=_SYSTEM_PROMPT,
                 user=_plan_user_text(self.catalog(), request),
+                authorised_privacy=privacy,
             )
         except (BridgeError, BridgeUnavailable) as exc:
             raise _bridge_failure(exc) from exc

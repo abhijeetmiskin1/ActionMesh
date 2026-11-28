@@ -183,6 +183,7 @@ def generate(
     system: str,
     user: str,
     timeout_s: float | None = None,
+    authorised_privacy: str = "",
 ) -> dict[str, Any]:
     """Ask the bridge to make one model call; return the parsed ``content`` object.
 
@@ -190,6 +191,10 @@ def generate(
     the model's answer **verbatim** — this function does not validate, filter or
     reshape it. Authority lives in ``validate_proposal``, and keeping the untrusted
     shape intact is what makes that validator testable.
+
+    ``authorised_privacy`` is the classification the caller authorised this request
+    under. It is forwarded so the shell can refuse a provider that changed after that
+    decision — the peer cannot see the lane the shell will actually use.
     """
     timeout = config.timeout_s if timeout_s is None else timeout_s
     frame = {
@@ -200,6 +205,8 @@ def generate(
         "user": user,
         "timeout_s": timeout,
     }
+    if authorised_privacy:
+        frame["authorised_privacy"] = authorised_privacy
     answer = _exchange(config, frame, timeout)
     content = answer.get("content")
     if not isinstance(content, dict):

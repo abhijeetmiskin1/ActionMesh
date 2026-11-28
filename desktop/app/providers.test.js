@@ -701,3 +701,110 @@ test('a keyless loopback call sends no Authorization header, not an empty Bearer
   await providers.test({ ...base, apiKey: KEY }, { request: fakeRequest(ok(), keyed) });
   assert.equal(keyed[0].headers.authorization, `Bearer ${KEY}`);
 });
+
+// -- credential contamination ------------------------------------------------------
+//
+// The bridge holds a key long enough to put it in a header. A provider that echoes it
+// back — in prose, in an error detail, in a model id — must not be able to hand it to
+// the peer, the log or the renderer. The response is refused whole rather than
+// scrubbed, so what *is* returned stays byte-identical to what arrived.
+
+const CONTAMINATED = {
+  // The key inside a normal-looking answer.
+  inProse: {
+    purpose: 'plan', system: 's', user: 'u',
+  },
+};
+
+test('a generation answer that echoes the key is refused, not returned', async () => {
+  const out = await providers.generate(
+    { ...BASE, apiKey: KEY },
+    PLAN_REQUEST,
+    { request: fakeRequest(anthropicTool({ actions: [], notes: [`token was ${KEY}`] })) },
+  );
+  assert.equal(out.state, 'provider_unavailable');
+  assert.equal(out.content, undefined, 'no part of a contaminated answer crosses');
+  assert.ok(!JSON.stringify(out).includes(KEY));
+});
+
+test('a clean answer is returned exactly as the provider produced it', async () => {
+  // The other half of the rule: refusing must not become rewriting. The accepted
+  // object is the one that was sent.
+  const plan = { actions: [{ type: 'system.inspect', parameters: { note: 'x' } }], notes: [] };
+  const out = await providers.generate(
+    { ...BASE, apiKey: KEY },
+    PLAN_REQUEST,
+    { request: fakeRequest(anthropicTool(plan)) },
+  );
+  assert.equal(out.state, 'ok');
+  assert.deepEqual(out.content, plan);
+});
+
+test('contamination is caught in every provider envelope', async () => {
+  const configs = [
+    ['openai', 'https://api.openai.com/v1', openAiMessage(JSON.stringify({ actions: [], notes: [KEY] }))],
+    ['gemini', 'https://generativelanguage.googleapis.com/v1beta', geminiParts(JSON.stringify({ actions: [], notes: [KEY] }))],
+    ['openai_compatible', 'http://127.0.0.1:1234/v1', openAiMessage(JSON.stringify({ actions: [], notes: [KEY] }))],
+  ];
+  for (const [provider, baseUrl, reply] of configs) {
+    const out = await providers.generate(
+      { provider, model: 'm', baseUrl, apiKey: KEY },
+      PLAN_REQUEST,
+      { request: fakeRequest(reply) },
+    );
+    assert.equal(out.state, 'provider_unavailable', provider);
+    assert.equal(out.content, undefined, provider);
+  }
+});
+
+test('a deeply nested echo is still caught', async () => {
+  const out = await providers.generate(
+    { ...BASE, apiKey: KEY },
+    PLAN_REQUEST,
+    { request: fakeRequest(anthropicTool({ actions: [{ type: 'x', parameters: { a: { b: [{ c: KEY }] } } }] })) },
+  );
+  assert.equal(out.state, 'provider_unavailable');
+});
+
+test('a model list that echoes the key is refused', async () => {
+  const out = await providers.listModels(
+    { provider: 'openai_compatible', baseUrl: 'http://127.0.0.1:1234/v1', apiKey: KEY },
+    { request: fakeRequest(jsonReply({ data: [{ id: `gpt-${KEY}` }] })) },
+  );
+  assert.notEqual(out.state, 'connected');
+  assert.equal(out.models, undefined);
+  assert.ok(!JSON.stringify(out).includes(KEY));
+});
+
+test('a transcript that echoes the key is refused', async () => {
+  const out = await providers.transcribe(
+    { baseUrl: 'http://127.0.0.1:1234/v1', model: 'stt', apiKey: KEY },
+    new Uint8Array([1, 2]),
+    'audio/webm',
+    { request: fakeRequest(ok(JSON.stringify({ text: `said ${KEY}` }))) },
+  );
+  assert.notEqual(out.state, 'connected');
+  assert.equal(out.transcript, undefined);
+  assert.ok(!JSON.stringify(out).includes(KEY));
+});
+
+test('an error status never surfaces its body even when it echoes the key', async () => {
+  const out = await providers.generate(
+    { ...BASE, apiKey: KEY },
+    PLAN_REQUEST,
+    { request: fakeRequest({ kind: 'response', status: 500, body: `{"error":"${KEY}"}` }) },
+  );
+  assert.notEqual(out.state, 'ok');
+  assert.ok(!JSON.stringify(out).includes(KEY));
+});
+
+test('a short key is not scanned, because it would match ordinary text', async () => {
+  // A four-character-or-shorter credential cannot be distinguished from prose, and
+  // scanning for it would reject working answers. The rule is stated, not silent.
+  const out = await providers.generate(
+    { ...BASE, apiKey: 'abc' },
+    PLAN_REQUEST,
+    { request: fakeRequest(anthropicTool({ actions: [], notes: ['abc'] })) },
+  );
+  assert.equal(out.state, 'ok', 'a 3-char key is below the scanning threshold');
+});

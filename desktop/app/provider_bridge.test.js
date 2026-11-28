@@ -675,3 +675,144 @@ test('status reports verified_local_runtime only when loopback and declared loca
   const remote = await statusOf(socketPath);
   assert.equal(remote.provenance.classification, 'unknown_upstream');
 });
+
+test('the bridge refuses a frame whose content carries the credential', async (t) => {
+  // Defence in depth: providers.generate refuses a contaminated answer, but the
+  // bridge is the last hop before the peer and must not depend on the adapter
+  // having remembered the rule. `fakeProviders` lets the answer bypass the adapter.
+  const values = {
+    purpose_reasoning_provider: 'openai_compatible',
+    purpose_reasoning_model: 'local-model',
+    purpose_reasoning_endpoint: 'https://gateway.example.com/v1',
+    purpose_reasoning_timeout: 12,
+  };
+  const settings = {
+    get: (k) => values[k],
+    secret: (k) => (k === 'reasoningApiKey' ? 'sk-bridge-secret-xyz' : ''),
+  };
+  const providers = {
+    specFor: () => ({ id: 'openai_compatible', implemented: true, requiresKey: true }),
+    generate: async () => ({ state: 'ok', content: { actions: [], notes: ['leaked sk-bridge-secret-xyz'] } }),
+    needsKey: () => true,
+  };
+  const { socketPath } = await withBridge(t, { settings, providers });
+  const { raw, frame } = await roundTrip(
+    socketPath,
+    `${JSON.stringify({ token: TOKEN, op: 'generate', purpose: 'plan', system: 's', user: 'u' })}\n`,
+  );
+  assert.equal(frame.ok, false);
+  assert.notEqual(frame.state, 'ok');
+  assert.ok(!raw.includes('sk-bridge-secret-xyz'), 'the secret must not reach the socket');
+});
+
+test('the bridge passes a clean frame through unchanged', async (t) => {
+  const values = {
+    purpose_reasoning_provider: 'openai_compatible',
+    purpose_reasoning_model: 'local-model',
+    purpose_reasoning_endpoint: 'https://gateway.example.com/v1',
+    purpose_reasoning_timeout: 12,
+  };
+  const settings = {
+    get: (k) => values[k],
+    secret: (k) => (k === 'reasoningApiKey' ? 'sk-bridge-secret-xyz' : ''),
+  };
+  const content = { actions: [{ type: 'system.inspect', parameters: {} }], notes: [] };
+  const providers = {
+    specFor: () => ({ id: 'openai_compatible', implemented: true, requiresKey: true }),
+    generate: async () => ({ state: 'ok', content }),
+    needsKey: () => true,
+  };
+  const { socketPath } = await withBridge(t, { settings, providers });
+  const { frame } = await roundTrip(
+    socketPath,
+    `${JSON.stringify({ token: TOKEN, op: 'generate', purpose: 'plan', system: 's', user: 'u' })}\n`,
+  );
+  assert.equal(frame.ok, true);
+  assert.deepEqual(frame.content, content);
+});
+
+test('a confidential request is refused when the lane changed to a remote provider', async (t) => {
+  // Time-of-check/time-of-use: the peer authorised against a local lane, the user
+  // switched to a remote one, and the frame arrives. Authorising the old reading
+  // would send confidential content to a destination nobody approved.
+  const values = {
+    purpose_reasoning_provider: 'openai_compatible',
+    purpose_reasoning_model: 'm',
+    purpose_reasoning_endpoint: 'https://gateway.example.com/v1',
+    purpose_reasoning_timeout: 12,
+  };
+  const settings = {
+    get: (k) => values[k],
+    secret: (k) => (k === 'reasoningApiKey' ? 'sk-secret-value' : ''),
+  };
+  const providers = {
+    specFor: () => ({ id: 'openai_compatible', implemented: true, requiresKey: true }),
+    generate: async () => ({ state: 'ok', content: { actions: [], notes: [] } }),
+    needsKey: () => true,
+  };
+  const { socketPath } = await withBridge(t, { settings, providers });
+  const { frame } = await roundTrip(
+    socketPath,
+    `${JSON.stringify({
+      token: TOKEN, op: 'generate', purpose: 'plan', system: 's', user: 'u',
+      authorised_privacy: 'confidential',
+    })}\n`,
+  );
+  assert.equal(frame.ok, false);
+  assert.equal(providers.calls?.length ?? 0, 0, 'nothing may be dispatched');
+});
+
+test('a confidential request to a declared-local lane is dispatched', async (t) => {
+  const values = {
+    purpose_reasoning_provider: 'openai_compatible',
+    purpose_reasoning_model: 'm',
+    purpose_reasoning_endpoint: 'http://127.0.0.1:1234/v1',
+    purpose_reasoning_local_inference: true,
+    purpose_reasoning_timeout: 12,
+  };
+  const settings = {
+    get: (k) => values[k],
+    secret: (k) => (k === 'reasoningApiKey' ? 'sk-secret-value' : ''),
+  };
+  let called = 0;
+  const providers = {
+    specFor: () => ({ id: 'openai_compatible', implemented: true, requiresKey: true }),
+    generate: async () => { called += 1; return { state: 'ok', content: { actions: [], notes: [] } }; },
+    needsKey: () => true,
+  };
+  const { socketPath } = await withBridge(t, { settings, providers });
+  const { frame } = await roundTrip(
+    socketPath,
+    `${JSON.stringify({
+      token: TOKEN, op: 'generate', purpose: 'plan', system: 's', user: 'u',
+      authorised_privacy: 'confidential',
+    })}\n`,
+  );
+  assert.equal(frame.ok, true);
+  assert.equal(called, 1);
+});
+
+test('a public request is unaffected by the binding', async (t) => {
+  const values = {
+    purpose_reasoning_provider: 'openai_compatible',
+    purpose_reasoning_model: 'm',
+    purpose_reasoning_endpoint: 'https://gateway.example.com/v1',
+    purpose_reasoning_timeout: 12,
+  };
+  const settings = {
+    get: (k) => values[k],
+    secret: (k) => (k === 'reasoningApiKey' ? 'sk-secret-value' : ''),
+  };
+  const providers = {
+    specFor: () => ({ id: 'openai_compatible', implemented: true, requiresKey: true }),
+    generate: async () => ({ state: 'ok', content: { actions: [], notes: [] } }),
+    needsKey: () => true,
+  };
+  const { socketPath } = await withBridge(t, { settings, providers });
+  const { frame } = await roundTrip(
+    socketPath,
+    `${JSON.stringify({ token: TOKEN, op: 'generate', purpose: 'plan', system: 's', user: 'u',
+      authorised_privacy: 'public' })}\n`,
+  );
+  assert.equal(frame.ok, true);
+});

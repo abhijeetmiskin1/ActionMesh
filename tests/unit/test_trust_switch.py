@@ -151,7 +151,7 @@ class TestRouting(unittest.TestCase):
             declared="verified_local_runtime",
         )
         self.assertTrue(decision.allowed)
-        self.assertIs(decision.execution, ExecutionClass.VERIFIED_LOCAL_RUNTIME)
+        self.assertIs(decision.execution, ExecutionClass.DECLARED_LOCAL_RUNTIME)
 
     def test_local_only_content_is_held_to_the_same_rule(self) -> None:
         decision = self.switch.route(
@@ -338,8 +338,10 @@ class TestProxyRefusal(unittest.TestCase):
             declared="verified_local_runtime",
         )
         self.assertTrue(decision.allowed)
-        self.assertIs(decision.execution, ExecutionClass.VERIFIED_LOCAL_RUNTIME)
-        self.assertEqual(decision.as_dict()["execution"], "verified_local_runtime")
+        # A declaration is acted on but labelled as such: this code did not establish
+        # it, so it is not reported as verified.
+        self.assertIs(decision.execution, ExecutionClass.DECLARED_LOCAL_RUNTIME)
+        self.assertEqual(decision.as_dict()["execution"], "declared_local_runtime")
 
     def test_public_content_may_use_an_unknown_upstream(self) -> None:
         # Nothing confidential is at stake, and refusing would make a working setup
@@ -585,3 +587,64 @@ class LlmConfigFactory:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDeclarationIsNotVerification(unittest.TestCase):
+    """Phase 1: an operator's word and a configuration fact must not look alike.
+
+    A UI that showed "verified local" for both would be overstating what the code
+    knows. The distinction also has to survive the route: a generic endpoint at
+    localhost still needs the declaration to receive confidential content, and the
+    decision says which of the two grounds it rests on.
+    """
+
+    def test_a_generic_endpoint_with_a_declaration_is_declared_not_verified(self) -> None:
+        self.assertIs(
+            execution_class(
+                "openai_compatible", "http://127.0.0.1:1234/v1",
+                declared="verified_local_runtime",
+            ),
+            ExecutionClass.DECLARED_LOCAL_RUNTIME,
+        )
+
+    def test_a_known_runtime_at_loopback_is_verified_without_a_declaration(self) -> None:
+        self.assertIs(
+            execution_class("lmstudio", "http://127.0.0.1:1234/v1"),
+            ExecutionClass.VERIFIED_LOCAL_RUNTIME,
+        )
+
+    def test_only_a_verified_class_counts_as_verified(self) -> None:
+        self.assertTrue(ExecutionClass.VERIFIED_LOCAL_RUNTIME.verified)
+        self.assertFalse(ExecutionClass.DECLARED_LOCAL_RUNTIME.verified)
+        # Both keep content here, which is the operational question.
+        self.assertTrue(ExecutionClass.VERIFIED_LOCAL_RUNTIME.stays_local)
+        self.assertTrue(ExecutionClass.DECLARED_LOCAL_RUNTIME.stays_local)
+
+    def test_a_declaration_cannot_upgrade_a_remote_endpoint(self) -> None:
+        # Saying "this is local" about a public hostname is a mistake, and the safe
+        # reading of a mistake is the one that does not assume confidentiality.
+        self.assertIs(
+            execution_class(
+                "openai_compatible", "https://gateway.example.com/v1",
+                declared="verified_local_runtime",
+            ),
+            ExecutionClass.REMOTE_PROVIDER,
+        )
+
+    def test_a_declaration_cannot_launder_a_first_party_api(self) -> None:
+        self.assertIs(
+            execution_class(
+                "anthropic", "http://localhost:8080",
+                declared="verified_local_runtime",
+            ),
+            ExecutionClass.REMOTE_PROVIDER,
+        )
+
+    def test_a_proxy_declaration_still_wins_over_loopback(self) -> None:
+        self.assertIs(
+            execution_class(
+                "openai_compatible", "http://127.0.0.1:20128/v1",
+                declared="local_proxy_remote_upstream",
+            ),
+            ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM,
+        )

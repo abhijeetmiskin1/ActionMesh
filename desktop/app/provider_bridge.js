@@ -446,6 +446,50 @@ async function startBridge(options) {
     };
   }
 
+  /**
+   * Whether anything in a frame body holds the credential.
+   *
+   * `providers.generate` already refuses a contaminated answer, but this is the last
+   * hop before the frame reaches the peer, and an adapter added later must not be
+   * able to leak the key by not knowing the rule. Like the adapter's check it refuses
+   * rather than redacts, so a frame that does leave is the provider's bytes unchanged.
+   */
+  function frameCarriesSecret(value, secret, depth = 0) {
+    if (!secret || secret.length < 4) return false;
+    if (depth > 32) return true;
+    if (typeof value === 'string') return value.includes(secret);
+    if (value === null || typeof value !== 'object') return false;
+    if (Array.isArray(value)) return value.some((item) => frameCarriesSecret(item, secret, depth + 1));
+    return Object.values(value).some((item) => frameCarriesSecret(item, secret, depth + 1));
+  }
+
+  /**
+   * Whether the lane as it stands *right now* may carry this content.
+   *
+   * The peer asks about a lane, decides, and then calls — and the user can switch
+   * providers in between. Authorising against a reading that is already stale is the
+   * classic time-of-check/time-of-use gap, so the peer sends the classification it
+   * authorised *for* and this process re-answers the same question against the lane
+   * it is about to dispatch to.
+   *
+   * The vocabulary is duplicated from the Python classifier deliberately: this file
+   * cannot import Python. What matters is that the same *rule* is applied on both
+   * sides, and a mismatch fails closed rather than open.
+   */
+  const LOCAL_CLASSES = new Set(['verified_local_runtime', 'declared_local_runtime']);
+
+  function carriesConfidential(privacy) {
+    return privacy === 'confidential' || privacy === 'restricted' || privacy === 'local_only';
+  }
+
+  function laneMayCarry(lane, privacy) {
+    if (!carriesConfidential(privacy)) return true;
+    const spec = specFor(lane.provider);
+    const where = provenanceFor(spec, lane.endpoint, lane.localDeclared);
+    return LOCAL_CLASSES.has(where.classification);
+  }
+
+
   async function generateFrame(request) {
     const purpose = request.purpose;
     if (purpose !== 'plan' && purpose !== 'diagnose') {
@@ -470,6 +514,24 @@ async function startBridge(options) {
     const model = lane.model;
     const baseUrl = lane.endpoint;
     const apiKey = lane.apiKey;
+
+    // Bind the authorisation to what is actually about to be dispatched. A peer that
+    // sends the classification it authorised under gets it re-checked against the
+    // lane read in this process a moment ago; if the user switched provider since,
+    // this is a different destination than the one approved. Fail closed.
+    const authorisedFor = typeof request.authorised_privacy === 'string'
+      ? request.authorised_privacy
+      : '';
+    if (carriesConfidential(authorisedFor) && !laneMayCarry(lane, authorisedFor)) {
+      counters.malformed += 1;
+      recordVerified('not_configured', lane);
+      return {
+        ok: false,
+        state: 'not_configured',
+        detail: 'The provider in use cannot receive this request: it was authorised '
+          + 'for a different provider, and the configured one has changed.',
+      };
+    }
 
     // No key, no call — and no exception to the key-free reply. Asked only for a
     // provider that requires one, so a keyless local endpoint is not mislabelled.
@@ -517,6 +579,18 @@ async function startBridge(options) {
       if (!content || typeof content !== 'object' || Array.isArray(content)) {
         recordVerified('malformed', lane);
         return { ok: false, state: 'malformed', detail: STATE_DETAIL.malformed };
+      }
+      // Defence in depth: `providers.generate` refuses a contaminated answer, but this
+      // is the last hop before the peer and an adapter added later must not leak the
+      // key by not knowing the rule. Refused whole, not edited, for the same reason.
+      if (frameCarriesSecret(content, apiKey)) {
+        counters.malformed += 1;
+        recordVerified('provider_unavailable', lane);
+        return {
+          ok: false,
+          state: 'provider_unavailable',
+          detail: STATE_DETAIL.provider_unavailable,
+        };
       }
       recordVerified('connected', lane);
       return { ok: true, content };

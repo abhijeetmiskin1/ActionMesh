@@ -541,7 +541,47 @@ async function listModels(config, options = {}) {
   if (!models.length) {
     return result('provider_unavailable', 'The endpoint reported no usable model ids.');
   }
+  // The same boundary as generation: a transcript or a model id that echoes the key
+  // is refused entire rather than edited, so what is returned is either the
+  // provider's own bytes or nothing.
+  if (carriesCredential(models, apiKey)) {
+    return result(
+      'provider_unavailable',
+      'The endpoint returned the API key in its model list, so the list was refused.',
+    );
+  }
   return { ...result('connected', ''), models };
+}
+
+/**
+ * Whether a provider's answer carries the credential back to us.
+ *
+ * A provider can echo the request — in a model's prose, in an error detail, in a
+ * field we did not know about. The bridge holds a key in this process only long
+ * enough to put it in a header, and nothing downstream (the peer, the log, the
+ * renderer) may receive it back. So the answer is checked *as a whole* before it
+ * crosses that boundary.
+ *
+ * The check is deliberately whole-response rather than field-by-field: a response
+ * that echoes the key is not "mostly usable", and editing it to remove the key would
+ * mean the validator downstream policed different bytes than the provider actually
+ * returned. A contaminated answer is refused entire, and the caller is told why.
+ *
+ * Keys shorter than this cannot be told apart from ordinary text ("a", "123"), so
+ * they are not scanned: a false positive here would reject working answers on a
+ * configuration that was already broken in a different way.
+ */
+const MIN_SCANNABLE_KEY = 4;
+
+function carriesCredential(value, apiKey, depth = 0) {
+  if (!apiKey || apiKey.length < MIN_SCANNABLE_KEY) return false;
+  if (depth > 32) return true; // a structure this deep is not an answer we asked for
+  if (typeof value === 'string') return value.includes(apiKey);
+  if (value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => carriesCredential(item, apiKey, depth + 1));
+  }
+  return Object.values(value).some((item) => carriesCredential(item, apiKey, depth + 1));
 }
 
 /** Status → state. The body is never consulted, so it can never be echoed. */
@@ -636,6 +676,12 @@ async function transcribe({ baseUrl, model, apiKey, timeoutSeconds, language = '
   try { text = JSON.parse(reply.body)?.text; } catch { /* malformed reply */ }
   if (typeof text !== 'string' || !text.trim() || text.length > MAX_BODY) {
     return result('provider_unavailable', 'The audio provider returned no usable transcript.');
+  }
+  if (carriesCredential(text, apiKey)) {
+    return result(
+      'provider_unavailable',
+      'The audio provider returned the API key in its transcript, so it was refused.',
+    );
   }
   return { ...verdict, transcript: text.trim() };
 }
@@ -1064,6 +1110,16 @@ async function generate(config, request, options = {}) {
   if (answer.error) return generationResult('malformed', answer.error);
   const shape = shapeError(purpose, answer.value);
   if (shape) return generationResult('malformed', shape);
+  // Last check before the answer leaves this process: if the provider echoed the
+  // credential anywhere in it, the answer is not returned at all. Refusing the whole
+  // response keeps the bytes that *are* returned identical to what was received.
+  if (carriesCredential(answer.value, apiKey)) {
+    return generationResult(
+      'provider_unavailable',
+      'The provider returned the API key in its answer, so the answer was refused '
+        + 'before it left the app. Nothing was shown or acted on.',
+    );
+  }
 
   return generationResult('ok', '', answer.value);
 }
