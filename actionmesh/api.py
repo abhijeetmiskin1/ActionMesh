@@ -2618,6 +2618,11 @@ def create_app(
         # should be able to change. `unknown` is the honest default: no step's success
         # has ever counted as an observation of the goal.
         out["goal_evidence"] = _goal_evidence_view(session)
+        # A receipt per settled execution: a portable statement of what that device
+        # returned, checkable without this log. Issued on read rather than stored,
+        # because it is derived from the record and storing it would create a second
+        # thing that could drift from the execution it describes.
+        out["receipts"] = _session_receipts(session)
         return out
 
     def _goal_evidence_view(session: Any) -> dict[str, Any]:
@@ -2669,6 +2674,42 @@ def create_app(
                             )
                         )
         return evaluate(session.goal, tuple(observations)).as_dict()
+
+    def _session_receipts(session: Any) -> list[dict[str, Any]]:
+        """One receipt per settled step that has an execution record.
+
+        The receipt binds the execution id, the device the run was attributed to and a
+        digest of the result that was recorded — nothing else. It makes no claim that
+        the effect happened; that is what verification and GoalGuard are for, and a
+        receipt that asserted it would be the executor certifying its own work.
+        """
+        from actionmesh.core.audit.receipt import issue
+
+        rows: list[dict[str, Any]] = []
+        for step in session.steps:
+            if not step.execution_id or step.analysis:
+                continue
+            record = app.state.engine.record(step.execution_id)
+            if record is None:
+                continue
+            receipt = issue(
+                execution_id=step.execution_id,
+                device_id=record.device_id or session.device_id,
+                device_name=record.device_name,
+                action_type=step.action_type,
+                state=str(getattr(record.state, "value", record.state)),
+                # The result is the record's own mapping, digested as stored. It is not
+                # the step's client view, which drops fields; digesting a projection
+                # would let a change to a dropped field go unnoticed.
+                result=record.results,
+                issued_at=(
+                    record.finished_at.isoformat()
+                    if record.finished_at is not None
+                    else record.started_at.isoformat()
+                ),
+            )
+            rows.append(receipt.as_dict())
+        return rows
 
     @app.post("/voiceos/sessions/{session_id}/run")
     async def voiceos_session_run(
