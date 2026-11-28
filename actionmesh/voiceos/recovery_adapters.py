@@ -38,13 +38,28 @@ class PolicyAuthorizer:
         registry: Any,
         consent_store: Any,
         actor_id: str,
+        continuum: Any = None,
         policy: Any = None,
     ) -> None:
         self.engine = engine
         self.registry = registry
         self.consent_store = consent_store
         self.actor_id = actor_id
+        #: An explicit policy wins; otherwise the continuum's own is used, because that
+        #: is what the executor will evaluate at dispatch. A pre-check against a
+        #: different policy would authorise things the run then refuses.
         self.policy = policy
+        self._continuum = continuum
+
+    def dispatch_policy(self) -> Any:
+        if self.policy is not None:
+            return self.policy
+        if self._continuum is None:
+            return None
+        try:
+            return self._continuum.context().policy
+        except Exception:
+            return None
 
     def __call__(self, mission: Any, proposal: Any) -> Any:
         """Evaluate the proposal's action as the mission's actor.
@@ -72,8 +87,11 @@ class PolicyAuthorizer:
         )
         actor = Identity(id=self.actor_id, kind="user", display="")
         grants = self.consent_store.grants_for(self.actor_id)
+        # The policy this deployment actually dispatches under. A pre-check that used
+        # a different policy than the executor would authorise things the run then
+        # refuses — or, worse, refuse things the run would allow.
         context = build_context(
-            action, definition, actor, grants=grants, policy=self.policy
+            action, definition, actor, grants=grants, policy=self.dispatch_policy()
         )
         outcome = self.engine.evaluate(context)
         # `PolicyOutcome` has no `allowed` flag: a decision can be ALLOW *and* still
@@ -82,9 +100,13 @@ class PolicyAuthorizer:
         # proposal look denied while the reason said "policy allowed".
         if outcome.authorizes_execution():
             return _Decision(True, "")
-        reasons = "; ".join(str(item) for item in outcome.reasons or ())
         if outcome.requires_approval:
-            return _Decision(False, reasons or "the repair needs approval before it can run")
+            # Approval-required is NOT a refusal: the executor's own dispatch will park
+            # the action and mint the action id a human approves. Vetoing it here would
+            # mean no execution is ever created to wait on, so an APPROVAL_REQUIRED
+            # policy could never actually reach a person.
+            return _Decision(True, "")
+        reasons = "; ".join(str(item) for item in outcome.reasons or ())
         return _Decision(False, reasons or "policy denied the repair")
 
 
@@ -125,24 +147,56 @@ class ContinuumExecutor:
             dict(proposal.parameters),
             idempotency_key=proposal.digest,
         )
+        # An action parked for approval is reported as such, with the action id an
+        # approval has to name. Without these the caller cannot tell "waiting for a
+        # person" from "finished", and would record a recovery that never ran.
+        action_id = ""
+        if step.state == "awaiting_approval" and step.execution_id:
+            action_id = self._waiting_action_id(step.execution_id)
         return _ExecutionResult(
             execution_id=step.execution_id,
             state=step.state,
             verified=step.verified,
             error=step.error,
+            awaiting_approval=step.state == "awaiting_approval",
+            action_id=action_id,
         )
+
+    def _waiting_action_id(self, execution_id: str) -> str:
+        """The action id the engine is waiting on, read back from its own report."""
+        engine = getattr(self.continuum.orchestrator, "engine", None)
+        if engine is None:
+            return ""
+        for entry in engine.awaiting_approval():
+            if entry.get("execution_id") != execution_id:
+                continue
+            actions = entry.get("actions") or []
+            if actions:
+                return str(actions[0].get("action_id") or "")
+        return ""
 
 
 class _ExecutionResult:
     """What a dispatch produced, in the fields the recovery module records."""
 
-    __slots__ = ("error", "execution_id", "state", "verified")
+    __slots__ = ("action_id", "awaiting_approval", "error", "execution_id", "state", "verified")
 
-    def __init__(self, execution_id: str, state: str, verified: bool | None, error: str) -> None:
+    def __init__(
+        self,
+        execution_id: str,
+        state: str,
+        verified: bool | None,
+        error: str,
+        *,
+        awaiting_approval: bool = False,
+        action_id: str = "",
+    ) -> None:
         self.execution_id = execution_id
         self.state = state
         self.verified = verified
         self.error = error
+        self.awaiting_approval = awaiting_approval
+        self.action_id = action_id
 
 
 __all__ = ["ContinuumExecutor", "PolicyAuthorizer"]

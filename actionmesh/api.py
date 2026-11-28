@@ -158,6 +158,29 @@ def _enum(enum_type: type, value: Any, field: str) -> Any:
         raise ValueError(f"invalid {field}: {value!r}") from exc
 
 
+def _load_standing_policy(config: Any) -> tuple[Any, str]:
+    """The configured policy, or the fail-closed default and why it is the default.
+
+    A policy file that will not parse is not a licence to allow things: it is treated
+    as "no policy", which denies everything and reports the parse error. Silently
+    falling back to a permissive default would turn a typo into an open door.
+    """
+    from actionmesh.protocol.models import Policy
+
+    path = str(getattr(config, "policy_file", "") or "").strip()
+    if not path:
+        return Policy(), ""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return Policy(), f"policy file {path!r} does not exist; every action is denied"
+    except (OSError, ValueError) as exc:
+        return Policy(), f"policy file {path!r} could not be read: {type(exc).__name__}"
+    if not isinstance(raw, dict):
+        return Policy(), f"policy file {path!r} is not a JSON object; every action is denied"
+    return _policy(raw), ""
+
+
 def _policy(raw: Any) -> Policy:
     if raw is None:
         return Policy()
@@ -200,12 +223,13 @@ def _context(
     *,
     credential: Credential | None = None,
     credentials: CredentialStore | None = None,
+    policy: Policy | None = None,
 ) -> PolicyContext:
     from actionmesh.core.permissions.context import build_context
 
     if "grants" in payload:
         raise ValueError("permission grants are server-side; use /consents")
-    policy = _policy(payload.get("policy"))
+    policy = policy if policy is not None else _policy(payload.get("policy"))
     if credential is not None:
         # A paired device's principal comes from its credential, not from the body.
         # Letting the request name its own actor would make "who asked for this"
@@ -696,6 +720,11 @@ def create_app(
     if callable(keep_events) and owned_store is not None:
         keep_events(owned_store)
     app = FastAPI(title="ActionMesh API", version="AMP/1.0", lifespan=_lifespan)
+    #: The deployment's standing policy, from the file an operator configured.
+    #: Absent or unreadable is the fail-closed default — no rule, no action — and
+    #: the reason is kept so the runtime route can say which it is.
+    standing_policy, app.state.policy_note = _load_standing_policy(app_config)
+    app.state.standing_policy = standing_policy
     app.state.engine = engine
     #: The execution store this app created itself, if any. `None` for an injected
     #: engine, whose store belongs to whoever injected it.
@@ -3141,7 +3170,14 @@ def create_app(
     continuum = Continuum(
         str(Path(app_config.audit_db).with_name("continuum.db")) if app_config.audit_db else ":memory:",
         app.state.voiceos_orchestrator,
-        lambda: _context({"actor": {"id": "voiceos-local"}}, app.state.consent_store),
+        lambda: _context(
+            {"actor": {"id": "voiceos-local"}},
+            app.state.consent_store,
+            # The operator's standing policy. Without this the GoalContract loop and
+            # every mission dispatched with the fail-closed default, so a configured
+            # deployment behaved exactly like an unconfigured one.
+            policy=app.state.standing_policy,
+        ),
         _voiceos_local_device_id,
     )
     app.state.continuum = continuum
@@ -3171,6 +3207,7 @@ def create_app(
             registry=engine.registry,
             consent_store=app.state.consent_store,
             actor_id="voiceos-local",
+            continuum=app.state.continuum,
         )
         executor = ContinuumExecutor(continuum=app.state.continuum,
                                      device_id=_voiceos_local_device_id())

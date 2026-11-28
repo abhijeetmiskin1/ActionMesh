@@ -30,6 +30,11 @@ ENV_MAX_REQUEST_BYTES = "ACTIONMESH_MAX_REQUEST_BYTES"
 ENV_AUDIT_DB = "ACTIONMESH_AUDIT_DB"
 ENV_AUDIT_ANCHOR = "ACTIONMESH_AUDIT_ANCHOR"
 ENV_DATABASE_URL = "ACTIONMESH_DATABASE_URL"
+
+#: A JSON file holding the deployment's standing policy. Absent means the fail-closed
+#: default: no rule, no action. Deliberately a *path* rather than inline rules so an
+#: operator can version and review what their machine is permitted to do.
+ENV_POLICY_FILE = "ACTIONMESH_POLICY_FILE"
 ENV_ALLOW_REMOTE_PAIRING = "ACTIONMESH_ALLOW_REMOTE_PAIRING"
 ENV_TRUSTED_PROXIES = "ACTIONMESH_TRUSTED_PROXIES"
 ENV_SECRET_KEY = "ACTIONMESH_SECRET_KEY"
@@ -92,6 +97,8 @@ class AppConfig:
     #: Whether a durable signing key is configured. Computed from the same env the
     #: rest of the config reads, so `validate` is a pure function of this record.
     secret_durable: bool = False
+    #: Path to the standing policy file, or ``""`` for the fail-closed default.
+    policy_file: str = ""
 
     @property
     def durable_execution(self) -> bool:
@@ -192,6 +199,7 @@ class AppConfig:
             audit_db=source.get(ENV_AUDIT_DB, "").strip(),
             audit_anchor=source.get(ENV_AUDIT_ANCHOR, "").strip(),
             database_url=source.get(ENV_DATABASE_URL, "").strip(),
+            policy_file=source.get(ENV_POLICY_FILE, "").strip(),
             allow_remote_pairing=_truthy(source.get(ENV_ALLOW_REMOTE_PAIRING, "")),
             trusted_proxies=proxies,
             secret_durable=bool(source.get(ENV_SECRET_KEY, "").strip())

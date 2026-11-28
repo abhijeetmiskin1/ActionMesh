@@ -27,6 +27,7 @@ exited 0" failure the whole platform exists to prevent.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import time
@@ -158,6 +159,9 @@ class RecoveryAttempt:
     state: RecoveryState = RecoveryState.PROPOSED
     approval_id: str = ""
     execution_id: str = ""
+    #: The action id an approval matches on. Minted by the engine inside the parked
+    #: execution, so it is the only thing that can authorise *this* repair.
+    action_id: str = ""
     #: The observation that triggered it and the one that judged it. Both are kept:
     #: a receipt that only shows the after-state cannot show that anything changed.
     before: dict[str, Any] = field(default_factory=dict)
@@ -173,6 +177,7 @@ class RecoveryAttempt:
             "state": self.state.value,
             "approval_id": self.approval_id,
             "execution_id": self.execution_id,
+            "action_id": self.action_id,
             "before": dict(self.before),
             "after": dict(self.after),
             "detail": self.detail,
@@ -306,6 +311,24 @@ class RecoveryRunner:
         except Exception as exc:
             record.state = RecoveryState.INTERRUPTED
             record.detail = f"dispatch failed: {type(exc).__name__}"
+            return record
+
+        # The executor parks an action that policy wants a human to approve. That is
+        # not a failure and not a recovery: the execution exists, waits on an action id,
+        # and resumes through the ordinary approval route. Recording the ids here is
+        # what lets a person approve *this* proposal rather than a lookalike.
+        if getattr(result, "awaiting_approval", False):
+            record.state = RecoveryState.WAITING_APPROVAL
+            record.action_id = str(getattr(result, "action_id", "") or "")
+            record.detail = (
+                "the repair needs approval; the execution is waiting on action "
+                f"{record.action_id}"
+            )
+            # The mission may already be waiting on an earlier approval; leaving it
+            # there is correct, and forcing the transition would raise.
+            with contextlib.suppress(TransitionError):
+                transition(mission, Lifecycle.WAITING_APPROVAL, reason=record.detail,
+                           now=self.clock())
             return record
 
         # 5. A fresh observation decides. The execution's own success does not.
