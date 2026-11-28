@@ -486,6 +486,11 @@ class TrustSwitch:
                 )
         candidates = [configured, *fallbacks]
         refused: list[str] = []
+        # The class of the candidate that got furthest. A refusal that names why --
+        # "content is confidential and this provider is remote_provider" -- is what a
+        # user reads, so the decision carries it even when nothing was allowed. An
+        # unavailable name is not a destination at all, so it leaves this at unknown.
+        refused_execution = ExecutionClass.UNKNOWN_UPSTREAM
         for index, candidate in enumerate(candidates):
             name = str(candidate or "").strip()
             if not name:
@@ -500,6 +505,7 @@ class TrustSwitch:
                 continue
             execution = execution_class(name, endpoint, declared=declared)
             if rank(privacy) >= rank(Privacy.CONFIDENTIAL) and not execution.stays_local:
+                refused_execution = execution
                 refused.append(
                     f"{name}: content is {privacy.value} and this provider is "
                     f"{execution.value}"
@@ -520,6 +526,7 @@ class TrustSwitch:
             privacy=privacy,
             reason="no provider may serve this request"
             + (f" ({'; '.join(refused)})" if refused else ""),
+            execution=refused_execution,
         )
 
 __all__ = [

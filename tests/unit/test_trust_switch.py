@@ -648,3 +648,39 @@ class TestDeclarationIsNotVerification(unittest.TestCase):
             ),
             ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM,
         )
+
+
+class TestARefusalStatesItsClass(unittest.TestCase):
+    """A refusal is what a user reads, so it must name the real destination.
+
+    Found while verifying against a real local runtime: every denied decision
+    reported `unknown_upstream` because the class was computed and then dropped on
+    the way out. "Confidential content and this provider is remote_provider" is the
+    sentence that helps; "unknown upstream" reads as a configuration problem.
+    """
+
+    def test_a_remote_refusal_says_remote(self) -> None:
+        decision = TrustSwitch().route(
+            configured="desktop", privacy=Privacy.CONFIDENTIAL,
+            endpoint="https://gateway.example.com/v1",
+        )
+        self.assertFalse(decision.allowed)
+        self.assertIs(decision.execution, ExecutionClass.REMOTE_PROVIDER)
+
+    def test_a_proxy_refusal_says_proxy(self) -> None:
+        decision = TrustSwitch().route(
+            configured="desktop", privacy=Privacy.CONFIDENTIAL,
+            endpoint="http://127.0.0.1:20128/v1",
+            declared="local_proxy_remote_upstream",
+        )
+        self.assertIs(decision.execution, ExecutionClass.LOCAL_PROXY_REMOTE_UPSTREAM)
+
+    def test_a_spent_budget_is_not_reported_as_a_destination(self) -> None:
+        # Nothing was classified, so the class stays unknown rather than naming a
+        # provider the decision never reached.
+        switch = TrustSwitch()
+        switch.budget = TokenBudget(max_requests=1)
+        switch.report("anthropic", ok=True)
+        decision = switch.route(configured="anthropic", privacy=Privacy.PUBLIC)
+        self.assertFalse(decision.allowed)
+        self.assertIs(decision.execution, ExecutionClass.UNKNOWN_UPSTREAM)
