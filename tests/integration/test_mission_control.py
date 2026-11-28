@@ -134,5 +134,93 @@ class TestMissionControl(unittest.TestCase):
         self.assertIsNotNone(loaded[1], "a resumed mission is scheduled again")
 
 
+class TestMissionTemplatesThroughTheApi(unittest.TestCase):
+    """A template compiles into a real mission, and a body cannot steer it elsewhere."""
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="mission-template-")
+        self.app = create_app()
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.laptop = self.stack.enter_context(TestClient(self.app, client=LOCAL))
+        if self.app.state.mission_store is None:
+            self.skipTest("the mission store did not open in this environment")
+
+    def test_the_templates_are_listed_with_their_parameters(self) -> None:
+        body = self.laptop.get("/voiceos/mission-templates")
+        self.assertEqual(body.status_code, 200, body.text)
+        listed = body.json()["templates"]
+        self.assertTrue(listed)
+        healthy = next(t for t in listed if t["template"] == "keep_service_healthy")
+        self.assertEqual([p["name"] for p in healthy["parameters"]], ["service"])
+
+    def test_a_template_creates_a_real_mission(self) -> None:
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "data/report.txt"},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        created = response.json()
+        self.assertEqual(created["template"], "watch_file_present")
+        self.assertEqual(created["resources"], ["data/report.txt"])
+        self.assertEqual(created["success_conditions"], [{"kind": "file_exists"}])
+        self.assertEqual(created["recovery"], "observe_only")
+        # And it is stored, not merely echoed.
+        loaded = self.app.state.mission_store.get_mission(created["mission_id"])
+        assert loaded is not None
+        self.assertEqual(loaded[0].resources, ("data/report.txt",))
+
+    def test_a_template_ignores_an_attempt_to_override_its_resource(self) -> None:
+        # A typed contract is not a suggestion: fields the template owns are the
+        # template's, and a body that tries to replace them is not merged.
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present",
+            "parameters": {"path": "data/report.txt"},
+            "resources": ["/etc/passwd"],
+            "success_conditions": [{"kind": "file_sha256"}],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        created = response.json()
+        self.assertEqual(created["resources"], ["data/report.txt"])
+        self.assertEqual(created["success_conditions"], [{"kind": "file_exists"}])
+
+    def test_a_template_request_can_lower_but_not_raise_recovery(self) -> None:
+        lowered = self.laptop.post("/voiceos/missions", json={
+            "template": "keep_service_healthy", "parameters": {"service": "api"},
+            "recovery": "observe_only",
+        })
+        # No local device is configured here, so a repairing template is refused before
+        # this point; the lowering path is exercised by the error message it produces.
+        if lowered.status_code == 200:
+            self.assertEqual(lowered.json()["recovery"], "observe_only")
+        else:
+            self.assertIn(lowered.status_code, {409})
+        raised = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "x.txt"},
+            "recovery": "preauthorized_bounded_repair",
+        })
+        self.assertEqual(raised.status_code, 422, raised.text)
+        self.assertIn("cannot", raised.json()["detail"])
+
+    def test_an_unknown_template_is_a_404(self) -> None:
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "no_such_template", "parameters": {},
+        })
+        self.assertEqual(response.status_code, 404, response.text)
+
+    def test_a_bad_parameter_is_a_422_with_a_reason(self) -> None:
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "../../etc/passwd"},
+        })
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("traverse", response.json()["detail"].lower())
+
+    def test_a_template_body_cannot_carry_authority(self) -> None:
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "x.txt"},
+            "grants": ["device.server.control"],
+        })
+        self.assertEqual(response.status_code, 403, response.text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -521,6 +521,80 @@ def _resume_authorization_refusal(
     return reasons or "the mission's actor may no longer perform this repair"
 
 
+def _mission_request_refusal(payload: dict[str, Any]) -> str:
+    """Why a mission request may not carry this body, or ``""`` when it may.
+
+    Authority is never part of a mission: every repair runs as the mission's actor with
+    the consents that actor actually holds. A body that tries to carry it is refused
+    rather than silently stripped, because a stripped request looks accepted.
+    """
+    for forbidden in ("grants", "permissions", "allow_high_risk"):
+        if forbidden in payload:
+            return f"a mission cannot carry {forbidden}; authority comes from consents"
+    return ""
+
+
+def _mission_fields(payload: dict[str, Any], *, device_id: Callable[[], str]) -> dict[str, Any]:
+    """Validate a mission body and return the fields a ``Mission`` is built from.
+
+    One function for both the direct path and a compiled template, so a template cannot
+    reach a field the direct request could not. It returns data, not a mission: state and
+    scheduling are the caller's decision, and keeping them out of here means the two
+    paths cannot disagree about what a valid request is.
+    """
+    from actionmesh.voiceos.continuum_mission import RecoveryPolicy
+
+    objective = str(payload.get("objective") or "").strip()
+    resources = payload.get("resources") or []
+    conditions = payload.get("success_conditions") or []
+    if not objective:
+        raise HTTPException(status_code=422, detail="objective is required")
+    if not isinstance(resources, list) or not resources or not all(
+        isinstance(item, str) and item.strip() for item in resources
+    ):
+        raise HTTPException(status_code=422, detail="resources must name at least one")
+    if not isinstance(conditions, list) or not conditions or not all(
+        isinstance(item, dict) and item.get("kind") for item in conditions
+    ):
+        raise HTTPException(status_code=422, detail="success_conditions must each name a kind")
+    try:
+        recovery = RecoveryPolicy(str(payload.get("recovery") or "observe_only"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"unknown recovery policy: {exc}") from exc
+    raw_bound = payload.get("max_repairs", 0)
+    if isinstance(raw_bound, bool) or not isinstance(raw_bound, int) or raw_bound < 0:
+        raise HTTPException(status_code=422, detail="max_repairs must be 0 or more")
+    if recovery.may_repair and raw_bound < 1:
+        raise HTTPException(
+            status_code=422,
+            detail="a repairing mission needs at least one repair attempt",
+        )
+    expires_at = payload.get("expires_at")
+    if expires_at is not None and not isinstance(expires_at, (int, float)):
+        raise HTTPException(status_code=422, detail="expires_at must be a timestamp")
+    # A repairing mission names the device it acts on; without one a proposal has no
+    # target to bind, and the approval boundary would have nothing to revalidate.
+    resolved_device = payload.get("device_id")
+    if not isinstance(resolved_device, str) or not resolved_device.strip():
+        resolved_device = device_id() if recovery.may_repair else ""
+    if recovery.may_repair and not resolved_device:
+        raise HTTPException(
+            status_code=409,
+            detail="enable the local laptop agent before creating a repairing mission",
+        )
+    return {
+        "objective": objective,
+        "actor_id": str(payload.get("actor_id") or "voiceos-local"),
+        "project_id": str(payload.get("project_id") or ""),
+        "device_id": resolved_device or "",
+        "resources": tuple(str(item) for item in resources),
+        "success_conditions": tuple(dict(item) for item in conditions),
+        "recovery": recovery,
+        "max_repairs": int(raw_bound),
+        "expires_at": float(expires_at) if expires_at is not None else None,
+    }
+
+
 async def _reconcile_missions(app: FastAPI) -> None:
     """Say what can honestly be said about missions a previous process left behind.
 
@@ -2718,91 +2792,91 @@ def create_app(
 
     @app.post("/voiceos/missions")
     def missions_create(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-        """Create a persistent mission. Local operator only.
+        """Create a persistent mission, directly or from a typed template. Local only.
 
         A mission names an objective, a resource and how far it may go on its own. It
         carries **no** authority of its own: a body with `grants` or `permissions` is
         refused, and every repair the mission dispatches runs as its actor with the
-        consents that actor actually holds. The recovery policy is the ceiling, and a
-        request for a policy this build does not have is refused rather than defaulted.
+        consents that actor actually holds.
+
+        With ``template``, the body is compiled by MissionForge into exactly the fields
+        this route already validates, and the compiled result goes through the same
+        validator — a template cannot reach a field or a policy a direct request could
+        not. Without it, the body is validated directly. ``recovery`` may *lower* what a
+        template offers and never raise it.
         """
         _continuum_local(request)
-        for forbidden in ("grants", "permissions", "allow_high_risk"):
-            if forbidden in payload:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"a mission cannot carry {forbidden}; authority comes from consents",
-                )
+        refusal = _mission_request_refusal(payload)
+        if refusal:
+            raise HTTPException(status_code=403, detail=refusal)
         store = getattr(app.state, "mission_store", None)
         if store is None:
             raise HTTPException(status_code=503, detail="the mission store is unavailable")
-        from actionmesh.voiceos.continuum_mission import (
-            Lifecycle,
-            Mission,
-            RecoveryPolicy,
-            transition,
-        )
+        from actionmesh.voiceos.continuum_mission import Lifecycle, Mission, transition
 
-        objective = str(payload.get("objective") or "").strip()
-        resources = payload.get("resources") or []
-        conditions = payload.get("success_conditions") or []
-        if not objective:
-            raise HTTPException(status_code=422, detail="objective is required")
-        if not isinstance(resources, list) or not resources or not all(
-            isinstance(item, str) and item.strip() for item in resources
-        ):
-            raise HTTPException(status_code=422, detail="resources must name at least one")
-        if not isinstance(conditions, list) or not conditions or not all(
-            isinstance(item, dict) and item.get("kind") for item in conditions
-        ):
-            raise HTTPException(
-                status_code=422, detail="success_conditions must each name a kind"
+        fields = dict(payload)
+        template_id = payload.get("template")
+        if template_id is not None:
+            from actionmesh.voiceos.missionforge import (
+                TemplateError,
+                compile_template,
+                lower_recovery,
             )
-        try:
-            recovery = RecoveryPolicy(str(payload.get("recovery") or "observe_only"))
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422, detail=f"unknown recovery policy: {exc}"
-            ) from exc
-        raw_bound = payload.get("max_repairs", 0)
-        if isinstance(raw_bound, bool) or not isinstance(raw_bound, int) or raw_bound < 0:
-            raise HTTPException(status_code=422, detail="max_repairs must be 0 or more")
-        if recovery.may_repair and raw_bound < 1:
-            raise HTTPException(
-                status_code=422,
-                detail="a repairing mission needs at least one repair attempt",
+            from actionmesh.voiceos.missionforge import (
+                template as lookup_template,
             )
-        expires_at = payload.get("expires_at")
-        if expires_at is not None and not isinstance(expires_at, (int, float)):
-            raise HTTPException(status_code=422, detail="expires_at must be a timestamp")
-        # A repairing mission names the device it acts on; without one a proposal has no
-        # target to bind, and the approval boundary would have nothing to revalidate.
-        device_id = payload.get("device_id")
-        if not isinstance(device_id, str) or not device_id.strip():
-            device_id = _voiceos_local_device_id() if recovery.may_repair else ""
-        if recovery.may_repair and not device_id:
-            raise HTTPException(
-                status_code=409, detail="enable the local laptop agent before creating a repairing mission"
-            )
+
+            if not isinstance(template_id, str) or not template_id.strip():
+                raise HTTPException(status_code=422, detail="template must name a template")
+            chosen = lookup_template(template_id.strip())
+            if chosen is None:
+                raise HTTPException(status_code=404, detail="no such mission template")
+            parameters = payload.get("parameters") or {}
+            try:
+                compiled = compile_template(chosen, parameters)
+                requested = payload.get("recovery")
+                if requested is not None:
+                    compiled["recovery"] = lower_recovery(
+                        compiled["recovery"], str(requested)
+                    )
+            except TemplateError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # Anything the caller sent beyond identity and the template inputs is ignored
+            # rather than merged: a template's fields are the template's, and letting a
+            # body override its resource or conditions would make the typed contract a
+            # suggestion.
+            fields = {
+                **compiled,
+                "mission_id": payload.get("mission_id"),
+                "actor_id": payload.get("actor_id"),
+                "project_id": payload.get("project_id"),
+                "device_id": payload.get("device_id"),
+                "expires_at": payload.get("expires_at"),
+            }
+        built = _mission_fields(fields, device_id=_voiceos_local_device_id)
         mission = Mission(
             mission_id=str(payload.get("mission_id") or f"mission_{uuid.uuid4().hex[:10]}"),
-            objective=objective,
-            actor_id=str(payload.get("actor_id") or "voiceos-local"),
-            project_id=str(payload.get("project_id") or ""),
-            device_id=device_id or "",
-            resources=tuple(str(item) for item in resources),
-            success_conditions=tuple(dict(item) for item in conditions),
-            recovery=recovery,
             state=Lifecycle.READY,
-            max_repairs=int(raw_bound),
-            expires_at=float(expires_at) if expires_at is not None else None,
+            **built,
         )
         transition(mission, Lifecycle.ACTIVE, reason="a person created the mission",
                    now=time.time())
         # Observed immediately rather than after one whole interval, so a client that
         # created a mission sees it move instead of an idle row.
         store.save_mission(mission, next_observation_at=time.time())
-        return mission.as_dict()
+        out = mission.as_dict()
+        if template_id is not None:
+            out["template"] = fields.get("template", "")
+            out["template_version"] = fields.get("template_version", 0)
+        return out
+
+    @app.get("/voiceos/mission-templates")
+    def mission_templates(request: Request) -> dict[str, Any]:
+        """The typed templates this build ships, with the parameters each takes."""
+        _continuum_local(request)
+        from actionmesh.voiceos.missionforge import describe, templates
+
+        return {"templates": [describe(item) for item in templates()]}
 
     @app.get("/voiceos/missions")
     def missions_list(request: Request, limit: int = 50) -> dict[str, Any]:

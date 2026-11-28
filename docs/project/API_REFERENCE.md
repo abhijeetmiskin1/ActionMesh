@@ -41,6 +41,7 @@ principal checks are server-side.*
 | GET | `/voiceos/runtime` | Runtime readiness and mission counts | `api.py` |
 | GET | `/voiceos/missions` | List persistent missions | `api.py` |
 | POST | `/voiceos/missions` | Create a mission (no client authority) | `api.py` |
+| GET | `/voiceos/mission-templates` | Typed MissionForge templates | `api.py` |
 | GET | `/voiceos/missions/{mission_id}` | One mission, attempts, pending actions | `api.py` |
 | POST | `/voiceos/missions/{mission_id}/cancel` | Cancel a mission for real | `api.py` |
 | POST | `/voiceos/missions/{mission_id}/pause` | Pause a mission | `api.py` |
