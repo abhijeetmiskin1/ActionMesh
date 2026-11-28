@@ -33,6 +33,9 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PY_BIN = os.path.join(REPO, ".venv", "bin", "python")
+#: The principal the runtime acts as for a mission. Consents are per-actor, so this is
+#: the actor the acceptance must grant — not a bypass, the ordinary grant path.
+ACTOR = "voiceos-local"
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -201,6 +204,20 @@ def scenario(kill_when: str) -> None:
                               {"name": "rs-live", "path": "proj"})
         check(f"[{kill_when}] project registered", status == 200, str(status))
         project_id = project.get("project_id", "")
+
+        # The mission acts as `voiceos-local`, and a grant is a *concrete* scope for a
+        # named actor — so the observer and the repair need real consents. Without them
+        # the observation is denied and the mission never reaches a violation, which is
+        # the fail-closed behaviour working, not a test setup detail.
+        for scope in ("device.server.read", "device.server.control",
+                      "system.app.read", "system.app.control"):
+            status, granted = req(
+                "POST", api_port, "/consents",
+                {"actor_id": ACTOR, "scope": scope, "max_risk": "high",
+                 "reason": "acceptance: let the recovery runtime observe and repair"},
+            )
+            check(f"[{kill_when}] consent {scope} recorded", status == 200,
+                  f"{status} {json.dumps(granted)[:120]}")
         status, _service = req(
             "POST", api_port, f"/api/v1/projects/{project_id}/services",
             {"name": "live-svc", "command": "python3",
