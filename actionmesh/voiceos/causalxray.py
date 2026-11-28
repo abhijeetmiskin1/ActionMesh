@@ -89,13 +89,20 @@ class Observation:
     kind: str
     #: ``supports`` | ``refutes`` | ``neutral``
     bearing: str
+    #: Which fault the check found, when it found one. A health check that failed does
+    #: not by itself say whether the endpoint was unreachable, answered unhealthy, or
+    #: answered wrongly — three different findings from three different results. Without
+    #: this, one failed check would mark all three as directly supported, which is the
+    #: confident-wrong answer this module exists to prevent.
+    fault: Fault | None = None
     source: str = ""
     detail: str = ""
     at: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "bearing": self.bearing, "source": self.source,
-                "detail": self.detail, "at": self.at}
+        return {"kind": self.kind, "bearing": self.bearing,
+                "fault": self.fault.value if self.fault else None,
+                "source": self.source, "detail": self.detail, "at": self.at}
 
 
 @dataclass(frozen=True)
@@ -279,15 +286,26 @@ def diagnose(
         relevant = tuple(obs for obs in observations if obs.kind == needed)
         if not relevant:
             continue
-        supporting = tuple(obs for obs in relevant if obs.bearing == "supports")
-        contradicting = tuple(obs for obs in relevant if obs.bearing == "refutes")
+        supporting = tuple(
+            obs for obs in relevant
+            if obs.bearing == "supports" and obs.fault in (None, fault)
+        )
+        contradicting = tuple(
+            obs for obs in relevant
+            if obs.bearing == "refutes" and obs.fault in (None, fault)
+        )
         # Conflicting bearings on one check are themselves the finding.
+        # A check that says "a fault in this family held" without naming which one is
+        # consistent with every fault in the family, and establishes none of them. It is
+        # reported as consistent, never direct: direct is reserved for an observation
+        # that attributes its finding to this specific fault.
+        attributed = any(obs.fault is fault for obs in supporting)
         if supporting and contradicting:
             confidence = Confidence.CONTESTED
             status = Status.UNRESOLVED
         elif supporting:
-            confidence = Confidence.DIRECT
-            status = Status.SUPPORTED
+            confidence = Confidence.DIRECT if attributed else Confidence.CONSISTENT
+            status = Status.SUPPORTED if attributed else Status.UNRESOLVED
         else:
             confidence = Confidence.UNRESOLVED
             status = Status.CONTRADICTED
