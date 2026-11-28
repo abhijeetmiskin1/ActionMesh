@@ -77,6 +77,11 @@ class RecoveryState(StrEnum):
         }
 
 
+#: The most times one verification will re-observe before giving up, whatever the
+#: configured grace. Only reached by a clock that does not advance; the deadline ends
+#: the wait in every real deployment.
+_MAX_READINESS_POLLS = 10_000
+
 #: The capabilities a build may use to restore a service, in preference order. Naming
 #: them here rather than accepting one from a caller keeps "what can be repaired" a
 #: property of this build instead of a property of whatever asked.
@@ -478,27 +483,35 @@ class RecoveryRunner:
         A managed service that was just started is not a service that is already
         healthy: the child is still importing, and checking once would record a
         perfectly good restart as a failed recovery. The wait is bounded by the
-        mission's own stored ``readiness_wait`` — set when the repair was dispatched —
+        mission's own stored readiness deadline — set when the repair was dispatched —
         so a restart mid-grace continues waiting rather than starting over, and a
         repair on a resource that never becomes healthy still settles.
+
+        A deployment that configures no grace is never made to wait: the stored deadline
+        from an earlier configuration cannot outlive the setting that created it.
         """
         after = await _observe(self.observer, mission)
-        if after.verdict is not Verdict.VIOLATED:
+        if self.readiness_grace_s <= 0 or after.verdict is not Verdict.VIOLATED:
             return after
-        remaining: float | None = None
-        for getter_name in ("readiness_remaining", "readiness_wait"):
-            getter = getattr(self.store, getter_name, None)
-            if callable(getter):
-                try:
-                    remaining = getter(mission.mission_id)
-                except Exception:
-                    remaining = None
-                if remaining is not None:
-                    break
-        wait = self.readiness_grace_s if remaining is None else float(remaining)
-        wait = max(0.0, min(wait, self.readiness_grace_s or wait))
-        deadline = self.clock() + wait
-        while after.verdict is Verdict.VIOLATED and self.clock() < deadline:
+        wait = self.readiness_grace_s
+        getter = getattr(self.store, "readiness_remaining", None)
+        if callable(getter):
+            try:
+                remaining = getter(mission.mission_id)
+            except Exception:
+                remaining = None
+            # A stored *deadline* is authoritative when it is still ahead. Zero means
+            # nothing scheduled one — this attempt was dispatched directly, not by a
+            # coordinator cycle — so the configured grace applies rather than no wait.
+            if remaining is not None and float(remaining) > 0.0:
+                wait = min(float(remaining), self.readiness_grace_s)
+        # The deadline is the bound. An iteration cap exists only so a clock that never
+        # advances cannot spin forever; it is generous enough that the deadline is what
+        # normally ends the wait.
+        deadline = self.clock() + max(0.0, wait)
+        for _ in range(_MAX_READINESS_POLLS):
+            if after.verdict is not Verdict.VIOLATED or self.clock() >= deadline:
+                break
             await _sleep(self.readiness_poll_s)
             after = await _observe(self.observer, mission)
         return after

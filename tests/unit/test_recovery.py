@@ -292,3 +292,85 @@ class TestTheApprovalBoundaryChecksTheMission(Case):
         linked = self.store.mission_for_action("act_1")
         assert linked is not None
         self.assertEqual(linked[1], "digest-b")
+
+
+class TestASlowServiceIsWaitedFor(unittest.TestCase):
+    """A start that succeeds is not a service that is already healthy.
+
+    Found by inspection: `device.server.start` verifies immediately on resume, so a
+    real service that takes a second to bind would be recorded as a failed recovery
+    while it was still importing. The acceptance stub listened at once, which is why
+    the gap only showed up here.
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="readiness-")
+        self.store = MissionStore(str(Path(self.dir, "m.db")))
+        self.mission = Mission(
+            mission_id="m1", objective="keep api up", state=Lifecycle.ACTIVE,
+            recovery=RecoveryPolicy.PREAUTHORIZED_BOUNDED_REPAIR, max_repairs=2,
+            resources=("svc-api",), device_id="laptop-1",
+            success_conditions=({"kind": "http_service"},),
+        )
+        self.store.save_mission(self.mission, next_observation_at=900.0)
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def proposal(self) -> Proposal:
+        return Proposal(
+            proposal_id="p1", mission_id="m1", action_type="device.server.start",
+            parameters={"name": "api"}, resource="svc-api", device_id="laptop-1",
+        )
+
+    def _runner(self, verdicts, *, grace: float, now: dict) -> RecoveryRunner:
+        queue = list(verdicts)
+
+        def observer(mission):
+            # Each look costs the same half second the poll interval waits, so the
+            # simulated deadline actually arrives — a clock that only advances on
+            # dispatch would wait forever in the never-healthy case.
+            now["t"] += 0.5
+            return ObservationResult(queue.pop(0) if queue else Verdict.VIOLATED)
+
+        class Decision:
+            allowed, reason = True, ""
+
+        async def execute(mission, proposal):
+            # A dispatch advances the simulated clock; a real one takes time.
+            now["t"] += 0.5
+            return type("R", (), {"execution_id": "exec-1"})()
+
+        return RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(), clock=lambda: now["t"],
+            readiness_grace_s=grace, readiness_poll_s=0.5,
+        )
+
+    def test_a_service_that_answers_late_is_still_recovered(self) -> None:
+        import asyncio
+        now = {"t": 1000.0}
+        # VIOLATED before dispatch, then VIOLATED twice while starting, then healthy.
+        runner = self._runner(
+            [Verdict.VIOLATED, Verdict.VIOLATED, Verdict.VIOLATED, Verdict.MET],
+            grace=4.0, now=now,
+        )
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.RECOVERED, attempt.detail)
+
+    def test_a_service_that_never_answers_is_not_recovered(self) -> None:
+        import asyncio
+        now = {"t": 1000.0}
+        runner = self._runner([Verdict.VIOLATED] * 50, grace=2.0, now=now)
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.FAILED)
+        self.assertLessEqual(now["t"], 1001.0 + 2.0 + 0.5, "the wait is bounded")
+
+    def test_no_grace_configured_means_no_waiting(self) -> None:
+        import asyncio
+        now = {"t": 1000.0}
+        runner = self._runner([Verdict.VIOLATED, Verdict.VIOLATED, Verdict.MET],
+                              grace=0.0, now=now)
+        attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertIs(attempt.state, RecoveryState.FAILED,
+                      "an unconfigured deployment keeps the immediate behaviour")

@@ -35,6 +35,10 @@ ENV_DATABASE_URL = "ACTIONMESH_DATABASE_URL"
 #: default: no rule, no action. Deliberately a *path* rather than inline rules so an
 #: operator can version and review what their machine is permitted to do.
 ENV_POLICY_FILE = "ACTIONMESH_POLICY_FILE"
+#: Seconds a just-dispatched repair's own start-up grace lasts. A service that binds
+#: slowly is not a failed recovery, so until this expires the coordinator treats "not
+#: healthy yet" as in progress rather than as a fresh violation. Zero disables the wait.
+ENV_MISSION_READINESS_S = "ACTIONMESH_MISSION_READINESS_S"
 ENV_ALLOW_REMOTE_PAIRING = "ACTIONMESH_ALLOW_REMOTE_PAIRING"
 ENV_TRUSTED_PROXIES = "ACTIONMESH_TRUSTED_PROXIES"
 ENV_SECRET_KEY = "ACTIONMESH_SECRET_KEY"
@@ -58,6 +62,19 @@ class DeploymentMode(StrEnum):
 
 def _truthy(raw: str) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _float(raw: str, default: float) -> float:
+    """A numeric setting, or the default when it is absent or unparseable.
+
+    An unreadable value is not a licence to pick zero, which for a readiness grace would
+    silently disable the wait; the default is what an operator who forgot the variable
+    would have got.
+    """
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 def _sqlite_path(database_url: str) -> str:
@@ -99,6 +116,8 @@ class AppConfig:
     secret_durable: bool = False
     #: Path to the standing policy file, or ``""`` for the fail-closed default.
     policy_file: str = ""
+    #: Seconds a just-dispatched repair's start-up grace lasts. Zero disables it.
+    mission_readiness_s: float = 8.0
 
     @property
     def durable_execution(self) -> bool:
@@ -200,6 +219,9 @@ class AppConfig:
             audit_anchor=source.get(ENV_AUDIT_ANCHOR, "").strip(),
             database_url=source.get(ENV_DATABASE_URL, "").strip(),
             policy_file=source.get(ENV_POLICY_FILE, "").strip(),
+            mission_readiness_s=max(
+                0.0, _float(source.get(ENV_MISSION_READINESS_S, ""), 8.0)
+            ),
             allow_remote_pairing=_truthy(source.get(ENV_ALLOW_REMOTE_PAIRING, "")),
             trusted_proxies=proxies,
             secret_durable=bool(source.get(ENV_SECRET_KEY, "").strip())

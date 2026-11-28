@@ -3482,12 +3482,14 @@ def create_app(
             parameters, _expected = resolver(mission, contract, resource, action_type)
             return parameters
 
+        mission_readiness_s = float(getattr(app_config, "mission_readiness_s", 0.0) or 0.0)
         recovery_runner = RecoveryRunner(
             store=app.state.mission_store,
             observer=observer.observe,
             execute=executor,
             authorize=authorizer,
             clock=time.time,
+            readiness_grace_s=mission_readiness_s,
         )
         coordinator = Coordinator(
             app.state.mission_store,
@@ -3499,6 +3501,7 @@ def create_app(
             checks=lambda action_type, params: check_params(
                 engine.registry.get(action_type), params
             ),
+            readiness_hold_s=mission_readiness_s,
         )
         app.state.mission_coordinator = coordinator
         app.state.mission_observer = observer
