@@ -48,6 +48,10 @@
       <button class="nav-item" data-view="continuum" type="button" title="Continuum Lab">
         <span class="nav-glyph" aria-hidden="true">◉</span><span class="nav-label">Continuum Lab</span>
       </button>
+      <button class="nav-item" data-view="missions" type="button" title="Mission Control">
+        <span class="nav-glyph" aria-hidden="true">◎</span><span class="nav-label">Missions</span>
+        <span class="nav-badge" data-badge="missions" hidden></span>
+      </button>
       <button class="nav-item" data-view="parallelworld" type="button" title="ParallelWorld">
         <span class="nav-glyph" aria-hidden="true">⧉</span><span class="nav-label">ParallelWorld</span>
       </button>
@@ -222,6 +226,64 @@
           in Providers. Test Audio by recording an utterance in Voice Commands.
         </p>
         <div class="purpose-lanes" id="homeProviderKv"></div>
+      </article>
+    </section>
+
+    <!-- MISSION CONTROL -------------------------------------------------- -->
+    <section class="view" data-view="missions" hidden>
+      <div class="page-header">
+        <div>
+          <h2 class="page-title">Mission Control</h2>
+          <p class="page-sub">Persistent objectives, their recovery attempts, the
+            incidents behind them and a checkable receipt for each repair. A mission acts
+            only within the consents its actor holds.</p>
+        </div>
+      </div>
+      <article class="card">
+        <div class="btn-row">
+          <button class="btn primary" id="missionsRefresh" type="button">Refresh</button>
+          <button class="btn ghost" id="missionsNew" type="button">New mission</button>
+          <span id="missionsCount" class="card-note">No missions loaded.</span>
+        </div>
+        <p id="missionsMessage" role="status"></p>
+        <div id="missionsList" class="empty">No missions yet. Create one, or start from a template.</div>
+      </article>
+      <article class="card" id="missionsNewCard" hidden>
+        <h3 class="card-title">Start from a template</h3>
+        <p class="card-note">A template compiles into a normal mission. It carries no
+          authority of its own; every repair still runs with the consents this app's
+          actor holds, and each one is separately authorised.</p>
+        <label for="missionsTemplate">Template
+          <select id="missionsTemplate" class="input"></select>
+        </label>
+        <p id="missionsTemplateSummary" class="card-note"></p>
+        <div id="missionsTemplateFields"></div>
+        <div class="btn-row">
+          <button class="btn primary" id="missionsCreate" type="button">Create mission</button>
+          <button class="btn ghost" id="missionsCancelNew" type="button">Close</button>
+        </div>
+        <p id="missionsCreateMessage" role="status"></p>
+      </article>
+      <article class="card" id="missionsDetail" hidden>
+        <div class="page-header">
+          <div>
+            <h3 class="card-title" id="missionsDetailTitle">Mission</h3>
+            <p class="card-note" id="missionsDetailObjective"></p>
+          </div>
+          <div class="btn-row">
+            <button class="btn ghost" id="missionsPause" type="button">Pause</button>
+            <button class="btn ghost" id="missionsResume" type="button">Resume</button>
+            <button class="btn danger" id="missionsCancel" type="button">Cancel mission</button>
+          </div>
+        </div>
+        <div class="metric-grid" id="missionsMetrics"></div>
+        <p id="missionsReason" class="card-note"></p>
+        <h3 class="card-title spaced">Attempts</h3>
+        <div id="missionsAttempts" class="empty">No recovery attempts yet.</div>
+        <h3 class="card-title spaced">Incidents</h3>
+        <div id="missionsIncidents" class="empty">No incidents recorded.</div>
+        <h3 class="card-title spaced">Receipts</h3>
+        <div id="missionsReceipts" class="empty">No receipts yet.</div>
       </article>
     </section>
 
@@ -1156,6 +1218,7 @@
 <script src="voice.js"></script>
 <script src="onboarding.js"></script>
 <script src="history.js"></script>
+<script src="missions.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

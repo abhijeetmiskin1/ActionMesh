@@ -70,6 +70,7 @@ acceptance in one app instance — see "Evidence state" below.
 | MissionForge templates | `VERIFIED_INTEGRATION` (compiled through the real create route, real store) |
 | CausalXRay incidents | `VERIFIED_INTEGRATION` (coordinator loop, real store; two negative controls bite) |
 | ResourceGraph + dependency-aware recovery | `VERIFIED_UNIT` (population against a real project store; not yet exercised live) |
+| RealityFork apply + compensation | `VERIFIED_INTEGRATION` (real filesystem: rollback restores, and refuses over newer work) |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
@@ -139,12 +140,11 @@ inline — it does not take a service id.
 
 ## Next executable requirement
 
-**RealityFork apply and compensation** (RF-*): `actionmesh/agent/parallelworld.py` and
-`actionmesh/voiceos/mission_store.py`'s `operation_journal` / `operation_captures` hold
-a preview and a capture, and `uncertain_operations()` exists — but no path applies a
-previewed operation set with compensation on failure, or refuses to replay an uncertain
-one after a restart. The conflict-preservation rule (never overwrite newer user changes)
-is the invariant to build around.
+**Native Mission Control UI** (UI-*). The backend now exposes list/read/create/cancel/
+pause/resume, incidents, receipts, templates and an apply that reports rollback. The
+desktop renderer (`desktop/ui/`) has none of it. Read `desktop/app/preload.js` and the
+existing renderer before adding anything: one contextBridge, light theme tokens, no new
+IPC channel that bypasses the existing connection.
 
 ## Remaining (not started or partial)
 

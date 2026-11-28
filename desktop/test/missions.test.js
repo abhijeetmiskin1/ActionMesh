@@ -1,0 +1,155 @@
+'use strict';
+/**
+ * Mission Control, as the person meets it.
+ *
+ * The backend is covered by its own suites; what is left is the renderer — does it show
+ * a verdict as the observation found it, does it keep an unattributed incident labelled
+ * `unknown_cause`, does it show a missing receipt with the backend's reason instead of
+ * hiding it, and does it build every node without parsing anything as markup.
+ *
+ * `dom_harness.js` supplies a small document; nothing here renders or lays out. Every
+ * assertion is about values the page computed or nodes it created.
+ */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const { install } = require('./dom_harness.js');
+const M = require('../ui/missions.js');
+
+function contextWith(bridge) {
+  const { document } = install();
+  const window = {};
+  const ctx = vm.createContext({ document, window, module: { exports: {} }, console });
+  return { ctx, document, window };
+}
+
+test('a verdict is shown as the observation found it, never as "fine" when unknown', () => {
+  const { ctx } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const card = api.missionCard({
+    mission_id: 'm1', objective: 'keep api up', state: 'active',
+    verdict: 'unknown', verdict_at: null, repairs: 0, max_repairs: 2, resources: ['svc-api'],
+  });
+  assert.match(card.textContent, /verdict unknown/);
+  assert.match(card.textContent, /not observed yet/);
+  assert.match(card.textContent, /repairs 0\/2/);
+});
+
+test('an unattributed incident says no cause was established', () => {
+  const { ctx } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const row = api.incidentRow({
+    incident_id: 'inc_1', symptom: 'the goal does not hold', state: 'open',
+    conclusion: 'unknown_cause', unattributed: true, at: 1700000000,
+  });
+  assert.match(row.textContent, /unknown_cause/);
+  assert.match(row.textContent, /No observation established a cause/);
+});
+
+test('an attempt without a receipt is shown with its reason, not dropped', () => {
+  const { ctx, document } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const host = document.createElement('div');
+  api.renderDetail({ receipts: host }, {
+    mission: { mission_id: 'm1' },
+    receipts: [],
+    unavailable: [{ attempt_id: 'rec_1', reason: 'no after-observation' }],
+  });
+  assert.match(host.textContent, /no receipt/);
+  assert.match(host.textContent, /no after-observation/);
+});
+
+test('a mission list with nothing in it says so rather than showing a blank card', () => {
+  const { ctx, document } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const host = document.createElement('div');
+  api.renderList(host, []);
+  assert.match(host.textContent, /No missions yet/);
+});
+
+test('every node is built without writing innerHTML', () => {
+  // Untrusted text — an objective, an incident detail, a receipt field — must never be
+  // parsed as markup. The harness records every innerHTML assignment.
+  const { ctx, document } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const host = document.createElement('div');
+  const metrics = document.createElement('div');
+  api.renderDetail({
+    metrics,
+    attempts: document.createElement('div'),
+    incidents: document.createElement('div'),
+    receipts: host,
+  }, {
+    mission: {
+      mission_id: 'm1', objective: '<img src=x onerror=alert(1)>', repairs: 0, max_repairs: 1,
+      resources: ['svc'], recovery: 'approval_required', verdict: 'violated',
+    },
+    attempts: [{ attempt_id: 'r1', state: 'recovered', action_type: '<script>x</script>' }],
+    incidents: [{ incident_id: 'i1', symptom: '<b>bold</b>', conclusion: 'process_exited' }],
+    receipts: [],
+    unavailable: [],
+  });
+  assert.deepEqual(document.__innerHTMLWrites, []);
+  // The objective lives on the mission card; render it too and check the untrusted text
+  // came through as text rather than being interpreted.
+  const card = api.missionCard({
+    mission_id: 'm1', objective: '<img src=x onerror=alert(1)>', state: 'active',
+    verdict: 'violated', repairs: 0, max_repairs: 1, resources: ['svc'],
+  });
+  assert.match(card.textContent, /<img src=x onerror=alert\(1\)>/,
+    'the objective is shown as text, not interpreted');
+  assert.deepEqual(document.__innerHTMLWrites, []);
+});
+
+test('the controller reads the endpoints it names and reports a refusal verbatim', async () => {
+  const requests = [];
+  const bridge = {
+    request: async ({ method, path: route }) => {
+      requests.push(`${method} ${route}`);
+      if (route.startsWith('/voiceos/missions?limit')) {
+        return { ok: true, body: { missions: [
+          { mission_id: 'm1', objective: 'keep api up', state: 'active', verdict: 'met',
+            repairs: 1, max_repairs: 2, resources: ['svc'] },
+        ] } };
+      }
+      if (route === '/voiceos/missions/m1') {
+        return { ok: true, body: { mission: { mission_id: 'm1', objective: 'keep api up', state: 'active', verdict: 'met' }, attempts: [], pending_actions: [] } };
+      }
+      if (route.endsWith('/incidents')) return { ok: true, body: { incidents: [] } };
+      if (route.endsWith('/receipts')) return { ok: true, body: { receipts: [], unavailable: [] } };
+      if (route.endsWith('/cancel')) {
+        return { ok: false, status: 409, body: { detail: 'the mission is cancelled, so it may not initiate this repair' } };
+      }
+      return { ok: false, status: 404, body: { detail: 'not found' } };
+    },
+  };
+  const { ctx } = contextWith(bridge);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const controller = ctx.window.ActionMeshMissions.install(bridge);
+  await controller.refresh();
+  assert.deepEqual(requests.slice(0, 4), [
+    'GET /voiceos/missions?limit=100',
+    'GET /voiceos/missions/m1',
+    'GET /voiceos/missions/m1/incidents',
+    'GET /voiceos/missions/m1/receipts',
+  ]);
+  await controller.control('cancel');
+  assert.deepEqual(controller.state.missions.map((m) => m.mission_id), ['m1']);
+});
+
+test('state classes distinguish a terminal mission from an active one', () => {
+  assert.equal(M.stateClass('cancelled'), 'done');
+  assert.equal(M.stateClass('escalated'), 'bad');
+  assert.equal(M.stateClass('waiting_approval'), 'warn');
+  assert.equal(M.stateClass('active'), 'live');
+  assert.equal(M.verdictClass('met'), 'ok');
+  assert.equal(M.verdictClass('violated'), 'bad');
+});

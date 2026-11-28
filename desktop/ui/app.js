@@ -245,6 +245,7 @@ const VIEWS = {
   tasks: { eyebrow: 'VoiceOS', title: 'Task Center' },
   projects: { eyebrow: 'Local workspaces', title: 'Projects' },
   continuum: { eyebrow: 'Autonomous systems', title: 'Continuum Lab' },
+  missions: { eyebrow: 'Persistent objectives', title: 'Mission Control' },
   parallelworld: { eyebrow: 'Shadow execution', title: 'ParallelWorld' },
   automations: { eyebrow: 'Personal automation', title: 'Automations' },
   live: { eyebrow: 'Execution', title: 'Live Control' },
@@ -5740,6 +5741,20 @@ async function submitParallelPreview() {
   }
 }
 
+// Mission Control lives in its own module; this is the one hook the shell needs, so a
+// missing module degrades to a note rather than taking the window down at boot.
+let missionsController = null;
+async function refreshMissions() {
+  if (typeof window.ActionMeshMissions === 'undefined') {
+    const host = byId('missionsList');
+    if (host) host.textContent = 'Mission Control is not available in this build.';
+    return;
+  }
+  if (!state.backendReady) return;
+  if (!missionsController) missionsController = window.ActionMeshMissions.install(bridge);
+  return missionsController.refresh();
+}
+
 async function refreshParallelWorld() {
   const workspace = state.appState?.settings?.workspaceRoot || state.appState?.workspaceRoot || '';
   byId('parallelWorkspace').value = workspace || 'No workspace configured in Settings';
@@ -6472,6 +6487,7 @@ function refreshCurrent() {
     case 'projects': return refreshProjects();
     case 'automations': return refreshAutomations();
     case 'continuum': return refreshLab();
+    case 'missions': return refreshMissions();
     case 'parallelworld': return refreshParallelWorld();
     case 'history': {
       // The automations history and the executions history share the view.
