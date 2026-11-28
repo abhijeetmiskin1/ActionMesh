@@ -25,7 +25,6 @@ is what distinguishes the process from a later one that reused the pid.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -287,7 +286,6 @@ class Graph:
         include_inferred: bool = True,
         max_depth: int = MAX_DEPTH,
         max_nodes: int = MAX_NODES,
-        now: float | None = None,
     ) -> Traversal:
         """Breadth-first from ``start``, refusing nodes the caller may not see.
 
@@ -300,7 +298,6 @@ class Graph:
         never reaches the result. The count of refusals is reported so a caller can tell
         "nothing there" from "there is something you cannot see".
         """
-        moment = now if now is not None else time.monotonic()
         seen: set[str] = {start.key()}
         reached: list[Ref] = []
         used: list[Relation] = []
