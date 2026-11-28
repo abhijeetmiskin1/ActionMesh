@@ -33,7 +33,7 @@ class TestApprovalBindsToContent(unittest.TestCase):
         first = build(preview_id="p1", operations=OPS, captured=("notes.md",))
         changed = build(
             preview_id="p1",
-            operations=[*OPS, {"op": "delete", "path": "important.txt"}],
+            operations=[*OPS, {"op": "trash", "path": "important.txt"}],
             captured=("notes.md",),
         )
         verdict = check_approval(changed, approval_digest=first.digest)
@@ -45,7 +45,7 @@ class TestApprovalBindsToContent(unittest.TestCase):
         verdict = check_approval(
             manifest,
             approval_digest=manifest.digest,
-            current_operations=[{"op": "delete", "path": "notes.md"}],
+            current_operations=[{"op": "trash", "path": "notes.md"}],
         )
         self.assertFalse(verdict.ok)
         self.assertIn("stale", verdict.reason)
@@ -57,30 +57,34 @@ class TestApprovalBindsToContent(unittest.TestCase):
         self.assertIn("no approval", verdict.reason)
 
     def test_argument_order_does_not_change_the_digest_but_operation_order_does(self) -> None:
-        a = digest_of([{"op": "write", "path": "x", "content": "1"}])
-        b = digest_of([{"content": "1", "path": "x", "op": "write"}])
+        a = digest_of([{"op": "edit", "path": "x", "find": "a", "replace": "b"}])
+        b = digest_of([{"replace": "b", "find": "a", "path": "x", "op": "edit"}])
         self.assertEqual(a, b, "key order is not material")
-        c = digest_of([{"op": "write", "path": "x", "content": "1"},
+        c = digest_of([{"op": "edit", "path": "x", "find": "a", "replace": "b"},
                        {"op": "create", "path": "y"}])
         d = digest_of([{"op": "create", "path": "y"},
-                       {"op": "write", "path": "x", "content": "1"}])
+                       {"op": "edit", "path": "x", "find": "a", "replace": "b"}])
         self.assertNotEqual(c, d, "operation order is material")
 
 
 class TestReversibilityIsHonest(unittest.TestCase):
-    def test_a_deletion_is_irreversible(self) -> None:
+    def test_trashing_a_file_is_partially_reversible(self) -> None:
+        # ParallelWorld moves a file to the platform trash rather than unlinking it,
+        # so the bytes survive — but ActionMesh cannot restore them without a supported
+        # trash mechanism, so it is not a guaranteed undo.
         self.assertIs(
-            reversibility_of({"op": "delete", "path": "x"}, original_captured=True),
-            Reversibility.IRREVERSIBLE,
+            reversibility_of({"op": "trash", "path": "x"}, original_captured=True),
+            Reversibility.PARTIALLY_REVERSIBLE,
         )
+        self.assertFalse(Reversibility.PARTIALLY_REVERSIBLE.may_be_undone)
 
-    def test_a_write_is_compensatable_only_when_the_original_was_captured(self) -> None:
+    def test_an_edit_is_compensatable_only_when_the_original_was_captured(self) -> None:
         self.assertIs(
-            reversibility_of({"op": "write", "path": "x"}, original_captured=True),
+            reversibility_of({"op": "edit", "path": "x"}, original_captured=True),
             Reversibility.COMPENSATABLE,
         )
         self.assertIs(
-            reversibility_of({"op": "write", "path": "x"}, original_captured=False),
+            reversibility_of({"op": "edit", "path": "x"}, original_captured=False),
             Reversibility.IRREVERSIBLE,
         )
 
@@ -107,22 +111,22 @@ class TestTheManifestSummary(unittest.TestCase):
     def test_the_worst_operation_decides_the_summary(self) -> None:
         manifest = build(
             preview_id="p1",
-            operations=[{"op": "create", "path": "a"}, {"op": "delete", "path": "b"}],
+            operations=[{"op": "create", "path": "a"}, {"op": "trash", "path": "b"}],
         )
         self.assertIs(manifest.reversibility, Reversibility.IRREVERSIBLE)
 
     def test_unknown_outranks_compensatable(self) -> None:
         manifest = build(
             preview_id="p1",
-            operations=[{"op": "write", "path": "a"}, {"op": "mystery", "path": "b"}],
+            operations=[{"op": "edit", "path": "a"}, {"op": "mystery", "path": "b"}],
             captured=("a",),
         )
         self.assertIs(manifest.reversibility, Reversibility.UNKNOWN)
 
     def test_captured_is_what_makes_a_write_compensatable_in_the_summary(self) -> None:
-        with_capture = build(preview_id="p", operations=[{"op": "write", "path": "a"}],
+        with_capture = build(preview_id="p", operations=[{"op": "edit", "path": "a"}],
                              captured=("a",))
-        without = build(preview_id="p", operations=[{"op": "write", "path": "a"}])
+        without = build(preview_id="p", operations=[{"op": "edit", "path": "a"}])
         self.assertIs(with_capture.reversibility, Reversibility.COMPENSATABLE)
         self.assertIs(without.reversibility, Reversibility.IRREVERSIBLE)
 
@@ -149,7 +153,7 @@ class TestFreshness(unittest.TestCase):
         from actionmesh.agent.realityfork import check_freshness
 
         manifest = build(preview_id="p", operations=OPS)
-        verdict = check_freshness(manifest, current_operations=[{"op": "delete", "path": "x"}])
+        verdict = check_freshness(manifest, current_operations=[{"op": "trash", "path": "x"}])
         self.assertFalse(verdict.ok)
         self.assertIn("re-preview", verdict.reason)
         self.assertNotEqual(verdict.expected, verdict.found)
@@ -171,7 +175,7 @@ class TestCompensationIsConditional(unittest.TestCase):
         from actionmesh.agent.realityfork import JournalEntry
 
         options = {
-            "manifest_id": "m", "operation": {"op": "write", "path": "a"},
+            "manifest_id": "m", "operation": {"op": "edit", "path": "a"},
             "before": "original", "after": "written", "compensable": True,
             "state": "verified",
         }
@@ -236,3 +240,78 @@ class TestRetrySafety(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             JournalEntry(manifest_id="m", operation={}, state="who knows")
+
+
+class TestManifestFromARealPreview(unittest.TestCase):
+    """B-01: the manifest describes what was actually previewed, not a retelling.
+
+    Driven by a real ParallelWorld preview over a real temporary workspace, so this
+    fails if the bridge ever starts describing operations the preview did not produce.
+    """
+
+    def _workspace(self):
+        import tempfile
+        from pathlib import Path
+
+        from actionmesh.agent.paths import Workspace
+
+        root = tempfile.mkdtemp(prefix="rf-manifest-")
+        Path(root, "notes.md").write_text("original\n", encoding="utf-8")
+        return Workspace(root), root
+
+    def test_the_manifest_carries_the_previews_own_operations(self) -> None:
+        from actionmesh.agent import parallelworld
+        from actionmesh.agent.realityfork import from_preview
+
+        workspace, _ = self._workspace()
+        record, _summary = parallelworld.preview(
+            workspace, [{"op": "edit", "path": "notes.md", "find": "original", "replace": "changed"}]
+        )
+        manifest = from_preview(record, project_id="proj-1", device_id="laptop-1")
+        self.assertEqual(manifest.preview_id, record.preview_id)
+        self.assertEqual(manifest.operations, record.operations)
+        self.assertEqual(manifest.scope, "proj-1")
+        self.assertEqual(manifest.device_id, "laptop-1")
+
+    def test_a_captured_original_makes_the_write_compensatable(self) -> None:
+        from actionmesh.agent import parallelworld
+        from actionmesh.agent.realityfork import Reversibility, from_preview
+
+        workspace, _ = self._workspace()
+        record, _ = parallelworld.preview(
+            workspace, [{"op": "edit", "path": "notes.md", "find": "original", "replace": "changed"}]
+        )
+        manifest = from_preview(record)
+        # The preview snapshotted notes.md, so its original bytes are available.
+        self.assertIn("notes.md", manifest.captured)
+        self.assertIs(manifest.reversibility, Reversibility.COMPENSATABLE)
+
+    def test_creating_a_new_file_is_reversible_and_has_nothing_to_restore(self) -> None:
+        from actionmesh.agent import parallelworld
+        from actionmesh.agent.realityfork import Reversibility, from_preview
+
+        workspace, _ = self._workspace()
+        record, _ = parallelworld.preview(
+            workspace, [{"op": "create", "path": "new.md", "content": "hi\n"}]
+        )
+        manifest = from_preview(record)
+        self.assertIs(manifest.reversibility, Reversibility.REVERSIBLE)
+
+    def test_a_modified_file_after_preview_is_caught_by_freshness(self) -> None:
+        # The preview's digest is of what was previewed; a changed file means a changed
+        # operation set, so the approval cannot carry over.
+        from actionmesh.agent import parallelworld
+        from actionmesh.agent.realityfork import check_freshness, from_preview
+
+        workspace, _ = self._workspace()
+        record, _ = parallelworld.preview(
+            workspace, [{"op": "edit", "path": "notes.md", "find": "original", "replace": "changed"}]
+        )
+        manifest = from_preview(record)
+        self.assertTrue(check_freshness(manifest, current_operations=manifest.operations).ok)
+        self.assertFalse(
+            check_freshness(
+                manifest,
+                current_operations=[{"op": "trash", "path": "notes.md"}],
+            ).ok
+        )

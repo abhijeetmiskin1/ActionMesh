@@ -57,17 +57,23 @@ class Reversibility(StrEnum):
         return self in {Reversibility.REVERSIBLE, Reversibility.COMPENSATABLE}
 
 
-#: Operation kinds and what undoing one costs. Derived from the kind rather than
-#: supplied by the caller: whoever asks for a deletion has an interest in calling it
-#: reversible.
+#: Operation kinds and what undoing one costs, keyed by the names ParallelWorld
+#: actually accepts (``_normalise_operations``). Derived from the kind rather than
+#: supplied by the caller: whoever asks for a removal has an interest in calling it
+#: reversible, so the table is the authority and the request is not.
+#:
+#: ``edit`` replaces known text inside a file, so it is compensatable when the prior
+#: content was captured. ``trash`` moves a file to the platform trash rather than
+#: unlinking it, which is why it is *partially* reversible: the bytes survive, but
+#: ActionMesh cannot restore them without a supported trash mechanism, and claiming a
+#: guaranteed undo would be false.
 _KIND_REVERSIBILITY: dict[str, Reversibility] = {
     "create": Reversibility.REVERSIBLE,
-    "write": Reversibility.COMPENSATABLE,
-    "modify": Reversibility.COMPENSATABLE,
+    "edit": Reversibility.COMPENSATABLE,
+    "copy": Reversibility.REVERSIBLE,
+    "rename": Reversibility.COMPENSATABLE,
     "move": Reversibility.COMPENSATABLE,
-    "delete": Reversibility.IRREVERSIBLE,
-    "mkdir": Reversibility.REVERSIBLE,
-    "remove": Reversibility.IRREVERSIBLE,
+    "trash": Reversibility.PARTIALLY_REVERSIBLE,
 }
 
 
@@ -120,6 +126,9 @@ class Manifest:
     operations: list[dict[str, Any]]
     scope: str = ""
     actor_id: str = ""
+    #: Which machine's workspace this was reviewed against. Freshness refuses a
+    #: manifest applied to a different device than the one a person looked at.
+    device_id: str = ""
     digest: str = ""
     #: The worst reversibility among the operations. A manifest is only as undoable as
     #: its least undoable step, so the summary is the minimum, not the average.
@@ -139,6 +148,7 @@ class Manifest:
             "operations": [dict(item) for item in self.operations],
             "scope": self.scope,
             "actor_id": self.actor_id,
+            "device_id": self.device_id,
             "digest": self.digest,
             "reversibility": self.reversibility.value,
             "captured": list(self.captured),
@@ -162,6 +172,7 @@ def build(
     operations: list[dict[str, Any]],
     scope: str = "",
     actor_id: str = "",
+    device_id: str = "",
     captured: tuple[str, ...] = (),
     excluded: tuple[str, ...] = (),
     manifest_id: str = "",
@@ -187,6 +198,7 @@ def build(
         operations=[dict(item) for item in operations],
         scope=scope,
         actor_id=actor_id,
+        device_id=device_id,
         digest=digest_of(operations),
         reversibility=worst,
         captured=tuple(captured),
@@ -387,3 +399,52 @@ __all__ += [
     "check_freshness",
     "may_retry",
 ]
+
+
+def from_preview(
+    record: Any,
+    *,
+    project_id: str = "",
+    device_id: str = "",
+    mission_id: str = "",
+    actor_id: str = "",
+) -> Manifest:
+    """A manifest for one real ParallelWorld preview.
+
+    Built *from the preview's own record* rather than from a caller's description of
+    it: ``record.operations`` is what will be applied, and ``record.before`` is what was
+    actually captured. Reconstructing either from a request would let a manifest
+    describe an operation set that differs from the one previewed.
+
+    Which resources count as captured comes from the record too. A modification
+    preview snapshots the workspace it read, so a write's original bytes are genuinely
+    available; a create's target was absent, so there is nothing to restore and its
+    undo is simply to remove the file.
+
+    The scope travels with the manifest so freshness can check the *project* as well
+    as the operations — applying a preview against a different project than the one
+    reviewed is a change nobody approved.
+    """
+    operations = list(getattr(record, "operations", ()) or ())
+    before = getattr(record, "before", {}) or {}
+    # The snapshot captured every file the preview considered, and those are exactly
+    # the ones a write or move could restore.
+    captured = tuple(sorted(str(path) for path in before))
+    return build(
+        preview_id=str(getattr(record, "preview_id", "")),
+        operations=operations,
+        scope=project_id or str(getattr(record, "scope", "") or ""),
+        actor_id=actor_id or str(getattr(record, "actor_id", "") or ""),
+        captured=captured,
+        excluded=tuple(str(item) for item in getattr(record, "skipped", ()) or ()),
+        manifest_id=(
+            f"manifest_{mission_id}_{getattr(record, 'preview_id', '')}"
+            if mission_id
+            else ""
+        ),
+        # Recorded so a receipt can name the device whose workspace was reviewed.
+        device_id=device_id,
+    )
+
+
+__all__ += ["from_preview"]
