@@ -247,7 +247,6 @@ class TaskSession:
     device_id: str = ""
     status: str = "proposed"
     automatic: bool = False
-    run_policy: dict[str, Any] | None = field(default=None, repr=False)
     summary: str = ""
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
@@ -317,7 +316,6 @@ class TaskSession:
         """
         out = self.to_dict()
         out["automatic"] = self.automatic
-        out["run_policy"] = self.run_policy
         out["steps"] = [step.to_storage() for step in self.steps]
         return out
 
@@ -331,7 +329,6 @@ class TaskSession:
             device_id=str(raw.get("device_id") or ""),
             status=str(raw.get("status") or "proposed"),
             automatic=raw.get("automatic") is True,
-            run_policy=raw.get("run_policy") if isinstance(raw.get("run_policy"), dict) else None,
             summary=str(raw.get("summary") or ""),
             created_at=str(raw.get("created_at") or _now()),
             updated_at=str(raw.get("updated_at") or _now()),

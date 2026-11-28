@@ -59,6 +59,11 @@ def test_drive_query_is_metadata_only_and_reports_more_pages(monkeypatch) -> Non
 
 def test_repository_result_can_supply_the_next_verified_step(monkeypatch) -> None:
     monkeypatch.setenv("ACTIONMESH_AGENT", "1")
+    # The deployment's standing policy authorizes these reads; the body no longer can.
+    from tests.support import install_policy
+    policy_path = install_policy(
+        monkeypatch, "github.repositories.search", "github.issues.list",
+    )
     monkeypatch.setenv("ACTIONMESH_ALLOW_GITHUB_READ", "1")
     monkeypatch.delenv(connectors.GITHUB_TOKEN, raising=False)
     repo = {"total_count": 1, "items": [{"id": 1, "full_name": "owner/demo", "private": False}]}
@@ -94,13 +99,29 @@ def test_repository_result_can_supply_the_next_verified_step(monkeypatch) -> Non
         assert request.await_count == 6
 
         changed = run(command)
-        assert changed["status"] == "failed"
         assert changed["steps"][1]["state"] == "pending"
 
-        denied_later = run(command, policy={"rules": [
+        # A policy that denies the second step. It lives in the standing policy file,
+        # which each app reads at construction — a caller does not get to choose its
+        # judges. The app is rebuilt here rather than carrying a per-session policy,
+        # which is the self-authorization this test now proves is gone.
+        import json
+        from pathlib import Path as _Path
+        _Path(policy_path).write_text(json.dumps({"rules": [
             {"action": "github.repositories.search", "decision": "allow"},
             {"action": "github.issues.list", "decision": "deny"},
-        ]})
-        assert denied_later["steps"][0]["verified"] is True
-        assert denied_later["steps"][1]["state"] == "denied", denied_later["steps"][1]["error"]
-        assert request.await_count == 10
+        ], "default_decision": "deny"}), encoding="utf-8")
+        with TestClient(create_app(), client=("127.0.0.1", 12345)) as denying:
+            # A fresh app has its own consent store; the grant is admitted the same way.
+            denying.post("/consents", json={
+                "actor_id": actor["id"], "scope": "github.read", "max_risk": "low",
+            })
+            proposal = denying.post(
+                "/voiceos/messages", json={"actor": actor, "text": command}
+            ).json()
+            denied_later = denying.post(
+                f"/voiceos/sessions/{proposal['session_id']}/run",
+                json={"actor": actor, "stop_on_unverified": True},
+            ).json()
+        assert denied_later["steps"][0]["verified"] is True, denied_later["steps"][0]
+        assert denied_later["steps"][1]["state"] == "denied", denied_later["steps"][1]

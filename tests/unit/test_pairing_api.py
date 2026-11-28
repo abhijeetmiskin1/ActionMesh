@@ -38,6 +38,12 @@ class _EnvPatch(unittest.TestCase):
         ):
             self.addCleanup(os.environ.pop, name, None)
             os.environ.pop(name, None)
+        # The standing policy, not a body-supplied one, decides whether an action is
+        # allowed. These suites are about pairing and record scoping, so the allow-list
+        # is deliberately permissive here and the interesting question is who may ask.
+        from tests.support import standing_policy
+        self.addCleanup(os.environ.pop, "ACTIONMESH_POLICY_FILE", None)
+        os.environ["ACTIONMESH_POLICY_FILE"] = standing_policy("message.send")
         self.identities = IdentityStore()
         self.devices = DeviceRegistry(identities=self.identities)
         self.app = create_app(
@@ -232,7 +238,6 @@ class TestTokenUse(_EnvPatch):
     ) -> dict:
         body: dict = {
             "graph": self.GRAPH,
-            "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
         }
         if actor_id is not None:
             body["actor"] = {"id": actor_id}
@@ -272,7 +277,6 @@ class TestTokenUse(_EnvPatch):
             json={
                 "graph": self.GRAPH,
                 "actor": {"id": "root"},
-                "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
             },
             headers=headers,
         )

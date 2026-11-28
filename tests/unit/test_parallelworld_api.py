@@ -16,6 +16,35 @@ def _grant(client: TestClient, scope: str, risk: str = "high") -> None:
     assert response.status_code == 200, response.text
 
 
+def _allow_preview(monkeypatch, tmp_path) -> None:
+    """Give the deployment a standing policy that permits the file capabilities.
+
+    A preview and an apply run under the deployment's standing policy and the actor's
+    consents — not under rules the route writes for itself. Without this the capability
+    is correctly denied, so a test that wants one has to set up what a real deployment
+    would.
+
+    `monkeypatch` rather than `os.environ`: an environment variable set directly here
+    survived this module and changed the behaviour of later test files in the same run,
+    which is how a suite passes alone and fails together.
+    """
+    import json
+    import tempfile
+    from pathlib import Path
+
+    # Outside the workspace: a preview snapshots the workspace, and a policy file inside
+    # it would change the very hashes the test compares.
+    policy = Path(tempfile.mkdtemp(prefix="preview-policy-")) / "policy.json"
+    policy.write_text(json.dumps({"rules": [
+        {"action": "device.files.preview_plan", "decision": "allow"},
+        {"action": "device.files.edit", "decision": "allow"},
+        {"action": "device.files.copy", "decision": "allow"},
+        {"action": "device.files.create", "decision": "allow"},
+        {"action": "device.files.trash", "decision": "allow"},
+    ]}), encoding="utf-8")
+    monkeypatch.setenv("ACTIONMESH_POLICY_FILE", str(policy))
+
+
 def test_parallelworld_preview_apply_through_engine_and_approval(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("ACTIONMESH_AGENT", "1")
     monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(tmp_path))
@@ -25,6 +54,7 @@ def test_parallelworld_preview_apply_through_engine_and_approval(tmp_path, monke
     candidate.write_text("artifact\n", encoding="utf-8")
     before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.iterdir()}
 
+    _allow_preview(monkeypatch, tmp_path)
     with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
         _grant(client, "file.read")
         _grant(client, "file.write")
@@ -92,6 +122,7 @@ def test_parallelworld_without_read_permission_waits_without_snapshot_write(tmp_
     monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(tmp_path))
     source = tmp_path / "release.txt"
     source.write_text("candidate", encoding="utf-8")
+    _allow_preview(monkeypatch, tmp_path)
     with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
         response = client.post("/parallelworld/previews", json={
             "actor": {"id": "voiceos-local"},
@@ -108,6 +139,7 @@ def test_parallelworld_api_rejects_stale_preview_before_dispatch(tmp_path, monke
     monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(tmp_path))
     source = tmp_path / "release.txt"
     source.write_text("candidate", encoding="utf-8")
+    _allow_preview(monkeypatch, tmp_path)
     with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
         _grant(client, "file.read")
         response = client.post("/parallelworld/previews", json={
@@ -133,6 +165,7 @@ def test_parallelworld_persists_project_metadata_and_requires_fresh_shadow_after
     repo.mkdir()
     source = repo / "plan.txt"
     source.write_text("before\n", encoding="utf-8")
+    _allow_preview(monkeypatch, tmp_path)
     with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
         project = client.post("/api/v1/projects", json={"path":"repo"}).json()
         (tmp_path / "other").mkdir()
@@ -186,6 +219,7 @@ def test_parallelworld_apply_rejects_project_root_change(tmp_path, monkeypatch) 
     moved.mkdir()
     source = repo / "plan.txt"
     source.write_text("before\n", encoding="utf-8")
+    _allow_preview(monkeypatch, tmp_path)
     with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
         project = client.post("/api/v1/projects", json={"path":"repo"}).json()
         _grant(client, "file.read")
@@ -204,3 +238,50 @@ def test_parallelworld_apply_rejects_project_root_change(tmp_path, monkeypatch) 
         assert refused.status_code == 409
         assert "project root changed" in refused.json()["detail"]
         assert source.read_text(encoding="utf-8") == "before\n"
+
+
+def test_the_apply_route_cannot_authorize_itself(tmp_path, monkeypatch) -> None:
+    """Found by review: the apply route wrote its own allow rules.
+
+    It generated `{"policy": {"rules": [...allow...]}}` from the graph it had just built,
+    and `_context` honoured a payload-supplied policy — so a HIGH-risk file write and a
+    rollback could run with no `file.write` consent at all, while an ordinary `/execute`
+    of the same capability is denied. The route now runs under the deployment's standing
+    policy, so it is refused exactly like anything else.
+    """
+    import json
+    import tempfile
+    from pathlib import Path
+
+    monkeypatch.setenv("ACTIONMESH_AGENT", "1")
+    monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(tmp_path))
+    policy = Path(tempfile.mkdtemp(prefix="apply-policy-")) / "policy.json"
+    policy.write_text(json.dumps({"rules": [
+        {"action": "device.files.preview_plan", "decision": "allow"},
+        {"action": "device.files.edit", "decision": "allow"},
+    ]}), encoding="utf-8")
+    monkeypatch.setenv("ACTIONMESH_POLICY_FILE", str(policy))
+    source = tmp_path / "release.txt"
+    source.write_text("candidate build\n", encoding="utf-8")
+
+    with TestClient(create_app(), client=("127.0.0.1", 45123)) as client:
+        # The preview needs file.read, so grant that alone — and deliberately not the
+        # file.write an apply needs.
+        _grant(client, "file.read")
+        preview = client.post("/parallelworld/previews", json={
+            "actor": {"id": "voiceos-local"},
+            "operations": [{"op": "edit", "path": "release.txt",
+                            "find": "candidate", "replace": "ready"}],
+        })
+        assert preview.status_code == 200, preview.text
+        preview_id = preview.json()["preview_id"]
+        applied = client.post(
+            f"/parallelworld/previews/{preview_id}/apply",
+            json={"actor": {"id": "voiceos-local"}, "project_id": None},
+        )
+        assert applied.status_code == 200, applied.text
+        run = applied.json()
+        # The apply is refused at the capability, not self-authorized.
+        assert run["state"] in {"denied", "failed"}, run.get("state")
+        assert source.read_text(encoding="utf-8") == "candidate build\n", \
+            "nothing was written without a file.write consent"

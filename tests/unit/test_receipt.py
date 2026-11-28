@@ -137,7 +137,7 @@ class TestOnlyRealExecutionsGetReceipts(unittest.TestCase):
         sid = client.post(
             "/voiceos/messages", json={"text": "running late", "actor": {"id": "r1"}}
         ).json()["session_id"]
-        client.post(f"/voiceos/sessions/{sid}/run", json={"actor": {"id": "r1"}, "policy": {}})
+        client.post(f"/voiceos/sessions/{sid}/run", json={"actor": {"id": "r1"}})
         session = client.get(f"/voiceos/sessions/{sid}").json()
         step = session["steps"][0]
         record = app.state.engine.record(step["execution_id"])

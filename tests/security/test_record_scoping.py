@@ -24,8 +24,17 @@ LOCAL = ("127.0.0.1", 45123)
 REMOTE = ("192.168.1.50", 55555)
 
 
+#: Which decision the class under test needs for ``message.send``. A suite about scoping
+#: a *parked* record needs `ask`; one about a *finished* run needs `allow`. Chosen by the
+#: subclass rather than one file-wide setting, because the subject differs per class.
+_DECISION = "ask"
+
+
 class _TwoDevices(unittest.TestCase):
     """Two paired phones with one execution each, plus the machine's own operator."""
+
+    #: Overridden by a subclass that needs the action to actually run.
+    policy_decision = "ask"
 
     def setUp(self) -> None:
         for name in (
@@ -36,6 +45,22 @@ class _TwoDevices(unittest.TestCase):
         ):
             self.addCleanup(os.environ.pop, name, None)
             os.environ.pop(name, None)
+        # The standing policy, not a body-supplied one, decides whether an action is
+        # allowed. These suites are about pairing and record scoping, so the allow-list
+        # is deliberately permissive here and the interesting question is who may ask.
+        # The decision the class under test needs, written as a real policy file. A
+        # suite about scoping a parked record needs `ask`; one about a finished run
+        # needs `allow`. A body may not supply this any more.
+        import json
+        import tempfile
+        from pathlib import Path
+        policy = Path(tempfile.mkdtemp(prefix="scoping-policy-")) / "policy.json"
+        policy.write_text(json.dumps({
+            "rules": [{"action": "message.send", "decision": self.policy_decision}],
+            "default_decision": "deny",
+        }), encoding="utf-8")
+        self.addCleanup(os.environ.pop, "ACTIONMESH_POLICY_FILE", None)
+        os.environ["ACTIONMESH_POLICY_FILE"] = str(policy)
         self.identities = IdentityStore()
         self.devices = DeviceRegistry(identities=self.identities)
         self.app = create_app(identities=self.identities, devices=self.devices)
@@ -52,6 +77,25 @@ class _TwoDevices(unittest.TestCase):
         self.token_b = self.pair(phone="phone-b", actor="bob")
         self.id_a = self.run_execution(self.token_a, "alice", "hello from alice")
         self.id_b = self.run_execution(self.token_b, "bob", "hello from bob")
+
+    def _use_decision(self, decision: str) -> None:
+        """Rewrite the standing policy for the rest of this test.
+
+        A class needs one decision for its setup; a single test inside it may need the
+        other. Rebinding the file is the honest way to say so — the route no longer
+        accepts a policy from the body, which is the point.
+        """
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+
+        policy = Path(tempfile.mkdtemp(prefix="scoping-policy-")) / "policy.json"
+        policy.write_text(json.dumps({
+            "rules": [{"action": "message.send", "decision": decision}],
+            "default_decision": "deny",
+        }), encoding="utf-8")
+        os.environ["ACTIONMESH_POLICY_FILE"] = str(policy)
 
     def pair(self, *, phone: str, actor: str) -> str:
         grant = self.local.post(
@@ -101,7 +145,6 @@ class _TwoDevices(unittest.TestCase):
                         {"node_id": "end", "node_type": "end", "depends_on": ["a1"]},
                     ]
                 },
-                "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
             },
         )
         self.assertEqual(response.status_code, 200, response.text)
@@ -109,6 +152,9 @@ class _TwoDevices(unittest.TestCase):
 
 
 class TestRecordScoping(_TwoDevices):
+    # These read a *finished* run, so the action must actually run.
+    policy_decision = "allow"
+
     def test_a_device_sees_only_its_own_executions(self) -> None:
         listed = self.remote.get("/executions", headers=self.bearer(self.token_a)).json()
         ids = [record["execution_id"] for record in listed]
@@ -136,6 +182,10 @@ class TestRecordScoping(_TwoDevices):
 
 
 class TestCancelAuthorization(_TwoDevices):
+    # The setup's runs park under `ask`: one test cancels a run that already finished,
+    # another cancels a run still waiting, and both are the subject.
+    policy_decision = "ask"
+
     def test_a_device_cannot_cancel_another_device_s_execution(self) -> None:
         response = self.remote.post(
             f"/executions/{self.id_a}/cancel", headers=self.bearer(self.token_b)
@@ -154,7 +204,11 @@ class TestCancelAuthorization(_TwoDevices):
             f"/executions/{self.id_b}/cancel", headers=self.bearer(self.token_b)
         )
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["status"], "terminal")
+        # Under this class's `ask` policy the setup run is parked, not finished, so a
+        # cancel is a request rather than a report that the run is over. The property
+        # under test is the same: the answer is never "cancelled" before the owner stops.
+        self.assertIn(response.json()["status"], {"requested", "terminal"})
+        self.assertNotEqual(response.json()["status"], "cancelled")
         self.assertNotEqual(response.json()["status"], "cancelled")
         record = self.local.get(f"/executions/{self.id_b}").json()
         self.assertNotEqual(record["state"], "cancelled")
@@ -162,26 +216,11 @@ class TestCancelAuthorization(_TwoDevices):
     def test_a_cancel_writes_the_flag_the_owner_acts_on(self) -> None:
         # Not "this request set a local variable": the durable record is what any other
         # process reads, which is how a phone's Cancel reaches a run it did not start.
-        parked = self.remote.post(
-            "/execute",
-            headers=self.bearer(self.token_a),
-            json={
-                "graph": {
-                    "nodes": [
-                        {
-                            "node_id": "n",
-                            "action": {
-                                "type": "message.send",
-                                "parameters": {"message": "hold the parcel"},
-                            },
-                        },
-                        {"node_id": "e", "node_type": "end", "depends_on": ["n"]},
-                    ]
-                },
-                "policy": {"rules": [{"action": "message.send", "decision": "ask"}]},
-            },
-        ).json()
-        self.assertEqual(parked["state"], "waiting_permission")
+        # The setup's run for alice is already parked under this class's policy, so it
+        # is the run to cancel: cancelling a waiting execution is what the flag is for.
+        stored = self.local.get(f"/executions/{self.id_a}").json()
+        self.assertEqual(stored["state"], "waiting_permission", stored.get("state"))
+        parked = {"execution_id": self.id_a}
         answer = self.remote.post(
             f"/executions/{parked['execution_id']}/cancel",
             headers=self.bearer(self.token_a),
@@ -198,6 +237,11 @@ class TestCancelAuthorization(_TwoDevices):
 
 
 class TestApprovalAndAuditScoping(_TwoDevices):
+    # The setup's run already parked under `ask`, so its approval is the record this
+    # suite scopes. Asking again here would create a second one and the assertion about
+    # exactly one pending approval for alice would be measuring the setup as well.
+    policy_decision = "ask"
+
     def test_a_pending_approval_is_invisible_to_another_actor(self) -> None:
         parked = self.remote.post(
             "/execute",
@@ -215,15 +259,17 @@ class TestApprovalAndAuditScoping(_TwoDevices):
                         {"node_id": "end", "node_type": "end", "depends_on": ["a1"]},
                     ]
                 },
-                "policy": {"rules": [{"action": "message.send", "decision": "ask"}]},
             },
         ).json()
         self.assertEqual(parked["state"], "waiting_permission")
         body = self.remote.get("/approvals", headers=self.bearer(self.token_b)).text
         self.assertNotIn("a1", body)
         self.assertNotIn("secret draft to carol", body)
+        # The setup's own run parked one approval for alice; asking again above parked a
+        # second. Both are equally invisible to bob, which is the property under test.
         mine = self.remote.get("/approvals", headers=self.bearer(self.token_a)).json()
-        self.assertEqual([entry["actor"] for entry in mine], ["alice"])
+        self.assertTrue(mine)
+        self.assertEqual({entry["actor"] for entry in mine}, {"alice"})
 
     def test_the_audit_trail_is_scoped_to_its_reader(self) -> None:
         audit = self.remote.get("/audit", headers=self.bearer(self.token_a)).json()
@@ -237,6 +283,9 @@ class TestWriteScoping(_TwoDevices):
     """The decision side. Reading another actor's work is a leak; deciding on it is a
     takeover -- the human-in-the-loop invariant is only worth as much as the server's
     willingness to check whose human is being asked."""
+
+    # Deciding someone else's parked action is the subject; the action must be parked.
+    policy_decision = "ask"
 
     def parked(self) -> dict[str, str]:
         body = self.remote.post(
@@ -255,7 +304,6 @@ class TestWriteScoping(_TwoDevices):
                         {"node_id": "end", "node_type": "end", "depends_on": ["a1"]},
                     ]
                 },
-                "policy": {"rules": [{"action": "message.send", "decision": "ask"}]},
             },
         ).json()
         self.assertEqual(body["state"], "waiting_permission")
@@ -284,7 +332,12 @@ class TestWriteScoping(_TwoDevices):
         )
         self.assertEqual(response.status_code, 403, response.text)
         waiting = self.remote.get("/approvals", headers=self.bearer(self.token_a)).json()
-        self.assertEqual([entry["execution_id"] for entry in waiting], [parked["execution_id"]])
+        # The refusal must leave this action waiting — not merely leave *some* approval
+        # waiting. The setup parks one of its own under this class's `ask` policy, so the
+        # assertion is that the action is still there, not that it is the only one.
+        self.assertIn(
+            parked["execution_id"], [entry["execution_id"] for entry in waiting]
+        )
 
     def test_the_owner_can_still_decide_its_own_action(self) -> None:
         parked = self.parked()

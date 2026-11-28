@@ -90,6 +90,18 @@ class TestPhoneControlsLaptop(unittest.TestCase):
         ):
             self.addCleanup(os.environ.pop, name, None)
             os.environ.pop(name, None)
+        # Authorization now comes from the deployment's standing policy, never from the
+        # request body. A test that exercises the ceremony sets up what a real
+        # deployment would; a policy that allows every action is right here because the
+        # subject under test is pairing, consent and approval, not the allow-list.
+        from tests.support import standing_policy
+        policy_path = standing_policy(
+            "device.file.read", "device.file.write",
+            "device.server.status", "device.server.stop",
+            "device.server.start", "device.terminal.execute",
+        )
+        self.addCleanup(os.environ.pop, "ACTIONMESH_POLICY_FILE", None)
+        os.environ["ACTIONMESH_POLICY_FILE"] = policy_path
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         with open(os.path.join(self.root, "README.md"), "w", encoding="utf-8") as handle:
@@ -158,7 +170,6 @@ class TestPhoneControlsLaptop(unittest.TestCase):
                         {"node_id": "end", "node_type": "end", "depends_on": ["one"]},
                     ]
                 },
-                "policy": {"rules": [{"action": action_type, "decision": "allow"}]},
             },
             headers={"Authorization": f"Bearer {token}"},
         )
@@ -500,11 +511,6 @@ class TestPhoneControlsLaptop(unittest.TestCase):
                     ]
                 },
                 "actor": {"id": ACTOR},
-                "policy": {
-                    "rules": [
-                        {"action": "device.terminal.execute", "decision": "allow"}
-                    ]
-                },
             },
         ).json()
         self.assertEqual(result["state"], "denied", result)

@@ -151,3 +151,49 @@ class TestThePreconditionIsEnforcedAtTheResource(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestCreateDoesNotSilentlyOverwrite(unittest.TestCase):
+    """A create makes a file that was not there; it must not truncate one that was.
+
+    Found by review: `device.files.create` opened with O_TRUNC, so creating a path that
+    already existed destroyed its content while the result said "created" — and a
+    preview of the same plan refuses exactly this, so the capability and the preview
+    disagreed about what `create` means. Replacing a file is an edit.
+    """
+
+    def setUp(self) -> None:
+        self.root = tempfile.mkdtemp(prefix="create-collision-")
+        self.workspace = Workspace(self.root)
+        self.engine = FilesEngine(self.workspace)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_creating_over_an_existing_file_is_refused(self) -> None:
+        target = os.path.join(self.root, "precious.txt")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("A user's work\n")
+        with self.assertRaises(ProviderError) as caught:
+            self.engine.create("precious.txt", "clobber\n")
+        self.assertIs(caught.exception.kind, FailureKind.INVALID_INPUT)
+        self.assertIn("already exists", str(caught.exception))
+        with open(target, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "A user's work\n",
+                             "the existing content is untouched")
+
+    def test_creating_a_new_file_still_works(self) -> None:
+        result = self.engine.create("fresh.txt", "new\n")
+        self.assertEqual(result["bytes"], 4)
+        with open(os.path.join(self.root, "fresh.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "new\n")
+
+    def test_the_preview_of_the_same_plan_refuses_it_too(self) -> None:
+        # The two agree: what a preview refuses cannot land through the capability.
+        from actionmesh.agent import parallelworld
+
+        with open(os.path.join(self.root, "precious.txt"), "w", encoding="utf-8") as handle:
+            handle.write("work\n")
+        with self.assertRaises(ProviderError):
+            parallelworld.preview(self.workspace, [
+                {"op": "create", "path": "precious.txt", "content": "x"},
+            ])

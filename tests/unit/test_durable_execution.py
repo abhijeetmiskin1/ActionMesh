@@ -571,9 +571,13 @@ class TestActorIsolationSurvivesTheRestart(unittest.TestCase):
         directory = tempfile.mkdtemp(prefix="am_c35_api_")
         self.addCleanup(shutil.rmtree, directory, True)
         saved = {}
+        from tests.support import standing_policy
         for name, value in (
             ("ACTIONMESH_AUDIT_DB", str(Path(directory) / "audit.db")),
             ("ACTIONMESH_DATABASE_URL", f"sqlite:///{Path(directory) / 'executions.db'}"),
+            # A standing policy, because the run has to be authorized by the deployment
+            # and the actor's consent rather than by a policy in the request body.
+            ("ACTIONMESH_POLICY_FILE", standing_policy("message.send")),
         ):
             saved[name] = os.environ.get(name)
             os.environ[name] = value
@@ -599,7 +603,6 @@ class TestActorIsolationSurvivesTheRestart(unittest.TestCase):
                         "type": "message.send", "parameters": {"message": "hi"}}},
                     {"node_id": "end", "node_type": "end", "depends_on": ["a1"]},
                 ]},
-                "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
             },
         ).json()["execution_id"]
         self.addCleanup(self._close, apps)

@@ -14,7 +14,18 @@ LOCAL = ("127.0.0.1", 45123)  # the machine's own operator view
 class TestApi(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        from tests.support import install_policy_for_class
+        # A body may no longer carry the policy it is judged by; the deployment's
+        # standing policy is what authorizes an action, alongside the actor's consent.
+        install_policy_for_class(
+            cls, "message.send", "file.share", "payment.prepare", "payment.confirm",
+        )
         cls.client = TestClient(create_app(), client=LOCAL)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        from tests.support import restore_policy_for_class
+        restore_policy_for_class(cls)
 
     def test_health(self) -> None:
         response = self.client.get("/health")
@@ -59,7 +70,6 @@ class TestApi(unittest.TestCase):
                     ],
                 },
                 "actor": {"id": "user-1"},
-                "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -117,7 +127,6 @@ class TestApi(unittest.TestCase):
                     }},
                     {"node_id": "end", "node_type": "end", "depends_on": ["message"]},
                 ]},
-                "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -134,7 +143,6 @@ class TestApi(unittest.TestCase):
             json={
                 "actor": {"id": "high-risk-user"},
                 "allow_high_risk": True,
-                "policy": {"rules": [{"action": "file.share", "decision": "allow"}]},
                 "graph": {"nodes": [
                     {"node_id": "file", "action": {
                         "type": "file.share",
@@ -183,7 +191,6 @@ class TestApi(unittest.TestCase):
                         {"node_id": "end", "node_type": "end", "depends_on": ["a1"]},
                     ]
                 },
-                "policy": {"rules": [{"action": "payment.prepare", "decision": "allow"}]},
             },
         )
         self.assertEqual(parked.json()["state"], "waiting_permission")

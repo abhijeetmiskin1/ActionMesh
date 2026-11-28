@@ -33,6 +33,24 @@ class _Fixture(unittest.TestCase):
         ):
             self.addCleanup(os.environ.pop, name, None)
             os.environ.pop(name, None)
+        # The standing policy, not a body-supplied one, decides whether an action is
+        # allowed. These suites are about pairing and record scoping, so the allow-list
+        # is deliberately permissive here and the interesting question is who may ask.
+        # `ask`, because the subject of several tests here is the approval event a
+        # parked action emits; an `allow` would run the action and emit none.
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from tests.support import standing_policy
+        policy = Path(tempfile.mkdtemp(prefix="stream-policy-")) / "policy.json"
+        policy.write_text(json.dumps({
+            "rules": [{"action": "message.send", "decision": "ask"}],
+            "default_decision": "deny",
+        }), encoding="utf-8")
+        self.addCleanup(os.environ.pop, "ACTIONMESH_POLICY_FILE", None)
+        os.environ["ACTIONMESH_POLICY_FILE"] = str(policy)
+        del standing_policy
         self.identities = IdentityStore()
         self.devices = DeviceRegistry(identities=self.identities)
         self.app = create_app(identities=self.identities, devices=self.devices)
@@ -186,7 +204,6 @@ class TestApprovalEventCarriesNoAuthority(_Fixture):
                         {"node_id": "end", "node_type": "end", "depends_on": ["n1"]},
                     ]
                 },
-                "policy": {"rules": [{"action": "message.send", "decision": "ask"}]},
             },
         )
         self.assertEqual(response.status_code, 200, response.text)

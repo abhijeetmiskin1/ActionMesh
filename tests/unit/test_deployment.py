@@ -75,7 +75,15 @@ class TestDurableAcrossRestart(unittest.TestCase):
     def test_a_completed_execution_is_readable_after_the_process_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db = f"sqlite:///{Path(directory) / 'app.db'}"
-            with patch.dict("os.environ", {"ACTIONMESH_DATABASE_URL": db}, clear=True):
+            # A fresh environment needs a standing policy too: the action is authorized
+            # by that and the actor's consent, never by the request body.
+            from tests.support import standing_policy
+            policy = standing_policy("message.send")
+            with patch.dict(
+                "os.environ",
+                {"ACTIONMESH_DATABASE_URL": db, "ACTIONMESH_POLICY_FILE": policy},
+                clear=True,
+            ):
                 first = create_app()
                 client = TestClient(first, client=LOCAL)
                 client.post(
@@ -98,7 +106,6 @@ class TestDurableAcrossRestart(unittest.TestCase):
                                 {"node_id": "end", "node_type": "end", "depends_on": ["m"]},
                             ]
                         },
-                        "policy": {"rules": [{"action": "message.send", "decision": "allow"}]},
                     },
                 )
                 execution_id = response.json()["execution_id"]

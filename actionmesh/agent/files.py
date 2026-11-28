@@ -450,13 +450,33 @@ class FilesEngine:
                 FailureKind.INVALID_INPUT,
             )
         resolved = _resolve(self.workspace, path)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
         if expected_sha256:
             # Truncating first would destroy the very bytes being compared, so the
             # precondition is checked on a read descriptor before any write flag is used.
             self._require_current(resolved, expected_sha256)
             flags = os.O_WRONLY | os.O_TRUNC
-        fd = _open_fd(self.workspace, resolved, flags)
+        else:
+            # A create makes a file that was not there. Truncating an existing one would
+            # silently destroy content this operation never mentioned — and a preview of
+            # the same plan refuses exactly this ("create destination already exists"),
+            # so the capability and the preview now agree. Replacing a file is an edit,
+            # and undo restores by naming the content it expects to find.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        try:
+            fd = _open_fd(self.workspace, resolved, flags)
+        except FileExistsError as exc:
+            # O_EXCL refused: the path already holds something. A typed refusal, so the
+            # executor reports a conflict rather than an internal error, and the existing
+            # content is untouched.
+            raise ProviderError(
+                f"{path!r} already exists; this capability creates new files and does "
+                "not overwrite existing content",
+                FailureKind.INVALID_INPUT,
+            ) from exc
+        except OSError as exc:
+            raise ProviderError(
+                f"cannot create {path!r}: {exc}", FailureKind.PROVIDER
+            ) from exc
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(body)

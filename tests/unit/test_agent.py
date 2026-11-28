@@ -498,7 +498,6 @@ class TestAgentInTheService(unittest.TestCase):
             json={
                 "graph": self.GRAPH,
                 "actor": {"id": "abhi"},
-                "policy": {"rules": [{"action": "device.file.read", "decision": "allow"}]},
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -544,7 +543,6 @@ class TestAgentInTheService(unittest.TestCase):
             json={
                 "graph": self.GRAPH,
                 "actor": {"id": "abhi"},
-                "policy": {"rules": [{"action": "device.file.read", "decision": "allow"}]},
             },
         )
         # Registered, and still denied: no consent was recorded for file.read.

@@ -296,7 +296,15 @@ def _context(
 
     if "grants" in payload:
         raise ValueError("permission grants are server-side; use /consents")
-    policy = policy if policy is not None else _policy(payload.get("policy"))
+    if "policy" in payload:
+        # A request body may not supply the rules it will be judged by. `_policy` used
+        # to accept one, and a route that built its graph and then wrote matching
+        # `allow` rules for it was therefore authorizing itself — the capability ran
+        # whether or not the actor held the consent it needs, while an ordinary
+        # `/execute` of the same capability was denied. Every consequential route now
+        # passes the deployment's standing policy explicitly.
+        raise ValueError("permission policy is server-side; use ACTIONMESH_POLICY_FILE")
+    policy = policy if policy is not None else _policy(None)
     if credential is not None:
         # A paired device's principal comes from its credential, not from the body.
         # Letting the request name its own actor would make "who asked for this"
@@ -2215,11 +2223,15 @@ def create_app(
         )
         try:
             graph = _validated_graph(payload.get("graph"))
+            # The deployment's standing policy, never one this body supplied. A caller
+            # that writes its own `allow` rules is authorizing itself; the grants the
+            # actor holds are what authorize an action, and the policy decides how.
             context = _context(
                 payload,
                 app.state.consent_store,
                 credential=getattr(request.state, "credential", None),
                 credentials=app.state.credentials,
+                policy=app.state.standing_policy,
             )
             result = await engine.execute(graph, context)
         except (GraphError, TypeError, ValueError, KeyError) as exc:
@@ -3723,13 +3735,16 @@ def create_app(
         session = _voiceos_load(session_id, _record_scope(request))
         if session_id in active_voice_runs:
             raise HTTPException(status_code=409, detail="this task is already running")
-        if session.run_policy is not None:
-            payload = {**payload, "policy": session.run_policy}
+        # The deployment's standing policy. `run_policy` used to let a session carry a
+        # policy from the request that created it, which is the same self-authorization
+        # `/execute` no longer accepts: a caller that names its own rules is asking to be
+        # judged by them.
         context = _context(
             payload,
             app.state.consent_store,
             credential=credential,
             credentials=app.state.credentials,
+            policy=app.state.standing_policy,
         )
         store: VoiceOsStore = _voiceos_store()
         active_voice_runs.add(session_id)
@@ -3737,8 +3752,6 @@ def create_app(
             # Write the name of each execution to the step *before* awaiting it. If this
             # request dies mid-step, the session on disk still points at the run, and the
             # next reader can ask the durable record what became of it instead of guessing.
-            if session.run_policy is None and isinstance(payload.get("policy"), dict):
-                session.run_policy = context.policy.model_dump()
             session.automatic = payload.get("stop_on_unverified") is True
             outcome = await app.state.voiceos_orchestrator.advance(
                 session, context, checkpoint=store.save_session,
@@ -5816,12 +5829,16 @@ def create_app(
             },
         })
         graph = graph_from_actions([action], intent="Preview proposed workspace file operations")
+        # The deployment's standing policy, not one written from this request's own
+        # graph. A route that supplies its own allow rules authorizes itself: the
+        # capability would run whether or not the actor holds the consent it needs.
+        # `_context` still refuses a caller-supplied policy, so this is the only
+        # policy this preview can run under.
         context = _context(
-            {"actor": payload.get("actor"), "policy": {"rules": [
-                {"action": "device.files.preview_plan", "decision": "allow"},
-            ]}}, app.state.consent_store,
+            {"actor": payload.get("actor")}, app.state.consent_store,
             credential=getattr(request.state, "credential", None),
             credentials=app.state.credentials,
+            policy=app.state.standing_policy,
         )
         result = await engine.execute(graph, context)
         body = result.to_dict()
@@ -5967,22 +5984,16 @@ def create_app(
             "compensatable": sum(1 for item in planned if item["reversible"]),
             "irreversible": irreversible_applies(planned),
         }
-        # Every capability the graph will run, including the undos. A compensation node whose
-# action the policy does not name is denied, which would refuse the whole apply because
-# of a rollback that only runs on failure.
-        undo_types = sorted({
-            str(node.action.type)
-            for node in graph.nodes
-            if node.compensation is not None and node.action is not None
-        })
+        # The deployment's standing policy. Compensation is authorized by the same
+        # policy as the forward operations and by the actor's consents — never by the
+        # graph builder labelling a node "compensation". A route that wrote its own
+        # rules here would let an undo reach a capability the actor holds no grant for,
+        # and would let a HIGH-risk apply run with no file.write consent at all.
         context = _context(
-            {"actor": payload.get("actor"), "policy": {"rules": [
-                {"action": item["apply"], "decision": "allow"} for item in planned
-            ] + [
-                {"action": action_type, "decision": "allow"} for action_type in undo_types
-            ]}}, app.state.consent_store,
+            {"actor": payload.get("actor")}, app.state.consent_store,
             credential=getattr(request.state, "credential", None),
             credentials=app.state.credentials,
+            policy=app.state.standing_policy,
         )
         result = await engine.execute(graph, context)
         record.apply_execution_id = result.execution_id
