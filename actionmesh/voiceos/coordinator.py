@@ -137,6 +137,9 @@ class Coordinator:
         lease_seconds: float = LEASE_SECONDS,
         clock: Callable[[], float] | None = None,
         interval_s: float = DEFAULT_INTERVAL_S,
+        recovery: Any = None,
+        known: Any = None,
+        resolve_target: Any = None,
     ) -> None:
         self.store = store
         self.observer = observer
@@ -144,6 +147,14 @@ class Coordinator:
         self.lease_seconds = lease_seconds
         self.clock = clock or time.time
         self.interval_s = interval_s
+        #: The recovery runner, when this deployment can repair. Absent means a
+        #: violation is observed and escalated according to policy but never acted on,
+        #: which is the correct behaviour for a deployment with no repair adapters.
+        self.recovery = recovery
+        #: What this deployment registers, and how to turn a mission's resource into
+        #: capability arguments. Both are needed only when proposing a repair.
+        self.known = known if callable(known) else (lambda _name: False)
+        self.resolve_target = resolve_target
 
     # -- one cycle ---------------------------------------------------------
     def cycle(self, *, limit: int = 25) -> CycleResult:
@@ -243,13 +254,66 @@ class Coordinator:
         if mission.repairs_remaining <= 0:
             self._escalate(mission, "the repair budget is spent", next_at, result)
             return
+        # A repairable deployment proposes an eligible action through the recovery
+        # runner, which asks policy, re-observes, reserves and dispatches through the
+        # existing executor. Without a runner (a deployment with no repair adapters)
+        # there is nothing to dispatch, so the mission keeps observing rather than
+        # pretending a repair is pending.
+        if self.recovery is not None:
+            self._attempt_recovery(mission, next_at, result)
+            return
         if mission.recovery is RecoveryPolicy.APPROVAL_REQUIRED:
             self._wait_for_approval(mission, next_at, result)
             return
-        # PREAUTHORIZED_BOUNDED_REPAIR: the attempt is reserved atomically by whoever
-        # owns the repair path, not here. The coordinator records that the mission is
-        # still active and does not execute anything itself.
         self._settle(mission, Lifecycle.ACTIVE, next_at, result)
+
+    def _attempt_recovery(self, mission: Mission, next_at: float,
+                          result: CycleResult) -> None:
+        """Propose and, when policy permits, dispatch one bounded repair.
+
+        The proposal comes from the recovery module's capability table, so a repair is
+        only ever something this deployment registers. The runner does the ordering —
+        policy, fresh observation, atomic reservation, dispatch, fresh verification —
+        and this method only records what it concluded.
+
+        An attempt that does not recover leaves the mission active with an accurate
+        reason. It does not retry: the next cycle observes again, and a further repair
+        waits for the mission's own policy and budget.
+        """
+        from actionmesh.voiceos.recovery import propose
+
+        fault = str(getattr(self, "_last_fault", "") or "")
+        proposal = propose(
+            mission,
+            fault=fault,
+            evidence=mission.evidence[-3:],
+            known=self._known_capability(),
+            resolve_target=self._resolve_target(),
+        )
+        if proposal is None:
+            self._escalate(
+                mission,
+                "no registered capability can repair this condition, so it was not attempted",
+                next_at,
+                result,
+            )
+            return
+        attempt = self.recovery.attempt_now(mission, proposal)
+        mission.reason = attempt.detail or mission.reason
+        if attempt.state.value == "interrupted":
+            # The dispatch may have happened. Leaving the mission active would let the
+            # next cycle repair again over an effect nobody established.
+            self._escalate(mission, f"a repair was interrupted: {attempt.detail}",
+                           next_at, result)
+            return
+        self._settle(mission, Lifecycle.ACTIVE, next_at, result)
+
+    def _known_capability(self) -> Any:
+        """Whether a capability is registered, as the recovery module asks it."""
+        return self.known
+
+    def _resolve_target(self) -> Any:
+        return self.resolve_target
 
     def _settle(self, mission: Mission, to: Lifecycle, next_at: float,
                 result: CycleResult) -> None:

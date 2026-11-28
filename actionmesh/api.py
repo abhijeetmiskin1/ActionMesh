@@ -121,6 +121,8 @@ from actionmesh.voiceos.mission_store import MissionStore
 from actionmesh.voiceos.models import Conversation
 from actionmesh.voiceos.project_goals import ProjectGoalStore
 from actionmesh.voiceos.reasoning import describe_session
+from actionmesh.voiceos.recovery import RecoveryRunner
+from actionmesh.voiceos.recovery_adapters import ContinuumExecutor, PolicyAuthorizer
 from actionmesh.voiceos.runtime_observer import RuntimeObserver
 from actionmesh.voiceos.targeting import TargetChoice, default_target
 from actionmesh.voiceos.targeting import current as targeting_current
@@ -645,13 +647,14 @@ def create_app(
         registry = ActionRegistry.with_seeds()
         # Durable execution records only when the config names a file; development
         # keeps the in-memory ledger and pays nothing for it.
+        policy_engine = PolicyEngine()
         store = (
             SQLiteStore(app_config.execution_db_path)
             if app_config.execution_db_path
             else None
         )
         engine = ExecutionEngine(
-            registry, PolicyEngine(), default_mock_providers(), store=store
+            registry, policy_engine, default_mock_providers(), store=store
         )
         # This app opened it, so this app is the one that has to close it: the durable
         # store is handed to the lifespan, same as the audit backend above. An injected
@@ -3094,12 +3097,45 @@ def create_app(
             resolve=_resolve_mission_resource(app.state),
             device_id=_voiceos_local_device_id(),
         )
-        app.state.mission_coordinator = Coordinator(
+        # The repair adapters. Authorization asks the policy engine as the actor the
+        # plain GoalContract monitor uses; dispatch is the same continuum runner every
+        # other action goes through, so a recovery cannot do anything an ordinary
+        # action could not.
+        authorizer = PolicyAuthorizer(
+            engine=policy_engine,
+            registry=engine.registry,
+            consent_store=app.state.consent_store,
+            actor_id="voiceos-local",
+        )
+        executor = ContinuumExecutor(continuum=app.state.continuum,
+                                     device_id=_voiceos_local_device_id())
+        resolver = _resolve_mission_resource(app.state)
+
+        def target_for(mission: Any) -> dict[str, Any] | None:
+            contract = str(mission.success_conditions[0].get("kind")
+                           if mission.success_conditions else "")
+            resource = mission.resources[0] if mission.resources else ""
+            parameters, _expected = resolver(mission, contract, resource)
+            return parameters
+
+        recovery_runner = RecoveryRunner(
+            store=app.state.mission_store,
+            observer=observer.observe,
+            execute=executor,
+            authorize=authorizer,
+            clock=time.time,
+        )
+        coordinator = Coordinator(
             app.state.mission_store,
             observer=observer.observe,
             holder=f"coordinator-{os.getpid()}",
+            recovery=recovery_runner,
+            known=engine.registry.has,
+            resolve_target=target_for,
         )
+        app.state.mission_coordinator = coordinator
         app.state.mission_observer = observer
+        app.state.mission_recovery = recovery_runner
 
     laptop_provider = next(
         (item for item in getattr(engine, "providers", ()) if isinstance(item, LaptopProvider)), None,

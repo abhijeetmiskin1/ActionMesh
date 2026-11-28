@@ -85,6 +85,10 @@ class RecoveryState(StrEnum):
 _RECOVERY_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "http_service": ("device.service.restart", "device.server.start"),
     "managed_process": ("device.server.start",),
+    # A native app that is expected to be running is repaired by launching it. The
+    # capability is registered only when the operator enabled native apps, which is
+    # why the table is consulted alongside the registry rather than assumed present.
+    "app_running": ("device.app.launch_native",),
 }
 
 
@@ -283,6 +287,11 @@ class RecoveryRunner:
             record.state = RecoveryState.ESCALATED
             record.detail = "no repair attempt remained"
             return record
+        # `reserve_repair` increments the *stored* mission inside its transaction. This
+        # object is a separate copy, so without this line the caller's later save would
+        # write the pre-increment count back and silently refund the attempt — a broken
+        # service could then be repaired forever.
+        mission.repairs += 1
 
         record.state = RecoveryState.RESERVED
         record.updated_at = now
@@ -318,6 +327,19 @@ class RecoveryRunner:
         record.updated_at = self.clock()
         _reflect(mission, record, now=self.clock())
         return record
+
+
+    def attempt_now(self, mission: Mission, proposal: Proposal) -> RecoveryAttempt:
+        """Run one attempt from a synchronous caller (the coordinator's cycle).
+
+        The cycle runs in a worker thread, so there is no event loop here to nest
+        inside; ``asyncio.run`` is correct. Kept as its own method rather than making
+        ``attempt`` synchronous, because a caller already on the loop — an API route —
+        can await the async one directly.
+        """
+        import asyncio
+
+        return asyncio.run(self.attempt(mission, proposal))
 
 
 async def _observe(observer: Observer, mission: Mission) -> ObservationResult:

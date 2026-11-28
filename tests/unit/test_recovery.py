@@ -193,3 +193,31 @@ class TestProposalNeedsARegisteredCapability(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTheAttemptIsNotSilentlyRefunded(Case):
+    """Found live: the store's count rose and the mission object's did not.
+
+    The reservation increments the stored mission; the caller holds a separate copy.
+    Saving that copy back wrote the pre-increment count and refunded the attempt, so a
+    service that never comes back could be repaired forever.
+    """
+
+    def test_a_spent_attempt_is_visible_on_the_callers_mission(self) -> None:
+        import asyncio
+        runner = self.runner([Verdict.VIOLATED, Verdict.MET])
+        asyncio.run(runner.attempt(self.mission, self.proposal()))
+        self.assertEqual(self.mission.repairs, 1, "the caller's copy knows it was spent")
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertEqual(loaded[0].repairs, 1)
+
+    def test_writing_the_mission_back_does_not_refund_it(self) -> None:
+        import asyncio
+        runner = self.runner([Verdict.VIOLATED, Verdict.VIOLATED])
+        asyncio.run(runner.attempt(self.mission, self.proposal()))
+        # The coordinator saves the mission after an attempt; that save must keep the count.
+        self.store.save_mission(self.mission, next_observation_at=2000.0)
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertEqual(loaded[0].repairs, 1)
