@@ -255,6 +255,12 @@ class TaskSession:
     #: for a session built by a path that never compiled a goal (a template, a
     #: continuation), which is honest: those sessions have steps but no stated goal.
     goal: GoalBinding | None = None
+    #: IC-4 — how many times this session's remaining plan has actually been revised
+    #: in response to an observation, and why. Both persist so the bound survives a
+    #: restart and a reader can see the plan was adjusted rather than wonder why a
+    #: step was skipped.
+    replans_spent: int = 0
+    replan_notes: list[str] = field(default_factory=list)
 
     def touch(self) -> None:
         self.updated_at = _now()
@@ -295,6 +301,10 @@ class TaskSession:
             # a client reading the session sees what it was for. `None` when the
             # session has no compiled goal.
             "goal": self.goal.as_dict() if self.goal is not None else None,
+            # How much of the bounded replanning allowance was spent, and on what.
+            # Present even when zero so a client can show the bound rather than infer it.
+            "replans_spent": self.replans_spent,
+            "replan_notes": list(self.replan_notes),
         }
 
     def to_storage(self) -> dict[str, Any]:
@@ -327,6 +337,8 @@ class TaskSession:
             updated_at=str(raw.get("updated_at") or _now()),
             steps=[TaskStep.from_dict(item) for item in raw.get("steps") or []],
             goal=GoalBinding.from_dict(goal_raw) if isinstance(goal_raw, dict) else None,
+            replans_spent=int(raw.get("replans_spent") or 0),
+            replan_notes=[str(item) for item in raw.get("replan_notes") or []],
         )
 
 

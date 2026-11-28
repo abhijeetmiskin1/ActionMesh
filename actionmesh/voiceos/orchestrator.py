@@ -27,6 +27,8 @@ from actionmesh.core.permissions.context import PolicyContext
 from actionmesh.protocol.models import ActionState, ExecutionRecord
 from actionmesh.voiceos.models import TaskSession, TaskStep
 from actionmesh.voiceos.reasoning import observed_references
+from actionmesh.voiceos.replanning import MAX_REPLANS, replan_after
+from actionmesh.voiceos.replanning import apply as apply_replan
 
 #: States an execution can leave. Anything else means "still happening".
 TERMINAL_STATES = frozenset(
@@ -161,6 +163,15 @@ class Orchestrator:
                 session.status = "awaiting_approval" if step.state == "awaiting_approval" else "running"
                 session.summary = self._summary(session)
                 return {"session": session, "references": references}
+            # IC-4 — the step just settled, and its *observation* (not the plan) may
+            # have made the remaining steps wrong. This is the only place the plan is
+            # revised, it is bounded by the session's allowance, and it can only drop
+            # steps: a replanned step would still go through the full pipeline.
+            replanned = replan_after(
+                session, step, budget_remaining=MAX_REPLANS - session.replans_spent
+            )
+            if replanned.changed:
+                apply_replan(session, replanned)
         session.status = "completed"
         session.summary = self._summary(session)
         return {"session": session, "references": references}
