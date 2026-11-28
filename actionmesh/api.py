@@ -2349,6 +2349,71 @@ def create_app(
             )
         return out
 
+    @app.get("/voiceos/runtime")
+    def voiceos_runtime(request: Request) -> dict[str, Any]:
+        """What the persistent-mission runtime is actually doing, right now.
+
+        Four separate readiness facts, because they fail independently: the HTTP
+        service can answer while the store is unopenable, the store can open while no
+        observer capability is registered, and both can work with no model configured.
+        Collapsing them into one "ready" flag would hide the failure a person is looking
+        at. Nothing here is a metric this process did not measure.
+        """
+        store = getattr(app.state, "mission_store", None)
+        coordinator = getattr(app.state, "mission_coordinator", None)
+        observer = getattr(app.state, "mission_observer", None)
+        registry = engine.registry
+        observations = [
+            name for name in ("device.app.status_native", "device.server.status",
+                              "device.files.info", "device.files.hash")
+            if registry.has(name)
+        ]
+        due = 0
+        active = 0
+        pending = 0
+        if store is not None:
+            try:
+                active = len(store.list_missions(limit=200, include_terminal=False))
+                due = len(store.due_missions(now=time.time(), limit=200))
+                pending = sum(
+                    1 for mission in store.list_missions(limit=200, include_terminal=False)
+                    if mission.state.value == "waiting_approval"
+                )
+            except Exception:
+                # A store that cannot answer is reported as unknown, not as zero.
+                active = due = pending = -1
+        return {
+            "backend": "ready",
+            "storage": {
+                "ready": store is not None,
+                "error": getattr(app.state, "mission_store_error", ""),
+                "schema": store.schema_version() if store is not None else None,
+            },
+            "observation": {
+                # Observing needs a store to schedule against and a capability to run.
+                "ready": store is not None and observer is not None and bool(observations),
+                "capabilities": observations,
+            },
+            "recovery": {
+                # Recovery needs dispatch adapters and at least one repair capability.
+                "ready": getattr(app.state, "mission_recovery", None) is not None,
+                "dispatches": getattr(app.state, "mission_recovery", None) is not None,
+            },
+            "model_assistance": {
+                # Deliberately separate: the deterministic runtime never depends on it.
+                "available": getattr(app.state, "voiceos_provider", None) is not None,
+            },
+            "coordinator": {
+                "constructed": coordinator is not None,
+                "worker": getattr(coordinator, "holder", "") if coordinator else "",
+                "last_cycle_at": getattr(app.state, "mission_last_cycle_at", None),
+                "last_cycle": getattr(app.state, "mission_last_cycle", None),
+                "last_error": getattr(app.state, "mission_coordinator_error", ""),
+                "interval_s": getattr(app.state, "mission_interval_s", None),
+            },
+            "missions": {"active": active, "due": due, "pending_approval": pending},
+        }
+
     @app.post("/voiceos/messages")
     async def voiceos_message(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
         """One conversational turn. It understands and proposes; it never runs."""
