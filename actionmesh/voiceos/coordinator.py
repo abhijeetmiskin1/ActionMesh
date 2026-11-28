@@ -278,6 +278,14 @@ class Coordinator:
         if mission.repairs_remaining <= 0:
             self._escalate(mission, "the repair budget is spent", next_at, result)
             return
+        # A repair already parked for approval is *this* mission's open decision. The
+        # next cycle still observes a violation — nothing has been repaired yet, by
+        # design — and proposing again would spend a second attempt on the same
+        # problem and put two approvals in front of a person for one fault. Found live:
+        # a managed-service mission burned its whole budget before anyone approved.
+        if self._awaiting_decision(mission):
+            self._settle(mission, Lifecycle.WAITING_APPROVAL, next_at, result)
+            return
         # A repairable deployment proposes an eligible action through the recovery
         # runner, which asks policy, re-observes, reserves and dispatches through the
         # existing executor. Without a runner (a deployment with no repair adapters)
@@ -344,6 +352,16 @@ class Coordinator:
 
     def _resolve_target(self) -> Any:
         return self.resolve_target
+
+    def _awaiting_decision(self, mission: Mission) -> bool:
+        """Whether this mission already has a repair parked for a person's answer."""
+        getter = getattr(self.store, "pending_actions_for", None)
+        if not callable(getter):
+            return False
+        try:
+            return bool(getter(mission.mission_id))
+        except Exception:
+            return False
 
     def _still_starting(self, mission: Mission, now: float) -> bool:
         """Whether a recent repair's start-up grace has not expired yet."""

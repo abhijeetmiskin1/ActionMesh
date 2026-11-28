@@ -283,5 +283,71 @@ class TestCancellationDuringRecovery(unittest.TestCase):
         self.assertEqual(dispatches, [], "a cancelled mission must not dispatch a repair")
 
 
+class TestAParkedRepairIsNotReproposed(unittest.TestCase):
+    """One fault, one pending approval — not one per cycle.
+
+    Found live in the restart acceptance: a managed-service mission observed a violation,
+    parked a repair for approval, and then burned its whole budget on the next cycles
+    because nothing was repaired yet (by design — it was waiting). The first approval
+    then arrived to find "the repair budget is spent".
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="parked-once-")
+        self.store = MissionStore(str(Path(self.dir, "m.db")))
+        self.starts: list[str] = []
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def _coordinator(self) -> Coordinator:
+        def observer(mission):
+            # Always violated: nothing has been repaired, because a repair is parked.
+            return ObservationResult(Verdict.VIOLATED)
+
+        class Decision:
+            allowed, reason = True, ""
+
+        async def execute(mission, proposal):
+            self.starts.append(mission.mission_id)
+            return type("R", (), {"execution_id": "e"})()
+
+        runner = RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(), clock=lambda: 1000.0,
+        )
+        return Coordinator(
+            self.store, observer=observer, holder="worker-a", recovery=runner,
+            known=lambda name: True,
+            resolve_target=lambda mission, action_type="": {"name": "api"},
+            checks=lambda action_type, params: None,
+            clock=lambda: 1000.0,
+        )
+
+    def test_a_second_cycle_does_not_spend_another_attempt(self) -> None:
+        mission = Mission(
+            mission_id="m1", objective="keep api up", state=Lifecycle.ACTIVE,
+            recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=2,
+            resources=("svc-api",), device_id="laptop-1",
+            success_conditions=({"kind": "http_service"},),
+        )
+        self.store.save_mission(mission, next_observation_at=0.0)
+        # The first cycle would reserve and dispatch; simulate its parked outcome by
+        # recording a pending action the way the recovery runner does.
+        self.store.link_action("act_1", "m1", "digest", now=1000.0,
+                               action_type="device.server.start", parameters={"name": "api"})
+        coordinator = self._coordinator()
+        # Make the mission due again for the second observation.
+        current = self.store.get_mission("m1")
+        assert current is not None
+        self.store.save_mission(current[0], next_observation_at=0.0)
+        result = coordinator.cycle()
+        self.assertEqual(self.starts, [], "a parked repair must not be dispatched again")
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertEqual(loaded[0].repairs, 0, "no attempt is reserved while one is parked")
+        self.assertIn("m1", result.observed)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -313,7 +313,7 @@ def scenario(kill_when: str) -> None:
                   f"repairs={body.get('mission', {}).get('repairs')} attempts={len(attempts)}")
 
         # The receipt over whatever happened is checkable, or says why not.
-        status, receipts = req(api_port, "/voiceos/missions/" + mission_id + "/receipts")
+        status, receipts = req("GET", api_port, "/voiceos/missions/" + mission_id + "/receipts")
         check(f"[{kill_when}] receipts endpoint answers", status == 200, str(status))
         if status == 200:
             issued = receipts.get("receipts") or []
