@@ -257,3 +257,40 @@ class TestRestartAcrossProcesses(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestARefusedDecisionStaysClosed(unittest.TestCase):
+    """Found by review: refusing a resume un-claimed the approval *and* dropped the
+    parked run.
+
+    The two halves disagreed — the approval was put back to `pending` while the
+    execution it named was gone, so the action advertised an approval that could no
+    longer happen. A decision that was attempted and refused is now recorded as
+    refused, and no later approval of the same action can claim it again.
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="refused-")
+        self.store = MissionStore(str(Path(self.dir, "m.db")))
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def test_a_refused_decision_cannot_be_claimed_again(self) -> None:
+        self.store.link_action("act_1", "m1", "digest", now=1.0)
+        self.assertTrue(self.store.claim_action_decision(
+            "act_1", decision="approved", now=2.0)[0])
+        self.store.refuse_action_decision("act_1", now=3.0)
+        allowed, why = self.store.claim_action_decision(
+            "act_1", decision="approved", now=4.0)
+        self.assertFalse(allowed, why)
+        binding = self.store.action_binding("act_1")
+        assert binding is not None
+        self.assertEqual(binding["state"], "refused")
+
+    def test_a_refused_action_is_no_longer_pending_and_offers_nothing(self) -> None:
+        self.store.link_action("act_1", "m1", "digest", now=1.0)
+        self.store.claim_action_decision("act_1", decision="approved", now=2.0)
+        self.store.refuse_action_decision("act_1", now=3.0)
+        self.assertEqual(self.store.pending_actions_for("m1"), [],
+                         "a refused action must not keep advertising itself")

@@ -2529,12 +2529,16 @@ def create_app(
                 except Exception:
                     refusal = "the repair could not be revalidated, so it was not resumed"
                 if refusal:
-                    # The decision was real but the mission refused it: put the binding
-                    # back so a person may still reject it, and drop the parked run so
-                    # it stops advertising an approval that can never happen.
+                    # The decision was claimed but the repair may not run. The two halves
+                    # must agree: un-claiming the decision while dropping the parked run
+                    # would release the approval and leave nothing to resume, and keeping
+                    # both would leave a run advertising an approval that can never
+                    # happen. The parked run goes, so the binding stays closed as
+                    # `refused` — a decision was attempted and refused, and no later
+                    # approval of the same action may resurrect it.
                     if bound and store is not None:
                         with contextlib.suppress(Exception):
-                            store.release_action_decision(action_id, now=time.time())
+                            store.refuse_action_decision(action_id, now=time.time())
                     engine.forget_pending(execution_id)
                     raise HTTPException(status_code=409, detail=refusal)
             resumed = await engine.resume(execution_id)

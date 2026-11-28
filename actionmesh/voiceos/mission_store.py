@@ -652,6 +652,23 @@ class MissionStore:
         return True, ""
 
     @guarded
+    def refuse_action_decision(self, action_id: str, *, now: float) -> None:
+        """Close a claimed action that may not run, keeping it closed.
+
+        The parked execution is dropped at the same time, so the approval cannot be
+        re-offered. Leaving the binding `pending` would advertise an approval whose
+        execution no longer exists; putting it back to `pending` while something did
+        exist would let a later approval try again against state that already refused.
+        A decision was attempted and refused, and that is what the row now says.
+        """
+        self.connection.execute(
+            "UPDATE mission_actions SET state = 'refused', decided_at = ? "
+            "WHERE action_id = ? AND state IN ('pending', 'approved', 'rejected')",
+            (now, action_id),
+        )
+        self.connection.commit()
+
+    @guarded
     def release_action_decision(self, action_id: str, *, now: float) -> None:
         """Put a decided action back, when the resume it authorised did not happen.
 
