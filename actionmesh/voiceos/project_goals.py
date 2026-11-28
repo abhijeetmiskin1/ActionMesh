@@ -19,6 +19,11 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _edge_key(ref: dict[str, Any]) -> str:
+    """The ``kind:identity`` key a resource reference is addressed by."""
+    return f"{ref.get('kind') or ''}:{ref.get('identity') or ''}"
+
+
 class ProjectGoalStore:
     """SQLite persistence with additive, backup-first schema installation."""
 
@@ -40,7 +45,7 @@ class ProjectGoalStore:
                 "SELECT version FROM project_goal_schema WHERE singleton=1"
             ).fetchone()
             schema_version = int(version_row[0]) if version_row else 0
-            if schema_version > 11:
+            if schema_version > 12:
                 raise sqlite3.DatabaseError("project goal schema is newer than this ActionMesh build")
         if schema_version < 8 and self._database_preexisted:
             backup = Path(f"{self.path}.pre-v6-2-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.bak")
@@ -222,9 +227,33 @@ class ProjectGoalStore:
                 self.db.execute("ALTER TABLE project_tasks ADD COLUMN expected_sha256 TEXT NOT NULL DEFAULT ''")
             if "service_id" not in task_columns:
                 self.db.execute("ALTER TABLE project_tasks ADD COLUMN service_id TEXT NOT NULL DEFAULT ''")
+            # A service may declare which other services it needs. Only a declaration
+            # counts: a dependency inferred from a shared port or a similar name is a
+            # guess, and refusing a repair on a guess is its own kind of wrong.
+            service_columns = {
+                str(row[1]) for row in self.db.execute("PRAGMA table_info(managed_services)").fetchall()
+            }
+            if "depends_on_json" not in service_columns:
+                self.db.execute(
+                    "ALTER TABLE managed_services ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'"
+                )
             self.db.execute("UPDATE project_goal_schema SET version=11 WHERE singleton=1")
             for task_row in self.db.execute("SELECT * FROM project_tasks").fetchall():
                 self._save_task_revision(self._task(task_row), actor_id="migration")
+            # Resource relationships the platform observed for itself. Its own table so a
+            # project's registry and its dependency graph can be read independently, and
+            # so the graph can outlive any one mission that cited it.
+            self.db.executescript(
+                "CREATE TABLE IF NOT EXISTS project_resource_edges ("
+                "edge_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, "
+                "target_key TEXT NOT NULL, kind TEXT NOT NULL, provenance TEXT NOT NULL, "
+                "scope TEXT NOT NULL DEFAULT '', stale INTEGER NOT NULL DEFAULT 0, "
+                "created_at REAL NOT NULL DEFAULT 0, verified_at REAL, "
+                "payload TEXT NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS project_resource_edges_source "
+                "ON project_resource_edges (source_key, stale);"
+            )
+            self.db.execute("UPDATE project_goal_schema SET version=12 WHERE singleton=1")
 
     @staticmethod
     def _project(row: sqlite3.Row) -> dict[str, Any]:
@@ -648,17 +677,19 @@ class ProjectGoalStore:
     def register_service(
         self, *, project_id: str, name: str, command: str, arguments: list[str],
         working_directory: str, port: int, health_path: str, expected_status: int,
-        owner_id: str, timeout_ms: int = 1500,
+        owner_id: str, timeout_ms: int = 1500, depends_on: list[str] | None = None,
     ) -> dict[str, Any]:
         service_id = uuid.uuid4().hex
         now = _now()
         with self.db:
             self.db.execute(
                 "INSERT INTO managed_services(service_id,project_id,name,command,arguments_json,"
-                "working_directory,port,health_path,expected_status,timeout_ms,owner_id,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "working_directory,port,health_path,expected_status,timeout_ms,owner_id,created_at,updated_at,"
+                "depends_on_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (service_id, project_id, name, command, json.dumps(arguments),
-                 working_directory, port, health_path, expected_status, timeout_ms, owner_id, now, now),
+                 working_directory, port, health_path, expected_status, timeout_ms, owner_id, now, now,
+                 json.dumps(sorted(set(depends_on or [])))),
             )
         return self.get_service(service_id)  # type: ignore[return-value]
 
@@ -668,8 +699,19 @@ class ProjectGoalStore:
         ).fetchone()
         if not row:
             return None
+        return self._service(row)
+
+    @staticmethod
+    def _service(row: sqlite3.Row) -> dict[str, Any]:
+        """A service row as a caller reads it, with its declared dependencies parsed."""
         data = dict(row)
         data["arguments"] = json.loads(data.pop("arguments_json"))
+        raw = data.pop("depends_on_json", "[]")
+        try:
+            declared = json.loads(raw) if raw else []
+        except ValueError:
+            declared = []
+        data["depends_on"] = [str(item) for item in declared] if isinstance(declared, list) else []
         return data
 
     def list_services(self, project_id: str) -> list[dict[str, Any]]:
@@ -677,12 +719,60 @@ class ProjectGoalStore:
             "SELECT * FROM managed_services WHERE project_id=? ORDER BY name COLLATE NOCASE",
             (project_id,),
         ).fetchall()
-        result = []
-        for row in rows:
-            data = dict(row)
-            data["arguments"] = json.loads(data.pop("arguments_json"))
-            result.append(data)
-        return result
+        return [self._service(row) for row in rows]
+
+    # -- resource graph -----------------------------------------------------
+    def save_resource_edges(self, edges: list[dict[str, Any]]) -> int:
+        """Persist resource relationships, replacing an edge whose content changed.
+
+        Edges are merged by id, not appended: re-observing the same relationship must not
+        grow the table, and an edge whose provenance improved (inferred → observed) is
+        the same edge with a better reason to believe it.
+        """
+        written = 0
+        with self.db:
+            for edge in edges:
+                source = edge.get("source") or {}
+                target = edge.get("target") or {}
+                if not source.get("identity") or not target.get("identity"):
+                    continue
+                self.db.execute(
+                    "INSERT INTO project_resource_edges (edge_id, source_key, target_key, "
+                    " kind, provenance, scope, stale, created_at, verified_at, payload) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(edge_id) DO UPDATE SET provenance=excluded.provenance, "
+                    " stale=excluded.stale, verified_at=excluded.verified_at, "
+                    " payload=excluded.payload",
+                    (
+                        str(edge.get("edge_id") or ""),
+                        _edge_key(source),
+                        _edge_key(target),
+                        str(edge.get("kind") or ""),
+                        str(edge.get("provenance") or "inferred"),
+                        str(target.get("scope") or source.get("scope") or ""),
+                        1 if edge.get("stale") else 0,
+                        float(edge.get("created_at") or 0.0),
+                        edge.get("verified_at"),
+                        json.dumps(edge, sort_keys=True, default=str),
+                    ),
+                )
+                written += 1
+        return written
+
+    def resource_edges(self, *, include_stale: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT payload FROM project_resource_edges"
+        if not include_stale:
+            sql += " WHERE stale = 0"
+        return [json.loads(row[0]) for row in self.db.execute(sql).fetchall()]
+
+    def edges_from(self, source_key: str, kind: str = "") -> list[dict[str, Any]]:
+        sql = ("SELECT payload FROM project_resource_edges "
+               "WHERE source_key=? AND stale=0")
+        params: list[Any] = [source_key]
+        if kind:
+            sql += " AND kind=?"
+            params.append(kind)
+        return [json.loads(row[0]) for row in self.db.execute(sql, params).fetchall()]
 
     def record_service_event(
         self, service_id: str, *, event_type: str, detail: str, execution_id: str = "",

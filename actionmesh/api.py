@@ -595,6 +595,32 @@ def _mission_fields(payload: dict[str, Any], *, device_id: Callable[[], str]) ->
     }
 
 
+def _service_status_now(continuum: Any, device_id: str) -> dict[str, Any]:
+    """The process state of every managed server, read now through the real capability.
+
+    The coordinator's cycle runs in a worker thread, so there is no event loop here; the
+    observation is a real ``device.server.status`` execution run through the same
+    continuum path every other read uses, and only its verified observed fields are
+    returned. A run that fails or is not independently verified raises, which the caller
+    treats as "could not check" rather than as evidence.
+    """
+    import asyncio
+
+    from actionmesh.voiceos.continuum import GoalContract, GoalState
+
+    probe = GoalState(
+        contract=GoalContract(description="Read managed service state"),
+        device_id=device_id,
+    )
+    step = asyncio.run(continuum.run_action(probe, "device.server.status", {}))
+    if step.verified is not True:
+        raise RuntimeError("the service status read was not independently verified")
+    observed = step.observed or {}
+    if not isinstance(observed, dict):
+        raise RuntimeError("the service status read produced no observation")
+    return observed
+
+
 async def _reconcile_missions(app: FastAPI) -> None:
     """Say what can honestly be said about missions a previous process left behind.
 
@@ -3908,6 +3934,39 @@ def create_app(
             return parameters
 
         mission_readiness_s = float(getattr(app_config, "mission_readiness_s", 0.0) or 0.0)
+        def dependency_check(mission: Any) -> dict[str, Any] | None:
+            """A declared dependency of this mission's resource that is observed down.
+
+            Reads the live service status once, so the dependency's state is from the
+            same moment as the observation that found this one broken. A status read
+            that fails says nothing about the dependency and does not block a repair.
+            """
+            from actionmesh.voiceos.resourcegraph import (
+                blocking_dependency,
+                observed_service_states,
+                states_by_service_id,
+            )
+
+            resource = mission.resources[0] if mission.resources else ""
+            service = project_goal_store.get_service(resource)
+            if service is None and mission.project_id:
+                matches = [
+                    row for row in project_goal_store.list_services(mission.project_id)
+                    if str(row.get("name") or "") == resource
+                ]
+                service = matches[0] if len(matches) == 1 else None
+            if service is None or not service.get("depends_on"):
+                return None
+            try:
+                status = _service_status_now(app.state.continuum, _voiceos_local_device_id())
+            except Exception:
+                return None
+            siblings = project_goal_store.list_services(service["project_id"])
+            states = states_by_service_id(observed_service_states(status), siblings)
+            return blocking_dependency(
+                project_goal_store, service=service, observed_states=states,
+            )
+
         recovery_runner = RecoveryRunner(
             store=app.state.mission_store,
             observer=observer.observe,
@@ -3915,6 +3974,7 @@ def create_app(
             authorize=authorizer,
             clock=time.time,
             readiness_grace_s=mission_readiness_s,
+            dependency_check=dependency_check,
         )
         coordinator = Coordinator(
             app.state.mission_store,
@@ -3934,6 +3994,18 @@ def create_app(
         #: Kept so the approval route can re-authorise a repair against the actor's
         #: *current* grants, which the engine's stored context cannot see.
         app.state.mission_authorizer = authorizer
+        # Keep the resource graph current from the registrations this deployment already
+        # has, so "what depends on this service" has an answer built from records rather
+        # than guesses.
+        from actionmesh.voiceos.resourcegraph import population as populate_resources
+
+        def populate_graph() -> dict[str, Any]:
+            return populate_resources(
+                project_goal_store, now=time.time(),
+                device_id=_voiceos_local_device_id(),
+            )
+
+        coordinator.populate_graph = populate_graph
 
     laptop_provider = next(
         (item for item in getattr(engine, "providers", ()) if isinstance(item, LaptopProvider)), None,
@@ -4157,7 +4229,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="permission grants are server-side")
         allowed = {
             "name", "command", "arguments", "working_directory", "port", "health_path",
-            "expected_status", "timeout_ms",
+            "expected_status", "timeout_ms", "depends_on",
         }
         if set(payload) - allowed or not {"name", "command", "port"}.issubset(payload):
             raise HTTPException(status_code=422, detail="invalid managed service fields")
@@ -4188,6 +4260,19 @@ def create_app(
             raise HTTPException(status_code=422, detail="expected_status must be 100..599")
         if type(timeout_ms) is not int or not 100 <= timeout_ms <= 10000:
             raise HTTPException(status_code=422, detail="timeout_ms must be 100..10000")
+        depends_on = payload.get("depends_on", [])
+        if not isinstance(depends_on, list) or any(not isinstance(item, str) for item in depends_on):
+            raise HTTPException(status_code=422, detail="depends_on must be a list of service ids")
+        # Only services registered in this project are dependencies this registry can
+        # name. A dependency on anything else would be a relationship the graph could
+        # never resolve, and refusing it here keeps the graph honest.
+        if depends_on:
+            known = {row["service_id"] for row in project_goal_store.list_services(project_id)}
+            if any(item not in known for item in depends_on):
+                raise HTTPException(
+                    status_code=422,
+                    detail="depends_on names services not registered in this project",
+                )
         provider = next((p for p in getattr(app.state.engine, "providers", ()) if isinstance(p, LaptopProvider)), None)
         if provider is None or provider.command_policy is None:
             raise HTTPException(status_code=409, detail="the configured laptop command policy is unavailable")
@@ -4208,6 +4293,7 @@ def create_app(
                 project_id=project_id, name=name, command=command, arguments=args,
                 working_directory=working_relative, port=port, health_path=health_path,
                 expected_status=expected_status, timeout_ms=timeout_ms, owner_id="voiceos-local",
+                depends_on=list(depends_on),
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="service name already exists for this project") from exc

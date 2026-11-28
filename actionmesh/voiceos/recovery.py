@@ -317,6 +317,7 @@ class RecoveryRunner:
         clock: Any = time.time,
         readiness_grace_s: float = 0.0,
         readiness_poll_s: float = 0.5,
+        dependency_check: Any = None,
     ) -> None:
         self.store = store
         self.observer = observer
@@ -329,6 +330,25 @@ class RecoveryRunner:
         self.readiness_grace_s = max(0.0, float(readiness_grace_s))
         #: Between observations during the grace. Bounded so a mission never spins.
         self.readiness_poll_s = max(0.05, float(readiness_poll_s))
+        #: ``dependency_check(mission) -> dict | None``: something this resource needs
+        #: that is observed down, or ``None``. Injected because only the API layer holds
+        #: the project store and the latest service status, and a runner that read them
+        #: itself would be a second place that decides what a dependency is.
+        self.dependency_check = dependency_check
+
+    def _blocked_by_dependency(self, mission: Mission) -> dict[str, Any] | None:
+        """A declared dependency that is observed down, or ``None``.
+
+        Best-effort and fail-open *on inability to check*, fail-closed on evidence: a
+        check that raises says nothing about the dependency and does not block, while a
+        check that answers "this one is stopped" does.
+        """
+        if not callable(self.dependency_check):
+            return None
+        try:
+            return self.dependency_check(mission)
+        except Exception:
+            return None
 
     def _persist(self, record: RecoveryAttempt) -> None:
         """Write the attempt where a restart will find it. Never fatal to the attempt.
@@ -385,7 +405,20 @@ class RecoveryRunner:
             record.detail = getattr(decision, "reason", "authorization was refused")
             return record
 
-        # 2. A fresh look before dispatching. A service that recovered while the
+        # 2. Something this resource needs may be down too. Restarting it would not help,
+        # and the attempt would be spent for nothing, so it is not dispatched — but the
+        # observation that established the dependency is the reason, recorded on the
+        # attempt rather than left to be guessed at later.
+        blocked = self._blocked_by_dependency(mission)
+        if blocked is not None:
+            record.state = RecoveryState.ESCALATED
+            record.detail = (
+                f"{blocked.get('name') or blocked.get('service_id')!r} is a declared "
+                "dependency and is not running, so repairing this resource would not help"
+            )
+            return record
+
+        # 3. A fresh look before dispatching. A service that recovered while the
         # approval was pending must not be restarted.
         current = await _observe(self.observer, mission)
         if current.verdict is Verdict.MET:

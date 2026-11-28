@@ -174,6 +174,11 @@ class Coordinator:
         #: not be recorded. Both are read by the API so a mission's account is auditable.
         self.last_incident: str = ""
         self.last_incident_error: str = ""
+        #: ``populate_graph() -> dict``, when this deployment has a resource graph to
+        #: keep current. Absent means the cycle observes without one, which is correct
+        #: for a deployment that registers no services.
+        self.populate_graph: Any = None
+        self.last_population: dict[str, Any] = {}
 
     # -- one cycle ---------------------------------------------------------
     def cycle(self, *, limit: int = 25) -> CycleResult:
@@ -185,6 +190,10 @@ class Coordinator:
         """
         result = CycleResult()
         now = self.clock()
+        # Keep the resource graph current with what the registries already know. Cheap,
+        # idempotent, and done once per cycle rather than per mission so a hundred
+        # missions do not populate it a hundred times.
+        self._populate_graph()
         for mission, _due in self.store.due_missions(now=now, limit=limit):
             if mission.state.terminal:
                 result.skipped.append(mission.mission_id)
@@ -362,6 +371,20 @@ class Coordinator:
                            next_at, result)
             return
         self._settle(mission, Lifecycle.ACTIVE, next_at, result)
+
+    def _populate_graph(self) -> None:
+        """Refresh the resource graph from the project store's own registrations.
+
+        Failures are recorded, never raised: the graph is an aid to deciding what to look
+        at, and a cycle must observe regardless of whether it could be written.
+        """
+        populate = getattr(self, "populate_graph", None)
+        if not callable(populate):
+            return
+        try:
+            self.last_population = populate()
+        except Exception as exc:
+            self.last_population = {"error": f"{type(exc).__name__}: {exc}"}
 
     def _record_incident(self, mission: Mission, observation: ObservationResult) -> None:
         """Open or continue the incident this violation belongs to.
