@@ -129,7 +129,9 @@ def profile(workdir: str, workspace: str) -> dict[str, str]:
 
 def write_service(workspace: str, bind_port: int, *, delay_s: float = 0.0) -> str:
     """A disposable server that optionally takes its time binding."""
-    path = os.path.join(workspace, "svc.py")
+    project_dir = os.path.join(workspace, "proj")
+    os.makedirs(project_dir, exist_ok=True)
+    path = os.path.join(project_dir, "svc.py")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(
             "import sys, time\n"
@@ -192,10 +194,11 @@ def scenario(kill_when: str) -> None:
 
     backend = Backend(env, api_port)
     try:
-        # The workspace root *is* the project: a project path resolves inside it, so
-        # "." is the only form that is always valid regardless of how it was created.
+        # A project must be a subdirectory of the workspace root: `Workspace.resolve` refuses
+        # "." because it confines every path to be *strictly inside*. That is a property
+        # of the confinement, not something to work around.
         status, project = req("POST", api_port, "/api/v1/projects",
-                              {"name": "rs-live", "path": "."})
+                              {"name": "rs-live", "path": "proj"})
         check(f"[{kill_when}] project registered", status == 200, str(status))
         project_id = project.get("project_id", "")
         status, _service = req(
