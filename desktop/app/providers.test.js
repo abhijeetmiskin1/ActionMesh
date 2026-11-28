@@ -808,3 +808,39 @@ test('a short key is not scanned, because it would match ordinary text', async (
   );
   assert.equal(out.state, 'ok', 'a 3-char key is below the scanning threshold');
 });
+
+// -- usage propagation -------------------------------------------------------------
+//
+// Real per-mission accounting needs the provider's own count. Each dialect puts it
+// somewhere different, and a runtime that reports nothing must yield null so the
+// mission budget reads "unknown" rather than "nothing spent".
+
+test('usage is read from each provider dialect', async () => {
+  const cases = [
+    ['anthropic', { content: [{ type: 'tool_use', name: 'propose_plan', input: PLAN_ANSWER }],
+                    usage: { input_tokens: 120, output_tokens: 30 } }, 150],
+    ['openai', { choices: [{ message: { content: JSON.stringify(PLAN_ANSWER) } }],
+                 usage: { prompt_tokens: 100, completion_tokens: 25 } }, 125],
+    ['gemini', { candidates: [{ content: { parts: [{ text: JSON.stringify(PLAN_ANSWER) }] } }],
+                 usageMetadata: { totalTokenCount: 88 } }, 88],
+  ];
+  for (const [provider, body, expected] of cases) {
+    const out = await providers.generate(
+      { provider, model: 'm', apiKey: KEY, baseUrl: 'http://127.0.0.1:1/v1' },
+      PLAN_REQUEST,
+      { request: fakeRequest(ok(JSON.stringify(body))) },
+    );
+    assert.equal(out.state, 'ok', provider);
+    assert.equal(out.usage.total_tokens, expected, provider);
+  }
+});
+
+test('a provider that reports no usage yields null, not zero', async () => {
+  const out = await providers.generate(
+    { provider: 'openai', model: 'm', apiKey: KEY },
+    PLAN_REQUEST,
+    { request: fakeRequest(openAiMessage(JSON.stringify(PLAN_ANSWER))) },
+  );
+  assert.equal(out.state, 'ok');
+  assert.equal(out.usage, null, 'absent usage must not read as "spent nothing"');
+});

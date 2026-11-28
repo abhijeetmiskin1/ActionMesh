@@ -31,6 +31,7 @@ would be the wrong shape entirely.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import socket
 from dataclasses import dataclass
@@ -214,7 +215,27 @@ def generate(
         # bridge that says ok without one is malformed, and passing `None` upward
         # would turn a protocol violation into "the model proposed nothing".
         raise BridgeError("malformed", "the bridge answered ok without a content object")
+    # What the provider reported spending, when it reported anything. Kept beside the
+    # answer rather than inside it: the content must stay byte-identical to what the
+    # model produced, and usage is metadata about the call, not part of the proposal.
+    usage = answer.get("usage")
+    _LAST_USAGE.set(usage if isinstance(usage, dict) else None)
     return content
+
+#: The usage block from the most recent successful call in this process.
+#:
+#: A thread-local would be more precise, but the planner calls this from a worker
+#: thread while the mission ledger lives on the app; the value is read immediately
+#: after the call by the same thread that made it, so a single slot is adequate and
+#: deliberately the *only* mutable state this module keeps. ``None`` means the
+#: provider reported no usage — not that it used nothing.
+_LAST_USAGE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "actionmesh_bridge_usage", default=None
+)
+
+def last_usage() -> dict[str, Any] | None:
+    """The usage from the last ``generate`` on this context, or ``None``."""
+    return _LAST_USAGE.get()
 
 
 def status(config: BridgeConfig, *, timeout_s: float | None = None) -> dict[str, Any]:

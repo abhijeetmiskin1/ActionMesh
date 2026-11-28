@@ -327,7 +327,10 @@ class RoutedProvider:
             )
             raise
         self._switch.report(
-            self._inner.name, ok=True, latency_s=time.monotonic() - started
+            self._inner.name,
+            ok=True,
+            latency_s=time.monotonic() - started,
+            tokens=self._tokens(),
         )
         return result
 
@@ -342,6 +345,21 @@ class RoutedProvider:
         if callable(dispatch):
             return dispatch(request, privacy=str(getattr(privacy, "value", privacy)))
         return self._inner.propose(request)
+
+    def _tokens(self) -> int | None:
+        """What the provider said this call cost, or ``None`` when it said nothing.
+
+        Read through the bridge's per-call slot only for the desktop provider: a direct
+        adapter has no usage channel in this build, and inventing one from prompt
+        length would turn an estimate into a measurement.
+        """
+        getter = getattr(self._inner, "last_usage", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                return None
+        return None
 
 def routed_provider(
     inner: LlmProvider,
@@ -891,6 +909,19 @@ class DesktopProvider:
             )
         except (BridgeError, BridgeUnavailable) as exc:
             raise _bridge_failure(exc) from exc
+
+    def last_usage(self) -> int | None:
+        """Tokens the provider reported for the most recent call, or ``None``.
+
+        Read from the bridge's per-call slot. A local runtime under an OpenAI shim
+        often reports nothing, and that is ``None`` — not zero, which would tell a
+        mission budget it had spent nothing.
+        """
+        usage = model_bridge.last_usage()
+        if not isinstance(usage, Mapping):
+            return None
+        total = usage.get("total_tokens")
+        return int(total) if isinstance(total, int) and total >= 0 else None
 
 
 @dataclass(frozen=True)

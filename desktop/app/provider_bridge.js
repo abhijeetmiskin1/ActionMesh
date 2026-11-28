@@ -593,7 +593,12 @@ async function startBridge(options) {
         };
       }
       recordVerified('connected', lane);
-      return { ok: true, content };
+      // Usage rides along when the provider reported it, absent when it did not. The
+      // peer's mission budget treats absent as unknown, so passing nothing is correct
+      // and passing a zero would be a lie.
+      const frame = { ok: true, content };
+      if (outcome.usage && typeof outcome.usage === 'object') frame.usage = outcome.usage;
+      return frame;
     }
     if (KNOWN_STATES.has(state)) {
       recordVerified(state, lane);

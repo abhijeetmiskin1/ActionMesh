@@ -27,6 +27,7 @@ partial sum that looks precise.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -53,6 +54,9 @@ class MissionCounters:
     calls: int = 0
     tokens: int | None = 0
     failures: int = 0
+    #: Calls claimed and not yet settled. Counted against the ceiling so a slot is
+    #: not handed to two agents while the first is still thinking.
+    reserved: int = 0
     #: Measured cost, when a caller has a real figure. ``None`` means "not billed or
     #: not observable", which is not the same as zero.
     cost: float | None = None
@@ -99,8 +103,10 @@ class MissionBudget:
         *,
         counters: MissionCounters | None = None,
         label: str = "mission",
+        shared_lock: threading.Lock | None = None,
     ) -> None:
         self._counters = counters if counters is not None else MissionCounters()
+        self._lock = shared_lock if shared_lock is not None else threading.Lock()
         self._limits = limits or MissionLimits()
         self._label = label
         #: The views created from this one, so a parent can report who spent what.
@@ -135,7 +141,10 @@ class MissionBudget:
         """
         asked = limits or MissionLimits()
         view = MissionBudget(
-            _narrow(self._limits, asked), counters=self._counters, label=label
+            _narrow(self._limits, asked),
+            counters=self._counters,
+            label=label,
+            shared_lock=self._lock,
         )
         self._children.append(view)
         return view
@@ -156,6 +165,10 @@ class MissionBudget:
         """
         shared = self._counters
         shared.calls += 1
+        if shared.reserved > 0:
+            # A settled call consumes its claim. A caller that reports without one
+            # must not inflate the reserved count for calls that never claimed.
+            shared.reserved -= 1
         if failed:
             shared.failures += 1
         if tokens is None:
@@ -176,10 +189,14 @@ class MissionBudget:
 
         Checked *before* a call, so a mission that runs out declines to start the
         next one rather than truncating one already under way.
+
+        This is the *predicate*; a caller that needs to act on it atomically uses
+        :meth:`reserve`, because between this returning ``""`` and the call starting a
+        sibling agent could have taken the last slot.
         """
         shared = self._counters
         limits = self._limits
-        if limits.max_calls and shared.calls >= limits.max_calls:
+        if limits.max_calls and shared.calls + shared.reserved >= limits.max_calls:
             return f"call budget exhausted ({limits.max_calls})"
         if limits.max_failures and shared.failures >= limits.max_failures:
             return f"failure budget exhausted ({limits.max_failures})"
@@ -192,6 +209,27 @@ class MissionBudget:
         if limits.max_seconds and shared.elapsed_s >= limits.max_seconds:
             return f"time budget exhausted ({limits.max_seconds:g}s)"
         return ""
+
+    def reserve(self) -> Reservation | None:
+        """Claim one call's worth of allowance *atomically*, or ``None`` if spent.
+
+        The check and the claim happen under the shared ledger's lock, so two agents
+        racing for the last slot cannot both win. A caller that gets a reservation
+        must settle it with :meth:`Reservation.commit` (after the call) or
+        :meth:`Reservation.release` (if the call never happened) — a reservation that
+        is simply dropped would leak allowance and eventually wedge the mission at
+        "budget exhausted" with nothing spent.
+
+        The reservation counts against the *call* ceiling immediately, and the token
+        ceiling only once real usage is known: reserving tokens before a call would
+        need an estimate, and an estimate is the thing this module refuses to invent.
+        """
+        with self._lock:
+            spent = self.exhausted()
+            if spent:
+                return None
+            self._counters.reserved += 1
+            return Reservation(self)
 
     def allows(self) -> bool:
         return not self.exhausted()
@@ -239,5 +277,46 @@ __all__ = [
     "MissionBudget",
     "MissionCounters",
     "MissionLimits",
+    "Reservation",
     "SpendKind",
 ]
+
+
+class Reservation:
+    """One claimed call slot. Must be committed or released.
+
+    A reservation exists so the check and the claim are one operation: without it two
+    agents can both read "one slot left" and both take it. It is deliberately not a
+    context manager — a `with` block would release on the way out even after a
+    *successful* call, which is exactly when the slot must stay spent — so the caller
+    states which happened.
+    """
+
+    def __init__(self, budget: MissionBudget) -> None:
+        self._budget = budget
+        self._settled = False
+
+    def commit(self, *, tokens: int | None = None, failed: bool = False) -> None:
+        """Record the call this reserved: the slot is spent and usage is charged."""
+        if self._settled:
+            return
+        self._settled = True
+        self._budget.record(tokens=tokens, failed=failed)
+
+    def release(self) -> None:
+        """Return the slot because the call never happened."""
+        if self._settled:
+            return
+        self._settled = True
+        with self._budget._lock:
+            if self._budget._counters.reserved > 0:
+                self._budget._counters.reserved -= 1
+
+    def __enter__(self) -> Reservation:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        # An exception on the way out means no answer was produced, so the slot goes
+        # back unless the caller already settled it.
+        if exc_type is not None:
+            self.release()

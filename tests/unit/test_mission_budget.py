@@ -203,3 +203,111 @@ class TestMissionEnforcedThroughTheRealPath(unittest.TestCase):
         helper = mission.child("late-helper")
         self.assertTrue(helper.exhausted())
         self.assertIn("call budget exhausted", helper.exhausted())
+
+
+class TestReservationsAreAtomic(unittest.TestCase):
+    """Two agents must not both take the last slot.
+
+    The failure this guards is a check-then-act race: both read "one left", both call,
+    the mission spends double. It is only observable under concurrency, so the test
+    races real threads rather than simulating the interleaving.
+    """
+
+    def test_concurrent_children_cannot_oversubscribe_the_mission(self) -> None:
+        import threading
+
+        mission = MissionBudget(MissionLimits(max_calls=10))
+        won: list[object] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            for _ in range(50):
+                reservation = mission.reserve()
+                if reservation is None:
+                    return
+                with lock:
+                    won.append(reservation)
+                reservation.commit(tokens=0)
+
+        threads = [threading.Thread(target=worker) for _ in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(won), 10, "exactly the ceiling may succeed, never more")
+        self.assertEqual(mission.counters.calls, 10)
+
+    def test_the_check_and_the_claim_are_one_operation(self) -> None:
+        """Deterministic proof that reserving holds the lock across both steps.
+
+        A thread race is not a reliable test here: under the GIL a naive
+        check-then-act usually wins by luck, and a test that passes with the lock
+        removed proves nothing. So instead of racing, this drives the interleaving
+        by hand — a competing reserve is attempted from inside `exhausted()`, which
+        is exactly the window a non-atomic implementation would expose. With the
+        lock held it blocks; without it, it steals the last slot.
+        """
+        import threading
+
+        mission = MissionBudget(MissionLimits(max_calls=1))
+        stolen: list[object] = []
+        original = mission.exhausted
+        attacker_done = threading.Event()
+
+        def attacker() -> None:
+            # Fires while the first reserve is mid-decision.
+            stolen.append(mission.reserve())
+            attacker_done.set()
+
+        def probing_exhausted() -> str:
+            threading.Thread(target=attacker, daemon=True).start()
+            # Give the attacker every chance to get in if the lock is not held.
+            attacker_done.wait(timeout=0.5)
+            return original()
+
+        mission.exhausted = probing_exhausted  # type: ignore[method-assign]
+        first = mission.reserve()
+        assert first is not None, "the first reserve must win"
+        first.release()
+        mission.exhausted = original  # type: ignore[method-assign]
+        # Either the attacker blocked on the lock and then found the slot taken
+        # (correct), or it is still waiting. It must never have won while the first
+        # reservation was being decided.
+        self.assertEqual(
+            [item for item in stolen if item is not None], [],
+            "a competing reserve won while another was being decided",
+        )
+
+    def test_a_released_reservation_returns_the_slot(self) -> None:
+        mission = MissionBudget(MissionLimits(max_calls=1))
+        reservation = mission.reserve()
+        assert reservation is not None
+        self.assertIn("exhausted", mission.exhausted())
+        reservation.release()
+        self.assertEqual(mission.exhausted(), "", "an unsettled slot goes back")
+        self.assertIsNotNone(mission.reserve())
+
+    def test_a_committed_reservation_spends_the_slot_and_charges_tokens(self) -> None:
+        mission = MissionBudget(MissionLimits(max_calls=1))
+        reservation = mission.reserve()
+        assert reservation is not None
+        reservation.commit(tokens=42)
+        self.assertEqual(mission.counters.calls, 1)
+        self.assertEqual(mission.counters.tokens, 42)
+        self.assertEqual(mission.counters.reserved, 0)
+        self.assertIsNone(mission.reserve())
+
+    def test_an_exception_releases_the_slot(self) -> None:
+        mission = MissionBudget(MissionLimits(max_calls=1))
+        with self.assertRaises(RuntimeError), mission.reserve() as reservation:  # type: ignore[union-attr]
+            assert reservation is not None
+            raise RuntimeError("the call blew up")
+        self.assertEqual(mission.counters.reserved, 0)
+        self.assertEqual(mission.counters.calls, 0, "a call that never happened is not spent")
+
+    def test_usage_still_charges_to_the_shared_ledger(self) -> None:
+        mission = MissionBudget(MissionLimits(max_calls=5, max_tokens=100))
+        mission.reserve().commit(tokens=30)  # type: ignore[union-attr]
+        mission.reserve().commit(tokens=40)  # type: ignore[union-attr]
+        self.assertEqual(mission.counters.tokens, 70)
+        self.assertEqual(mission.snapshot()["tokens"], 70)

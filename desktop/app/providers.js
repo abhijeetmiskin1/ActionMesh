@@ -584,6 +584,40 @@ function carriesCredential(value, apiKey, depth = 0) {
   return Object.values(value).some((item) => carriesCredential(item, apiKey, depth + 1));
 }
 
+/**
+ * The token counts a provider reported, or ``null`` when it reported none.
+ *
+ * Every real provider puts usage in a different place, and some put it nowhere — a
+ * local runtime under an OpenAI shim often sends no usage block at all. The rule is
+ * the same as everywhere else in this product: an absent count is reported as
+ * unknown, never as zero, because a mission budget that reads "0 tokens used" is a
+ * budget nobody thinks to check.
+ *
+ * Only counts are read. Nothing here is inferred from prompt length: an estimate
+ * presented as a measurement is the exact failure the budget exists to avoid.
+ */
+function usageFrom(provider, envelope) {
+  const usage = envelope && typeof envelope === 'object' ? envelope.usage : null;
+  if (provider === 'gemini') {
+    const meta = envelope && typeof envelope === 'object' ? envelope.usageMetadata : null;
+    if (!meta || typeof meta !== 'object') return null;
+    const total = Number(meta.totalTokenCount);
+    if (!Number.isFinite(total) || total < 0) return null;
+    return { total_tokens: Math.round(total) };
+  }
+  if (!usage || typeof usage !== 'object') return null;
+  // Anthropic: input_tokens + output_tokens. OpenAI and its compatible servers:
+  // prompt_tokens + completion_tokens, or total_tokens when they send only that.
+  const input = Number(usage.input_tokens ?? usage.prompt_tokens);
+  const output = Number(usage.output_tokens ?? usage.completion_tokens);
+  const total = Number(usage.total_tokens);
+  if (Number.isFinite(input) && Number.isFinite(output)) {
+    return { total_tokens: Math.round(input + output) };
+  }
+  if (Number.isFinite(total) && total >= 0) return { total_tokens: Math.round(total) };
+  return null;
+}
+
 /** Status → state. The body is never consulted, so it can never be echoed. */
 function classify(probe) {
   if (probe.kind === 'timeout') {
@@ -1121,7 +1155,12 @@ async function generate(config, request, options = {}) {
     );
   }
 
-  return generationResult('ok', '', answer.value);
+  const usage = usageFrom(provider, envelope);
+  const settled = generationResult('ok', '', answer.value);
+  // Present only when the provider actually reported a count. A caller that budgets
+  // tokens reads `null` as unknown rather than as zero free calls.
+  settled.usage = usage;
+  return settled;
 }
 
 /**
