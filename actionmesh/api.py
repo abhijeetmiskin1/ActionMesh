@@ -444,6 +444,28 @@ async def _settle_resumed_missions(app: FastAPI) -> None:
     app.state.mission_resume_summary = summary
 
 
+def _mission_move(store: Any, mission: Any, action: str, request: Request) -> dict[str, Any]:
+    """Pause or resume one mission, refusing a move the lifecycle does not allow.
+
+    A paused mission may resume; a cancelled one may not, because reviving it would undo
+    a person's stop. The refusal comes from the mission's own transition table rather
+    than a check here, so there is one place that decides what a mission may become.
+    """
+    from actionmesh.voiceos.continuum_mission import Lifecycle, TransitionError, transition
+
+    target = Lifecycle.PAUSED if action == "pause" else Lifecycle.ACTIVE
+    try:
+        transition(mission, target, reason=f"a person asked to {action} the mission",
+                   now=time.time())
+    except TransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    due = None if target is Lifecycle.PAUSED else (
+        time.time() + float(getattr(request.app.state, "mission_interval_s", 15.0))
+    )
+    store.save_mission(mission, next_observation_at=due)
+    return {"mission": mission.as_dict(), "state": mission.state.value}
+
+
 async def _reconcile_missions(app: FastAPI) -> None:
     """Say what can honestly be said about missions a previous process left behind.
 
@@ -2633,6 +2655,120 @@ def create_app(
                 if part
             )
         return out
+
+    @app.get("/voiceos/missions")
+    def missions_list(request: Request, limit: int = 50) -> dict[str, Any]:
+        """Persistent missions, newest first. Local operator only, like the rest."""
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        if not 1 <= limit <= 200:
+            raise HTTPException(status_code=422, detail="limit must be 1..200")
+        return {"missions": [mission.as_dict() for mission in store.list_missions(limit=limit)]}
+
+    @app.get("/voiceos/missions/{mission_id}")
+    def missions_get(request: Request, mission_id: str) -> dict[str, Any]:
+        """One mission, its attempts and its pending actions.
+
+        The attempts are what makes a mission auditable after the fact: each names what
+        was proposed, what was approved, what ran and what the independent observation
+        said afterwards.
+        """
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        loaded = store.get_mission(mission_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        mission, due = loaded
+        return {
+            "mission": mission.as_dict(),
+            "next_observation_at": due,
+            "attempts": store.attempts_for(mission_id),
+            "pending_actions": store.pending_actions_for(mission_id),
+        }
+
+    @app.post("/voiceos/missions/{mission_id}/cancel")
+    async def missions_cancel(request: Request, mission_id: str) -> dict[str, Any]:
+        """Stop a mission and make the stop real.
+
+        Cancelling is not a label. Every parked action the mission proposed is closed so
+        no approval can resume it afterwards, and any execution still in flight for one
+        of them is asked to stop. The order matters: the actions are closed *before* the
+        executions are cancelled, so a resume racing this request finds a closed binding
+        rather than an execution it can still start.
+        """
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        loaded = store.get_mission(mission_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        mission, _due = loaded
+        if mission.state.terminal:
+            return {
+                "mission": mission.as_dict(),
+                "cancelled": False,
+                "reason": f"the mission is already {mission.state.value}",
+            }
+        pending_actions = store.pending_actions_for(mission_id)
+        closed = [
+            action_id for action_id in pending_actions
+            if store.cancel_action(action_id, now=time.time())
+        ]
+        cancelled_executions: list[str] = []
+        for attempt in store.attempts_for(mission_id, limit=50):
+            execution_id = str(attempt.get("execution_id") or "")
+            if not execution_id or attempt.get("state") in {
+                "recovered", "failed", "unknown", "interrupted", "escalated", "cancelled",
+            }:
+                continue
+            answer = engine.request_cancel(execution_id)
+            if answer.get("recorded") or answer.get("already_requested"):
+                cancelled_executions.append(execution_id)
+        from actionmesh.voiceos.continuum_mission import Lifecycle, TransitionError, transition
+
+        try:
+            transition(
+                mission, Lifecycle.CANCELLED,
+                reason="a person cancelled the mission", now=time.time(),
+            )
+        except TransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        store.save_mission(mission, next_observation_at=None)
+        return {
+            "mission": mission.as_dict(),
+            "cancelled": True,
+            "closed_actions": closed,
+            "cancelled_executions": cancelled_executions,
+        }
+
+    @app.post("/voiceos/missions/{mission_id}/pause")
+    async def missions_pause(request: Request, mission_id: str) -> dict[str, Any]:
+        """Stop dispatching for a mission, leaving it resumable."""
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        loaded = store.get_mission(mission_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        return _mission_move(store, loaded[0], "pause", request)
+
+    @app.post("/voiceos/missions/{mission_id}/resume")
+    async def missions_resume_route(request: Request, mission_id: str) -> dict[str, Any]:
+        """Let a paused mission act again, without reviving a terminal one."""
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        loaded = store.get_mission(mission_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        return _mission_move(store, loaded[0], "resume", request)
 
     @app.get("/voiceos/runtime")
     def voiceos_runtime(request: Request) -> dict[str, Any]:

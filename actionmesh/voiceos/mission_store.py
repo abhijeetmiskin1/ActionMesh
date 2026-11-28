@@ -631,6 +631,31 @@ class MissionStore:
         self.connection.commit()
 
     @guarded
+    def pending_actions_for(self, mission_id: str) -> list[str]:
+        """Action ids bound to ``mission_id`` that no person has decided yet.
+
+        Cancelling a mission has to reach these: an approval that arrives afterwards
+        must find nothing to resume, or the cancel would be a label rather than a stop.
+        """
+        rows = self.connection.execute(
+            "SELECT action_id FROM mission_actions WHERE mission_id = ? AND state = 'pending'",
+            (mission_id,),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    @guarded
+    def cancel_action(self, action_id: str, *, now: float, detail: str = "") -> bool:
+        """Close a pending action without a decision, so no approval can resume it."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            cursor = self.connection.execute(
+                "UPDATE mission_actions SET state = 'cancelled', decided_at = ? "
+                "WHERE action_id = ? AND state = 'pending'",
+                (now, action_id),
+            )
+        return cursor.rowcount == 1
+
+    @guarded
     def forget_action(self, action_id: str) -> None:
         self.connection.execute("DELETE FROM mission_actions WHERE action_id = ?", (action_id,))
         self.connection.commit()

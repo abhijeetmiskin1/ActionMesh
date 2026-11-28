@@ -1,0 +1,138 @@
+"""Mission control: cancel, pause and resume through the real API.
+
+The requirement these hold shut is not "the state label changed". It is that a cancelled
+mission cannot still act: a repair parked before the cancel must not be resumable
+afterwards, and an execution still in flight for one of its attempts is asked to stop.
+A status field that says "cancelled" while an approval can still start the service is
+exactly the failure this feature exists to prevent.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import tempfile
+import unittest
+
+from fastapi.testclient import TestClient
+
+from actionmesh.api import create_app
+from actionmesh.voiceos.continuum_mission import Lifecycle, Mission, RecoveryPolicy
+from actionmesh.voiceos.recovery import Proposal, RecoveryAttempt, RecoveryState
+
+LOCAL = ("127.0.0.1", 45231)
+
+
+class TestMissionControl(unittest.TestCase):
+    def setUp(self) -> None:
+        for name in (
+            "ACTIONMESH_AGENT",
+            "ACTIONMESH_ALLOW_SHELL",
+            "ACTIONMESH_POLICY_FILE",
+            "ACTIONMESH_EXECUTION_DB",
+        ):
+            self.addCleanup(os.environ.pop, name, None)
+            os.environ.pop(name, None)
+        self.dir = tempfile.mkdtemp(prefix="mission-api-")
+        self.app = create_app()
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.laptop = self.stack.enter_context(TestClient(self.app, client=LOCAL))
+        self.store = self.app.state.mission_store
+        if self.store is None:
+            self.skipTest("the mission store did not open in this environment")
+
+    def _mission(self, *, state: Lifecycle = Lifecycle.WAITING_APPROVAL) -> Mission:
+        mission = Mission(
+            mission_id="m1", objective="keep api up", state=state,
+            recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=2, repairs=1,
+            resources=("svc-api",), device_id="laptop-1",
+            success_conditions=({"kind": "http_service"},),
+        )
+        return mission
+
+    def _parked(self, mission: Mission, *, action_id: str = "act_1") -> Proposal:
+        proposal = Proposal(
+            proposal_id="p1", mission_id=mission.mission_id,
+            action_type="device.server.start", parameters={"name": "api"},
+            resource="svc-api", device_id="laptop-1",
+        )
+        self.store.save_attempt(RecoveryAttempt(
+            attempt_id="rec_1", proposal=proposal, state=RecoveryState.WAITING_APPROVAL,
+            action_id=action_id, execution_id="exec_1",
+        ))
+        self.store.link_action(
+            action_id, mission.mission_id, proposal.digest, now=1.0,
+            action_type="device.server.start", parameters={"name": "api"},
+        )
+        return proposal
+
+    def test_a_mission_is_listed_and_readable(self) -> None:
+        self.store.save_mission(self._mission(), next_observation_at=9.0)
+        listed = self.laptop.get("/voiceos/missions")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual([m["mission_id"] for m in listed.json()["missions"]], ["m1"])
+        one = self.laptop.get("/voiceos/missions/m1")
+        self.assertEqual(one.status_code, 200, one.text)
+        self.assertEqual(one.json()["pending_actions"], [])
+
+    def test_an_unknown_mission_is_404(self) -> None:
+        self.assertEqual(self.laptop.get("/voiceos/missions/nope").status_code, 404)
+
+    def test_cancelling_closes_a_parked_action_so_no_approval_can_resume_it(self) -> None:
+        mission = self._mission()
+        self.store.save_mission(mission, next_observation_at=9.0)
+        self._parked(mission)
+        answer = self.laptop.post("/voiceos/missions/m1/cancel")
+        self.assertEqual(answer.status_code, 200, answer.text)
+        body = answer.json()
+        self.assertTrue(body["cancelled"])
+        self.assertEqual(body["closed_actions"], ["act_1"])
+        binding = self.store.action_binding("act_1")
+        assert binding is not None
+        self.assertEqual(binding["state"], "cancelled")
+        allowed, why = self.store.claim_action_decision(
+            "act_1", decision="approved", now=99.0
+        )
+        self.assertFalse(allowed, why)
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertIs(loaded[0].state, Lifecycle.CANCELLED)
+        self.assertIsNone(loaded[1], "a cancelled mission is not scheduled again")
+
+    def test_cancelling_twice_does_not_revive_or_repeat(self) -> None:
+        mission = self._mission()
+        self.store.save_mission(mission, next_observation_at=9.0)
+        self.laptop.post("/voiceos/missions/m1/cancel")
+        again = self.laptop.post("/voiceos/missions/m1/cancel")
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertFalse(again.json()["cancelled"])
+        self.assertIn("already cancelled", again.json()["reason"])
+
+    def test_a_cancelled_mission_cannot_be_resumed(self) -> None:
+        mission = self._mission()
+        self.store.save_mission(mission, next_observation_at=9.0)
+        self.laptop.post("/voiceos/missions/m1/cancel")
+        resumed = self.laptop.post("/voiceos/missions/m1/resume")
+        self.assertEqual(resumed.status_code, 409, resumed.text)
+        self.assertIn("cancelled", resumed.json()["detail"])
+
+    def test_pause_stops_scheduling_and_resume_restarts_it(self) -> None:
+        mission = self._mission(state=Lifecycle.ACTIVE)
+        self.store.save_mission(mission, next_observation_at=9.0)
+        paused = self.laptop.post("/voiceos/missions/m1/pause")
+        self.assertEqual(paused.status_code, 200, paused.text)
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertIs(loaded[0].state, Lifecycle.PAUSED)
+        self.assertIsNone(loaded[1], "a paused mission is not observed on its old schedule")
+        resumed = self.laptop.post("/voiceos/missions/m1/resume")
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertIs(loaded[0].state, Lifecycle.ACTIVE)
+        self.assertIsNotNone(loaded[1], "a resumed mission is scheduled again")
+
+
+if __name__ == "__main__":
+    unittest.main()
