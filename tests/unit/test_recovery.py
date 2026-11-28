@@ -266,3 +266,29 @@ class TestTheAttemptIsNotSilentlyRefunded(Case):
         loaded = self.store.get_mission("m1")
         assert loaded is not None
         self.assertEqual(loaded[0].repairs, 1)
+
+
+class TestTheApprovalBoundaryChecksTheMission(Case):
+    """A parked repair must not resume for a mission that may no longer act.
+
+    An approval is a decision about one operation, not a licence that outlives the
+    mission. Found live: approving after cancelling resumed the execution and started
+    the service, because nothing linked the parked action back to its mission.
+    """
+
+    def test_a_parked_repair_is_linked_to_its_mission(self) -> None:
+        self.store.save_mission(self.mission, next_observation_at=900.0)
+        self.store.link_action("act_1", "m1", "digest", now=self.now)
+        self.assertEqual(self.store.mission_for_action("act_1"), ("m1", "digest"))
+
+    def test_an_unlinked_action_has_no_mission(self) -> None:
+        self.assertIsNone(self.store.mission_for_action("act_unknown"))
+
+    def test_a_digest_change_is_visible_through_the_link(self) -> None:
+        # An approval given for one proposal must not resume an action re-prepared as
+        # another; the stored digest is what lets the boundary compare them.
+        self.store.link_action("act_1", "m1", "digest-a", now=self.now)
+        self.store.link_action("act_1", "m1", "digest-b", now=self.now)
+        linked = self.store.mission_for_action("act_1")
+        assert linked is not None
+        self.assertEqual(linked[1], "digest-b")

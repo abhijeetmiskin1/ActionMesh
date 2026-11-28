@@ -95,7 +95,29 @@ def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
     )
 
 
-MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_migrate_v0_to_v1,)
+def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+    """Link a parked recovery action to the mission that proposed it.
+
+    An approval names an ``action_id`` and nothing else. Without this table the approval
+    route cannot tell a recovery from an ordinary parked action, so it cannot check
+    whether the mission is still active, unexpired, un-cancelled and within budget
+    before the consequential effect happens. Recording the link at the moment the action
+    parks is what makes that check possible.
+    """
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS mission_actions "
+        "(action_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, proposal_digest TEXT NOT NULL, "
+        " created_at REAL NOT NULL)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS mission_actions_mission ON mission_actions (mission_id)"
+    )
+
+
+MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
+    _migrate_v0_to_v1,
+    _migrate_v1_to_v2,
+)
 
 
 class SchemaError(RuntimeError):
@@ -331,6 +353,32 @@ class MissionStore:
                 (json.dumps(mission.as_dict()), mission.updated_at, mission_id),
             )
         return True, ""
+
+    # -- mission actions ---------------------------------------------------
+    @guarded
+    def link_action(self, action_id: str, mission_id: str, digest: str, *, now: float) -> None:
+        """Record that ``action_id`` would perform ``mission_id``'s proposal."""
+        self.connection.execute(
+            "INSERT INTO mission_actions (action_id, mission_id, proposal_digest, created_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(action_id) DO UPDATE SET "
+            " mission_id=excluded.mission_id, proposal_digest=excluded.proposal_digest",
+            (action_id, mission_id, digest, now),
+        )
+        self.connection.commit()
+
+    @guarded
+    def mission_for_action(self, action_id: str) -> tuple[str, str] | None:
+        """The mission and proposal digest behind a parked action, or ``None``."""
+        row = self.connection.execute(
+            "SELECT mission_id, proposal_digest FROM mission_actions WHERE action_id = ?",
+            (action_id,),
+        ).fetchone()
+        return (str(row[0]), str(row[1])) if row else None
+
+    @guarded
+    def forget_action(self, action_id: str) -> None:
+        self.connection.execute("DELETE FROM mission_actions WHERE action_id = ?", (action_id,))
+        self.connection.commit()
 
     # -- resource edges ----------------------------------------------------
     @guarded

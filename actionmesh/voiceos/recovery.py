@@ -371,6 +371,20 @@ class RecoveryRunner:
                 "the repair needs approval; the execution is waiting on action "
                 f"{record.action_id}"
             )
+            # Record which mission this action would act for, so the approval route
+            # can check the mission's state before the effect happens rather than
+            # resuming a repair for a mission that has since been cancelled or expired.
+            link = getattr(self.store, "link_action", None)
+            if callable(link) and record.action_id:
+                try:
+                    link(record.action_id, mission.mission_id, proposal.digest,
+                         now=self.clock())
+                except Exception:
+                    # A store that cannot record the link must not grant the repair:
+                    # without it the approval boundary cannot verify anything.
+                    record.state = RecoveryState.ESCALATED
+                    record.detail = "the approval could not be linked to its mission"
+                    return record
             # The mission may already be waiting on an earlier approval; leaving it
             # there is correct, and forcing the transition would raise.
             with contextlib.suppress(TransitionError):

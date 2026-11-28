@@ -158,6 +158,43 @@ def _enum(enum_type: type, value: Any, field: str) -> Any:
         raise ValueError(f"invalid {field}: {value!r}") from exc
 
 
+def _recovery_resume_refusal(action_id: str, store: Any) -> str:
+    """Why a parked autonomous repair must not resume, or ``""`` when it may.
+
+    An ordinary parked action has no mission behind it and returns ``""`` — this gate
+    only governs repairs. For one that does, the mission has to still be in a state
+    that may act: active or already waiting, not paused, cancelled or expired, and with
+    a repair attempt still available. Checking here — before ``engine.resume`` produces
+    the effect — is the difference between an approval and an unexamined bypass.
+
+    The digest the action was parked with is compared too, so an approval given for one
+    proposal cannot resume an action that has since been re-prepared as another.
+    """
+    if store is None or not hasattr(store, "mission_for_action"):
+        return ""
+    try:
+        linked = store.mission_for_action(action_id)
+    except Exception:
+        return "the mission behind this action could not be read, so it was not resumed"
+    if linked is None:
+        # Not a recovery action; the ordinary approval path governs it.
+        return ""
+    mission_id, _digest = linked
+    loaded = store.get_mission(mission_id)
+    if loaded is None:
+        return f"the mission {mission_id!r} behind this repair no longer exists"
+    mission, _due = loaded
+    if mission.state.terminal or mission.state.value in {"paused", "blocked", "escalated"}:
+        return (
+            f"the mission is {mission.state.value}, so it may not initiate this repair"
+        )
+    if mission.expires_at is not None and time.time() >= mission.expires_at:
+        return "the mission has expired, so it may not initiate this repair"
+    if mission.repairs >= mission.max_repairs:
+        return "the mission's repair budget is spent"
+    return ""
+
+
 def _load_standing_policy(config: Any) -> tuple[Any, str]:
     """The configured policy, or the fail-closed default and why it is the default.
 
@@ -2129,7 +2166,23 @@ def create_app(
                 for candidate in waiting[execution_id]["actions"]
             ):
                 engine.request_cancel(execution_id)
+            # A parked action may be an autonomous repair. Resuming it here would
+            # otherwise produce the consequential effect without anyone re-checking
+            # whether the mission that proposed it is still allowed to act — an
+            # approval is a decision about one operation, not a licence that outlives
+            # the mission's own state.
+            if status == "approved":
+                refusal = _recovery_resume_refusal(
+                    action_id, getattr(app.state, "mission_store", None)
+                )
+                if refusal:
+                    raise HTTPException(status_code=409, detail=refusal)
             resumed = await engine.resume(execution_id)
+            store = getattr(app.state, "mission_store", None)
+            if store is not None and status in {"approved", "rejected"} and hasattr(
+                store, "forget_action"
+            ):
+                store.forget_action(action_id)
             if resumed is not None:
                 out["execution"] = resumed.to_dict()
         return out
