@@ -32,6 +32,7 @@ simulated providers. Deployments and tests may inject an `ExecutionEngine`.
 | POST | `/voiceos/missions/{mission_id}/pause` | Stop dispatching for a mission, leaving it resumable. `409` if the lifecycle forbids it |
 | POST | `/voiceos/missions/{mission_id}/resume` | Let a paused mission act again. A cancelled mission cannot be resumed; that is `409` |
 | GET | `/voiceos/missions/{mission_id}/receipts` | Recovery receipts binding proposal, approval, attempt, execution and the independent observations. Attempts that cannot establish a receipt are listed under `unavailable` with a reason |
+| GET | `/voiceos/missions/{mission_id}/incidents` | The incidents a mission opened, one per failure, with the hypotheses CausalXRay could build and its conclusion |
 | POST | `/voiceos/sessions/{session_id}/diagnose` | Explain the log this session's `device.process.logs` step actually read. Redacts and bounds the excerpt before anything leaves the machine, and answers `unavailable` — with the evidence, not a guess — when no analyst is configured |
 | POST | `/automations/draft` | Read a sentence into a **draft** for review (C39). Nothing is stored and nothing runs: `created` is always `false`, the steps can only come from an operator template, and an unmatched sentence gets a trigger plus the reason it has no steps |
 | GET | `/automations` | The library — **only the caller's own**, with the local ticker's status and a note when automations are in memory only and will not survive a restart |

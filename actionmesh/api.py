@@ -2992,6 +2992,24 @@ def create_app(
             raise HTTPException(status_code=404, detail="mission not found")
         return _mission_move(store, loaded[0], "resume", request)
 
+    @app.get("/voiceos/missions/{mission_id}/incidents")
+    def missions_incidents(request: Request, mission_id: str) -> dict[str, Any]:
+        """The incidents a mission has opened, newest first.
+
+        A violation opens one incident and continues it until the goal holds again, so
+        this is the mission's account of what broke — not a log line per cycle. Each
+        incident carries the hypotheses CausalXRay could build from what was actually
+        observed, and a conclusion of ``unknown_cause`` when no observation established
+        one.
+        """
+        _continuum_local(request)
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        if store.get_mission(mission_id) is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        return {"mission_id": mission_id, "incidents": store.incidents_for(mission_id)}
+
     @app.get("/voiceos/missions/{mission_id}/receipts")
     def missions_receipts(request: Request, mission_id: str) -> dict[str, Any]:
         """Recovery receipts for a mission's settled attempts.

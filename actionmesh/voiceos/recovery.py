@@ -132,6 +132,9 @@ class Proposal:
     expected: str = ""
     requires_approval: bool = True
     created_at: float = field(default_factory=time.time)
+    #: The incident this proposal answers, when one was recorded. A receipt cites it, so
+    #: the repair is bound to the condition a person was actually told about.
+    incident: str = ""
 
     @property
     def digest(self) -> str:
@@ -150,6 +153,7 @@ class Proposal:
             "evidence": list(self.evidence),
             "expected": self.expected,
             "requires_approval": self.requires_approval,
+            "incident": self.incident,
             "digest": self.digest,
             "created_at": self.created_at,
         }
@@ -203,6 +207,7 @@ def propose(
     known: Any,
     resolve_target: Any,
     checks: Any = None,
+    incident: str = "",
 ) -> Proposal | None:
     """Build a repair proposal for ``mission``, or ``None`` when none is supported.
 
@@ -239,6 +244,7 @@ def propose(
             evidence=evidence,
             expected=f"{contract} holds after the repair",
             requires_approval=mission.recovery is RecoveryPolicy.APPROVAL_REQUIRED,
+            incident=incident,
         )
     return None
 

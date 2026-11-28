@@ -167,6 +167,13 @@ class Coordinator:
         #: The version each in-flight mission had when this cycle read it, so a save can
         #: be compared against what was actually loaded rather than the mutated object.
         self._read_versions: dict[str, float] = {}
+        #: The fault the most recent observation attributed, if any. Set per observation
+        #: and read by the recovery path so a proposal can say why it proposes.
+        self.last_fault: str = ""
+        #: The incident the most recent violation opened or continued, and why one could
+        #: not be recorded. Both are read by the API so a mission's account is auditable.
+        self.last_incident: str = ""
+        self.last_incident_error: str = ""
 
     # -- one cycle ---------------------------------------------------------
     def cycle(self, *, limit: int = 25) -> CycleResult:
@@ -238,9 +245,14 @@ class Coordinator:
         result.observed.append(mission.mission_id)
         if observation.reason:
             mission.reason = observation.reason
+        # The fault the observer attributed travels with the observation. Without this,
+        # every proposal carried an empty fault and CausalXRay could never attribute one
+        # — the reason it was always "unknown cause".
+        self.last_fault = observation.fault
 
         next_at = now + self.interval_s
         if observation.verdict is Verdict.MET:
+            self._close_incident(mission)
             self._settle(mission, Lifecycle.ACTIVE, next_at, result)
         elif observation.verdict is Verdict.VIOLATED and self._still_starting(mission, now):
             # The service a repair just started has not finished starting. This is not
@@ -251,6 +263,9 @@ class Coordinator:
             )
             self._settle(mission, Lifecycle.ACTIVE, now + min(self.interval_s, 2.0), result)
         elif observation.verdict is Verdict.VIOLATED:
+            # The violation opens (or continues) an incident, so the attempt it leads to
+            # can cite one and a person sees one failure rather than one per cycle.
+            self._record_incident(mission, observation)
             self._on_violation(mission, next_at, result)
         else:
             # UNKNOWN, CONFLICTING and PARTIAL are not failures of the resource. They
@@ -314,7 +329,8 @@ class Coordinator:
         """
         from actionmesh.voiceos.recovery import propose
 
-        fault = str(getattr(self, "_last_fault", "") or "")
+        fault = str(getattr(self, "last_fault", "") or "")
+        incident = str(getattr(self, "last_incident", "") or "")
         proposal = propose(
             mission,
             fault=fault,
@@ -322,6 +338,7 @@ class Coordinator:
             known=self._known_capability(),
             resolve_target=self._resolve_target(),
             checks=getattr(self, "checks", None),
+            incident=incident,
         )
         if proposal is None:
             self._escalate(
@@ -345,6 +362,37 @@ class Coordinator:
                            next_at, result)
             return
         self._settle(mission, Lifecycle.ACTIVE, next_at, result)
+
+    def _record_incident(self, mission: Mission, observation: ObservationResult) -> None:
+        """Open or continue the incident this violation belongs to.
+
+        Best-effort by design: a mission must keep observing even when its incident
+        cannot be written, so a store failure is recorded on the coordinator rather than
+        raised. The id is kept for the same cycle's proposal to cite.
+        """
+        from actionmesh.voiceos.incidents import open_or_continue
+
+        try:
+            incident = open_or_continue(
+                self.store, mission=mission, fault=observation.fault,
+                detail=observation.reason or "the goal does not hold", now=self.clock(),
+            )
+        except Exception as exc:
+            self.last_incident = ""
+            self.last_incident_error = f"{type(exc).__name__}: {exc}"
+            return
+        self.last_incident = str(incident.get("incident_id") or "")
+        self.last_incident_error = ""
+
+    def _close_incident(self, mission: Mission) -> None:
+        """Close the mission's open incident once the goal holds again."""
+        from actionmesh.voiceos.incidents import resolve
+
+        try:
+            resolve(self.store, mission=mission, now=self.clock())
+        except Exception:
+            # Nothing to do about a close that failed; the next healthy cycle retries.
+            return
 
     def _known_capability(self) -> Any:
         """Whether a capability is registered, as the recovery module asks it."""
