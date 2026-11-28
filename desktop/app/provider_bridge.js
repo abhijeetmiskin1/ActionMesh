@@ -261,8 +261,11 @@ async function startBridge(options) {
         // to the next lane; the *last* attempt is what the refusal reports, so the
         // sentence the user sees is about the lane that was actually tried.
         const spec = specFor(providerId);
-        const keyless = Boolean(spec) && spec.requiresKey === false;
-        const usable = Boolean(spec) && spec.implemented && (keyless || Boolean(key));
+        // Same rule as the call path: a loopback OpenAI-compatible runtime answers
+        // without a key, so treating it as unkeyed-and-therefore-unusable would skip
+        // the very lane that is configured and working.
+        const usable = Boolean(spec) && spec.implemented
+          && (!laneNeedsKey(spec, providerId, endpoint) || Boolean(key));
         if (!usable && lanes.indexOf(lane) < lanes.length - 1) continue;
         return {
           lane,
@@ -317,6 +320,23 @@ async function startBridge(options) {
     }
   }
 
+  /**
+   * Whether this lane has to hold a credential to call its provider.
+   *
+   * Delegated to the same predicate the probe and generation use. Falling back to
+   * "required" when it is unavailable keeps the fail-closed answer: without the rule
+   * the bridge cannot show that a key is unnecessary, and inventing "not required"
+   * would dial a remote endpoint unauthenticated.
+   */
+  function laneNeedsKey(spec, providerId, endpoint) {
+    try {
+      if (typeof providers.needsKey === 'function') {
+        return Boolean(providers.needsKey(spec, providerId, endpoint));
+      }
+    } catch { /* fall through to the strict answer */ }
+    return !spec || spec.requiresKey !== false;
+  }
+
   function generateIsAvailable() {
     return typeof providers.generate === 'function';
   }
@@ -325,6 +345,8 @@ async function startBridge(options) {
   function derivedState(spec, hasKey) {
     if (!spec) return 'not_configured';
     if (!spec.implemented) return 'provider_unavailable';
+    // Without the lane's endpoint this cannot apply the loopback exception, so it
+    // stays at the strict answer. `getStatus` is the normal path and it does know.
     if (spec.requiresKey !== false && !hasKey) return 'missing_key';
     // Configured and keyed, but nothing has been verified. Do not claim more.
     return 'not_configured';
@@ -451,9 +473,10 @@ async function startBridge(options) {
 
     // No key, no call — and no exception to the key-free reply. Asked only for a
     // provider that requires one, so a keyless local endpoint is not mislabelled.
+    // `needsKey` is the same predicate the probe and generation use, so "does this
+    // lane have a credential" cannot be answered two ways in one process.
     const spec = specFor(providerId);
-    const requiresKey = !spec || spec.requiresKey !== false;
-    if (requiresKey && !apiKey) {
+    if (laneNeedsKey(spec, providerId, lane.endpoint) && !apiKey) {
       recordVerified('missing_key', lane);
       return { ok: false, state: 'missing_key', detail: STATE_DETAIL.missing_key };
     }

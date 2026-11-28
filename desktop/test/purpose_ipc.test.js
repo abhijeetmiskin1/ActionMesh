@@ -347,3 +347,71 @@ test('every modified JS file is syntactically valid', () => {
   execFileSync(process.execPath, ['--check', path.join(APP_DIR, 'browser_window.js')], { stdio: 'pipe' });
   execFileSync(process.execPath, ['--check', path.join(APP_DIR, 'browser_channel.js')], { stdio: 'pipe' });
 });
+
+// -- model discovery through the real IPC surface --------------------------------
+//
+// The discovery handler is thin, but three things about it are easy to get wrong and
+// invisible until someone relies on them: it must select the lane's *own* credential
+// (never another lane's), it must pass the typed-but-unsaved key through for the
+// endpoint the person is still configuring, and it must not turn a failure into an
+// empty list. The transport is replaced on the real providers module, so the handler
+// itself runs unmodified.
+
+test('discovery asks with this lane\'s key and endpoint, and reports a failure honestly', async () => {
+  const { invoke } = await app();
+  await invoke('purpose:configure', {
+    purpose: 'reasoning', provider: 'openai_compatible', model: 'local-model',
+    baseUrl: 'http://127.0.0.1:1234/v1', apiKey: OTHER_KEY,
+  });
+  await invoke('purpose:configure', {
+    purpose: 'chat', provider: 'openai_compatible', model: 'chat-model',
+    baseUrl: 'https://gateway.example.com/v1', apiKey: KEY,
+  });
+
+  const providers = require(path.join(APP_DIR, 'providers.js'));
+  const realListModels = providers.listModels;
+  const seen = [];
+  try {
+    providers.listModels = async (config) => {
+      seen.push(config);
+      return { state: 'connected', text: 'Connected', detail: '', models: ['local-model'] };
+    };
+    const answer = await invoke('purpose:models', { purpose: 'reasoning' });
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.equal(answer.provider, 'openai_compatible');
+    assert.deepEqual(answer.models, ['local-model']);
+    // The Reasoning lane's own key and endpoint — not the remote chat lane's.
+    assert.equal(seen[0].apiKey, OTHER_KEY);
+    assert.equal(seen[0].baseUrl, 'http://127.0.0.1:1234/v1');
+
+    // A failure carries no list at all, so a renderer cannot mistake it for "none".
+    providers.listModels = async () => ({
+      state: 'provider_unavailable', text: 'Provider unavailable',
+      detail: 'Could not reach the provider.',
+    });
+    const failed = await invoke('purpose:models', { purpose: 'reasoning' });
+    assert.equal(failed.ok, true);
+    assert.equal(failed.state, 'provider_unavailable');
+    assert.equal('models' in failed, false);
+  } finally {
+    providers.listModels = realListModels;
+  }
+});
+
+test('discovery refuses an unknown purpose before it reaches the transport', async () => {
+  const { invoke } = await app();
+  const providers = require(path.join(APP_DIR, 'providers.js'));
+  const realListModels = providers.listModels;
+  let calls = 0;
+  try {
+    providers.listModels = async () => { calls += 1; return { state: 'connected', models: [] }; };
+    for (const purpose of ['admin', '', null, 7]) {
+      const answer = await invoke('purpose:models', { purpose });
+      assert.equal(answer.ok, false);
+      assert.equal(answer.error, 'unknown purpose');
+    }
+    assert.equal(calls, 0);
+  } finally {
+    providers.listModels = realListModels;
+  }
+});

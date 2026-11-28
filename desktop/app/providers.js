@@ -208,6 +208,54 @@ function specFor(id, purpose) {
   return specsFor(purpose).find((spec) => spec.id === wanted) || null;
 }
 
+/**
+ * Whether this provider genuinely needs a credential for *this* configuration.
+ *
+ * The table says `openai_compatible` requires a key, and for a remote gateway it
+ * does. But LM Studio, Ollama's compatible endpoint and other local runtimes on a
+ * loopback address routinely accept requests with no key at all, and refusing them
+ * would mean the one class of provider the privacy rules are most careful about is
+ * the one that cannot be used. So the requirement is relaxed only for the exact
+ * loopback form this file already pins: `http://` on 127.0.0.1, localhost or ::1.
+ * Everything remote still needs one, because an unauthenticated remote call is not
+ * a configuration this app should make easy.
+ *
+ * This lives here, beside `compatibleEndpoint`, so the probe, generation, discovery
+ * and the bridge all ask the same function instead of each spelling the rule out.
+ */
+function needsKey(spec, provider, baseUrl) {
+  if (!spec) return false;
+  if (spec.requiresKey === false) return false;
+  const id = String(provider || '').trim();
+  if (id !== 'openai_compatible') return true;
+  return !isLoopbackBaseUrl(baseUrl);
+}
+
+/** True only for the loopback forms `endpointError` already allows over plain HTTP. */
+function isLoopbackBaseUrl(baseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(baseUrl || '').trim());
+  } catch {
+    return false;
+  }
+  return parsed.protocol === 'http:'
+    && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+    && !parsed.username && !parsed.password;
+}
+
+/**
+ * The auth header for an OpenAI-compatible call, or none at all.
+ *
+ * A local runtime that accepts keyless requests should receive no `Authorization`
+ * header, not `Bearer ` with an empty token: the latter is a malformed credential and
+ * some servers reject the request for it. Every other provider still sends its key,
+ * because `needsKey` has already refused a keyless call to those.
+ */
+function compatibleHeaders(apiKey) {
+  return apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+}
+
 /** A short sentence for a state; the only thing the renderer ever shows. */
 const STATE_TEXT = {
   not_configured: 'Not configured',
@@ -242,14 +290,18 @@ function keyIsHeaderSafe(apiKey) {
 }
 
 /**
- * One POST, https only, port 443 only, bounded, no redirects.
+ * One request, https only, port 443 only, bounded, no redirects.
  *
  * `requestImpl` exists for the tests: injecting an https.request-shaped function is the
  * only way to prove the classification table without touching the network. `agent:
  * false` gives every probe its own connection, so a probe never reuses a pooled socket
  * and the transport has exactly the lifecycle this file describes.
+ *
+ * `method` defaults to POST because every provider *call* is one; model discovery is
+ * the one read, and it passes GET. Both share this function so the URL checks, the
+ * loopback pinning and the timeout clamp cannot diverge between writing and reading.
  */
-function post(url, headers, body, timeoutSeconds, requestImpl, maxBody) {
+function send(method, url, headers, body, timeoutSeconds, requestImpl, maxBody) {
   const timeoutMs = Math.round(clampTimeoutSeconds(timeoutSeconds) * 1000);
   const ceiling = Number.isFinite(maxBody) && maxBody > 0 ? maxBody : MAX_BODY;
   return new Promise((resolve) => {
@@ -275,12 +327,15 @@ function post(url, headers, body, timeoutSeconds, requestImpl, maxBody) {
     }
 
     const local = parsed.protocol === 'http:';
-    const send = requestImpl || (local ? http.request : https.request);
-    const payload = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body), 'utf8');
+    const impl = requestImpl || (local ? http.request : https.request);
+    const hasBody = body !== undefined;
+    const payload = !hasBody
+      ? null
+      : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body), 'utf8');
     let req;
     try {
-      req = send({
-        method: 'POST',
+      req = impl({
+        method,
         protocol: parsed.protocol,
         hostname: local ? '127.0.0.1' : parsed.hostname,
         port: local ? Number(parsed.port || 80) : ALLOWED_PORT,
@@ -288,7 +343,7 @@ function post(url, headers, body, timeoutSeconds, requestImpl, maxBody) {
         headers: {
           'content-type': 'application/json',
           ...headers,
-          'content-length': payload.length,
+          ...(hasBody ? { 'content-length': payload.length } : {}),
         },
         timeout: timeoutMs,
         agent: false,
@@ -329,12 +384,164 @@ function post(url, headers, body, timeoutSeconds, requestImpl, maxBody) {
       }
     });
     try {
-      req.write(payload);
+      if (payload) req.write(payload);
       req.end();
     } catch {
       done({ kind: 'network', status: 0 });
     }
   });
+}
+
+/** The POST-shaped call every provider request has always used. */
+function post(url, headers, body, timeoutSeconds, requestImpl, maxBody) {
+  return send('POST', url, headers, body, timeoutSeconds, requestImpl, maxBody);
+}
+
+/** The GET used only by model discovery: a read, so it carries no body. */
+function get(url, headers, timeoutSeconds, requestImpl, maxBody) {
+  return send('GET', url, headers, undefined, timeoutSeconds, requestImpl, maxBody);
+}
+
+/**
+ * The models an endpoint says it serves.
+ *
+ * Discovery is a *read*, and it is advisory: the model id a request will use is typed
+ * by the person and stored. So a failure here reports what happened and offers no
+ * list, rather than inventing one or falling back to a built-in table that would look
+ * like the endpoint's own answer.
+ *
+ * Where each dialect keeps the list:
+ *
+ *  * OpenAI, and whatever speaks its protocol (LM Studio, Ollama's compatible
+ *    endpoint, DeepSeek, and a 9Router-style gateway in front of any of them), answer
+ *    ``GET /v1/models`` with ``{data: [{id}]}``;
+ *  * Anthropic answers ``GET /v1/models`` with the same envelope but needs its
+ *    ``x-api-key``/version headers, and has no ``/chat/completions`` at all;
+ *  * Gemini keeps models under a different path and envelope entirely.
+ *
+ * Nothing here dials a host that was not in the lane's configuration, and nothing
+ * returns a key. A response that does not match the expected envelope is reported as
+ * a failure — guessing at a list would make "discovery" a fiction.
+ *
+ * A gateway that is not any of these (9Router in front of arbitrary providers, for
+ * one) is configured as ``openai_compatible``: its base URL decides whether it is
+ * loopback, and its own provenance declaration decides whether it counts as local.
+ * The provider table deliberately does not grow one entry per gateway.
+ */
+const MODELS_BY_PROVIDER = {
+  anthropic: { style: 'anthropic' },
+  openai: { style: 'openai' },
+  gemini: { style: 'gemini' },
+  openai_compatible: { style: 'openai_compatible' },
+};
+
+/**
+ * Trim, bound, de-duplicate and drop entries that are not usable model ids.
+ *
+ * Model ids are text an endpoint chose, so they are treated as untrusted input rather
+ * than as data this app produced. A remote endpoint can echo the request back in a
+ * field — the same reason no error body is ever surfaced — so an id that merely
+ * contains the credential is dropped instead of handed to the renderer. The shape is
+ * also bounded: a model id is a token, not a paragraph.
+ */
+function normaliseModels(entries, apiKey) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of entries) {
+    const id = String(raw || '').trim();
+    if (!id || id.length > 120 || seen.has(id)) continue;
+    if (!/^[\w.:/@+-]+$/.test(id)) continue;
+    if (apiKey && id.includes(apiKey)) continue;
+    seen.add(id);
+    out.push(id);
+    // A picker longer than this is not a picker; the person can still type the id.
+    if (out.length >= 200) break;
+  }
+  return out.sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * List the models an endpoint reports.
+ *
+ * @param {{provider:string, baseUrl:string, apiKey:string, timeoutSeconds:number}} config
+ * @param {{request?:Function}} [options]  https.request-shaped, injected by tests
+ * @returns {Promise<{state:string, text:string, detail:string, models?:string[]}>}
+ */
+async function listModels(config, options = {}) {
+  const source = config && typeof config === 'object' ? config : {};
+  const provider = String(source.provider || '').trim();
+  const baseUrl = String(source.baseUrl || '').trim();
+  const apiKey = String(source.apiKey || '').trim();
+  const requestImpl = options && options.request;
+
+  const spec = specFor(provider, source.purpose);
+  if (!spec) return result('not_configured', 'Choose a provider first.');
+  if (!spec.implemented) {
+    return result('provider_unavailable', spec.unavailableReason || 'This provider is not implemented.');
+  }
+  if (needsKey(spec, provider, baseUrl) && !apiKey) {
+    return result('missing_key', 'No API key is stored for this provider.');
+  }
+  if (apiKey && !keyIsHeaderSafe(apiKey)) {
+    return result('not_configured', 'The stored API key contains characters that cannot be sent in a header.');
+  }
+
+  let url;
+  let headers;
+  let style;
+  if (provider === 'anthropic') {
+    style = MODELS_BY_PROVIDER.anthropic.style;
+    url = 'https://api.anthropic.com/v1/models';
+    headers = { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
+  } else if (provider === 'openai') {
+    style = MODELS_BY_PROVIDER.openai.style;
+    url = 'https://api.openai.com/v1/models';
+    headers = { authorization: `Bearer ${apiKey}` };
+  } else if (provider === 'gemini') {
+    style = MODELS_BY_PROVIDER.gemini.style;
+    url = 'https://generativelanguage.googleapis.com/v1beta/models'
+      + `?key=${encodeURIComponent(apiKey)}`;
+    headers = {};
+  } else if (provider === 'openai_compatible') {
+    style = MODELS_BY_PROVIDER.openai_compatible.style;
+    if (!baseUrl) return result('not_configured', 'Enter the endpoint base URL.');
+    const endpoint = compatibleEndpoint(baseUrl, 'models');
+    if (endpoint.error) return result('provider_unavailable', endpoint.error);
+    url = endpoint.url;
+    headers = compatibleHeaders(apiKey);
+  } else {
+    return result('provider_unavailable', 'This provider is not implemented.');
+  }
+
+  const reply = await get(
+    url, headers, source.timeoutSeconds, requestImpl, MAX_GENERATION_BODY
+  );
+  const verdict = classify(reply);
+  if (verdict.state !== 'connected') return verdict;
+
+  let body;
+  try { body = JSON.parse(reply.body); } catch { /* fall through */ }
+  let entries = [];
+  if (style === 'gemini') {
+    const rows = body && Array.isArray(body.models) ? body.models : null;
+    if (!rows) return result('provider_unavailable', 'The endpoint did not return a model list.');
+    for (const row of rows) {
+      // Gemini reports "models/gemini-2.0-flash"; the id a request uses is the suffix.
+      const name = row && typeof row.name === 'string' ? row.name : '';
+      if (name) entries.push(name.replace(/^models\//, ''));
+    }
+  } else {
+    const rows = body && Array.isArray(body.data) ? body.data : null;
+    if (!rows) return result('provider_unavailable', 'The endpoint did not return a model list.');
+    for (const row of rows) {
+      if (row && typeof row.id === 'string') entries.push(row.id);
+    }
+  }
+  const models = normaliseModels(entries, apiKey);
+  if (!models.length) {
+    return result('provider_unavailable', 'The endpoint reported no usable model ids.');
+  }
+  return { ...result('connected', ''), models };
 }
 
 /** Status → state. The body is never consulted, so it can never be echoed. */
@@ -457,7 +664,7 @@ async function test(config, options = {}) {
   // No key, no call. This is both the honest state and the one that stops a
   // half-configured provider from ever reaching the network. Checked before the model
   // so a missing credential is always what the header reports, whatever else is blank.
-  if (spec.requiresKey && !apiKey) {
+  if (needsKey(spec, provider, baseUrl) && !apiKey) {
     return result('missing_key', 'No API key is stored for this provider.');
   }
   if (apiKey && !keyIsHeaderSafe(apiKey)) {
@@ -503,7 +710,7 @@ async function test(config, options = {}) {
     if (endpoint.error) return result('provider_unavailable', endpoint.error);
     probe = await post(
       endpoint.url,
-      { authorization: `Bearer ${apiKey}` },
+      compatibleHeaders(apiKey),
       { model: chosen, max_tokens: 1, stream: false, messages: [{ role: 'user', content: 'ping' }] },
       source.timeoutSeconds,
       requestImpl,
@@ -711,7 +918,7 @@ async function generate(config, request, options = {}) {
 
   // Same rule as the probe, and for the same reason: no key, no call. Checked before the
   // model so a missing credential is always what the UI reports.
-  if (spec.requiresKey && !apiKey) {
+  if (needsKey(spec, provider, baseUrl) && !apiKey) {
     return generationResult('missing_key', 'No API key is stored for this provider.');
   }
   if (apiKey && !keyIsHeaderSafe(apiKey)) {
@@ -800,7 +1007,7 @@ async function generate(config, request, options = {}) {
     if (endpoint.error) return generationResult('provider_unavailable', endpoint.error);
     probe = await post(
       endpoint.url,
-      { authorization: `Bearer ${apiKey}` },
+      compatibleHeaders(apiKey),
       {
         model: chosen,
         max_tokens: maxTokens,
@@ -881,6 +1088,7 @@ module.exports = {
   test,
   generate,
   transcribe,
+  listModels,
   _withRequest,
   STATE_TEXT,
   MAX_BODY,
@@ -888,4 +1096,6 @@ module.exports = {
   DEFAULT_TIMEOUT_S,
   GENERATION_TIMEOUT_S,
   compatibleEndpoint,
+  needsKey,
+  isLoopbackBaseUrl,
 };

@@ -4677,7 +4677,7 @@ const REQUIRED_IDS = [
   'railDot', 'railStatus', 'railVersion', 'railShortcut', 'streamPill', 'toast',
   'homeProviderKv', 'settingsProviderKv', 'providerStatus',
   'providerModal', 'providerModalTitle', 'cfgProvider', 'cfgModel',
-  'cfgTest', 'cfgSave', 'cfgRemove', 'cfgApiKey', 'cfgStatus',
+  'cfgTest', 'cfgSave', 'cfgRemove', 'cfgApiKey', 'cfgStatus', 'cfgModels',
 ];
 
 const PURPOSE_LABELS = {
@@ -5012,6 +5012,8 @@ function applyProviderChoice() {
     : 'Test Connection calls the provider adapter for real — a stored key alone is not "connected".';
   byId('cfgTest').disabled = !spec || !spec.implemented;
   byId('cfgSave').disabled = !spec || !spec.implemented;
+  const modelsButton = byId('cfgModels');
+  if (modelsButton) modelsButton.disabled = !spec || !spec.implemented;
   // "Default" is the legacy single-provider notion — the planner's chat choice.
   // It is honest only for the chat lane.
   const def = byId('cfgDefault');
@@ -5038,6 +5040,43 @@ function providerPayload() {
     apiKey: byId('cfgApiKey').value,
     timeoutSeconds: Number(byId('cfgTimeout').value) || 12,
   };
+}
+
+/**
+ * Ask the endpoint which models it serves, and offer them in the datalist.
+ *
+ * Discovery is advisory and does not save: it fills the model box so a person can
+ * pick from what the endpoint actually reports instead of guessing an id. A failure
+ * says what happened and leaves the datalist alone — an empty list would read as
+ * "this endpoint has no models", which is a different claim from "I could not ask".
+ */
+async function loadProviderModels() {
+  const button = byId('cfgModels');
+  button.disabled = true;
+  setCfgStatus('connecting', 'asking the endpoint for its model list');
+  try {
+    const answer = await bridge.purposeModels(providerPayload());
+    if (!answer || !answer.ok) {
+      setCfgStatus('provider_unavailable', (answer && answer.error) || 'the main process refused the request');
+      return;
+    }
+    if (answer.state !== 'connected' || !Array.isArray(answer.models)) {
+      setCfgStatus(answer.state || 'provider_unavailable', answer.detail || '');
+      return;
+    }
+    const list = byId('cfgModelOptions');
+    clear(list);
+    for (const id of answer.models) list.append(el('option', { value: id }));
+    // Only fill an empty box: overwriting a typed id with the first listed model would
+    // silently change which model the next Save stores.
+    const input = byId('cfgModel');
+    if (!input.value && answer.models.length === 1) input.value = answer.models[0];
+    setCfgStatus('connected', `${answer.models.length} model(s) reported by the endpoint`);
+  } catch (error) {
+    setCfgStatus('provider_unavailable', error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function testProviderConnection() {
@@ -5259,6 +5298,7 @@ function wireProvider() {
   });
 
   on('cfgProvider', 'change', applyProviderChoice);
+  on('cfgModels', 'click', loadProviderModels);
   on('cfgTest', 'click', testProviderConnection);
   on('cfgSave', 'click', saveProviderConfig);
   on('cfgRemove', 'click', removeProviderKey);

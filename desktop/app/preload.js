@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('actionmesh', {
   purposeStatus: (purpose) => ipcRenderer.invoke('purpose:status', purpose),
   purposeConfigure: (payload) => ipcRenderer.invoke('purpose:configure', payload),
   purposeTest: (payload) => ipcRenderer.invoke('purpose:test', payload),
+  purposeModels: (payload) => ipcRenderer.invoke('purpose:models', payload),
   purposeRemove: (payload) => ipcRenderer.invoke('purpose:remove', payload),
   purposeSetModel: (payload) => ipcRenderer.invoke('purpose:model', payload),
   purposeSetDefault: (payload) => ipcRenderer.invoke('purpose:default', payload),

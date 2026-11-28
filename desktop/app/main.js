@@ -632,7 +632,7 @@ function purposeStatus(purpose) {
   } else if (!spec.implemented) {
     state = 'provider_unavailable';
     detail = spec.unavailableReason || 'This provider is not implemented.';
-  } else if (spec.requiresKey && !hasKey) {
+  } else if (providers.needsKey(spec, fields.provider, fields.endpoint) && !hasKey) {
     state = 'missing_key';
     detail = 'No API key is stored for this provider.';
   } else if (last) {
@@ -1075,6 +1075,36 @@ function registerIpc() {
     settings.update(update);
     lastPurposeTests.delete(p);
     return { ok: true, purpose: p, settings: settings.public(), status: purposeStatus(p) };
+  });
+
+  ipcMain.handle('purpose:models', async (_event, payload) => {
+    if (!payload || typeof payload !== 'object') return { ok: false, error: 'no configuration' };
+    const p = validPurpose(payload.purpose);
+    if (!p) return { ok: false, error: 'unknown purpose' };
+    const fields = purposeFields(p);
+    // The stored provider is the fallback, exactly as Test Connection does: a caller
+    // that only names the lane is asking about the lane's current configuration.
+    const wanted = String(payload.provider || fields.provider || '');
+    const spec = providers.specFor(wanted, p);
+    if (!spec || !spec.implemented) {
+      return { ok: false, error: (spec && spec.unavailableReason) || 'This provider is not implemented.' };
+    }
+    // A key typed but not saved is used ephemerally, exactly like Test Connection:
+    // the person is about to press Save, and requiring a save first would make the
+    // button useless for the one endpoint whose list they need to choose a model from.
+    const typed = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
+    const current = fields.provider === spec.id ? fields : null;
+    const apiKey = typed || (current ? settings.secret(purposeSecretKey(p)) : '');
+    const outcome = await providers.listModels({
+      provider: spec.id,
+      baseUrl: String(payload.baseUrl || (current && current.endpoint) || ''),
+      apiKey,
+      timeoutSeconds: Number(payload.timeoutSeconds || fields.timeout || 12),
+      purpose: p,
+    });
+    // `models` is present only on success; a failure carries the classified state and
+    // a sentence, never an empty list that would read as "the endpoint has none".
+    return { ok: true, purpose: p, provider: spec.id, ...outcome };
   });
 
   ipcMain.handle('purpose:test', async (_event, payload) => {

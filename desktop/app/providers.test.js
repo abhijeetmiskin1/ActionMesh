@@ -564,3 +564,140 @@ test('generation refuses a prompt large enough to be a memory hazard', async () 
   assert.equal(out.state, 'not_configured');
   assert.deepEqual(calls, []);
 });
+
+// -- model discovery -------------------------------------------------------------
+//
+// Discovery is a read against the same closed transport, so the properties worth
+// pinning are the ones a "helpful" implementation would break: it must not invent a
+// list it did not receive, must not turn a failure into a success, must never leak
+// the key, and must actually use GET — a POST to /v1/models is not a read.
+
+function jsonReply(value) {
+  return { kind: 'response', status: 200, body: JSON.stringify(value) };
+}
+
+test('discovery lists an OpenAI-compatible endpoint with GET and no body', async () => {
+  const calls = [];
+  const out = await providers.listModels(
+    { provider: 'openai_compatible', baseUrl: 'http://localhost:1234/v1', apiKey: KEY },
+    { request: fakeRequest(jsonReply({ data: [{ id: 'b-model' }, { id: 'a-model' }] }), calls) },
+  );
+  assert.equal(out.state, 'connected');
+  assert.deepEqual(out.models, ['a-model', 'b-model'], 'sorted, de-duplicated');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].path, '/v1/models');
+  assert.equal(calls[0].hostname, '127.0.0.1');
+  assert.equal(calls[0].port, 1234);
+  assert.equal(calls[0].body, undefined, 'a GET carries no body');
+  assert.equal(calls[0].headers['content-length'], undefined);
+});
+
+test('discovery reads the Anthropic and Gemini envelopes correctly', async () => {
+  const seen = [];
+  const anthropic = await providers.listModels(
+    { provider: 'anthropic', apiKey: KEY },
+    { request: fakeRequest(jsonReply({ data: [{ id: 'claude-opus-5-5' }] }), seen) },
+  );
+  assert.deepEqual(anthropic.models, ['claude-opus-5-5']);
+  assert.equal(seen[0].hostname, 'api.anthropic.com');
+  assert.equal(seen[0].path, '/v1/models');
+  assert.equal(seen[0].headers['x-api-key'], KEY);
+
+  const gemini = await providers.listModels(
+    { provider: 'gemini', apiKey: KEY },
+    { request: fakeRequest(jsonReply({ models: [{ name: 'models/gemini-2.0-flash' }] }), seen) },
+  );
+  // The id a *request* uses is the suffix, not the resource name.
+  assert.deepEqual(gemini.models, ['gemini-2.0-flash']);
+});
+
+test('a missing key blocks a remote endpoint but not a loopback runtime', async () => {
+  const calls = [];
+  const remote = await providers.listModels(
+    { provider: 'openai_compatible', baseUrl: 'https://gateway.example.com/v1', apiKey: '' },
+    { request: fakeRequest(jsonReply({ data: [] }), calls) },
+  );
+  assert.equal(remote.state, 'missing_key');
+  assert.deepEqual(calls, [], 'a remote endpoint must not be dialled without a credential');
+  assert.equal(remote.models, undefined);
+
+  // LM Studio and the like answer with no key on loopback; refusing them would make
+  // the provider class the privacy rules care most about the one that cannot be used.
+  const local = await providers.listModels(
+    { provider: 'openai_compatible', baseUrl: 'http://localhost:1234/v1', apiKey: '' },
+    { request: fakeRequest(jsonReply({ data: [{ id: 'local-model' }] }), calls) },
+  );
+  assert.equal(local.state, 'connected');
+  assert.deepEqual(local.models, ['local-model']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'GET');
+});
+
+test('a failed discovery reports the failure and offers no list', async () => {
+  for (const reply of [
+    { kind: 'response', status: 401, body: '{}' },
+    { kind: 'response', status: 500, body: '{}' },
+    { kind: 'network', code: 'ECONNREFUSED' },
+    { kind: 'timeout' },
+  ]) {
+    const out = await providers.listModels(
+      { provider: 'openai_compatible', baseUrl: 'http://localhost:1234/v1', apiKey: KEY },
+      { request: fakeRequest(reply) },
+    );
+    assert.notEqual(out.state, 'connected');
+    assert.equal(out.models, undefined, `${out.state} must not carry a model list`);
+  }
+});
+
+test('a 2xx that is not a model list is a failure, not an empty success', async () => {
+  for (const body of ['not json', '{}', '{"data":"nope"}', '{"data":[]}', '{"data":[{"id":""}]}']) {
+    const out = await providers.listModels(
+      { provider: 'openai_compatible', baseUrl: 'http://localhost:1234/v1', apiKey: KEY },
+      { request: fakeRequest(ok(body)) },
+    );
+    assert.equal(out.state, 'provider_unavailable', body);
+    assert.equal(out.models, undefined, body);
+  }
+});
+
+test('discovery never places the key in its result', async () => {
+  const out = await providers.listModels(
+    { provider: 'openai_compatible', baseUrl: 'http://localhost:1234/v1', apiKey: KEY },
+    { request: fakeRequest(jsonReply({ data: [{ id: `model-${KEY}` }] })) },
+  );
+  assert.ok(!JSON.stringify(out).includes(KEY), 'a model id echoing the key must not leak');
+});
+
+test('discovery is refused for an unimplemented provider without a call', async () => {
+  const calls = [];
+  const out = await providers.listModels(
+    { provider: 'ollama' },
+    { request: fakeRequest(jsonReply({ data: [] }), calls) },
+  );
+  assert.equal(out.state, 'provider_unavailable');
+  assert.deepEqual(calls, []);
+});
+
+test('a keyless loopback call sends no Authorization header, not an empty Bearer', async () => {
+  // `Bearer ` with no token is a malformed credential, and a strict local server can
+  // reject it. The keyless path must look keyless on the wire.
+  const calls = [];
+  const base = { provider: 'openai_compatible', model: 'local', baseUrl: 'http://127.0.0.1:1234/v1', apiKey: '' };
+  await providers.test(base, { request: fakeRequest(ok(), calls) });
+  await providers.generate(
+    base,
+    { purpose: 'plan', system: 's', user: 'u' },
+    { request: fakeRequest(openAiMessage(JSON.stringify(PLAN_ANSWER)), calls) },
+  );
+  await providers.listModels(base, { request: fakeRequest(jsonReply({ data: [{ id: 'm' }] }), calls) });
+  assert.equal(calls.length, 3);
+  for (const call of calls) {
+    assert.equal(call.headers.authorization, undefined, 'no key means no auth header');
+  }
+
+  // The same endpoint *with* a key still authenticates.
+  const keyed = [];
+  await providers.test({ ...base, apiKey: KEY }, { request: fakeRequest(ok(), keyed) });
+  assert.equal(keyed[0].headers.authorization, `Bearer ${KEY}`);
+});
