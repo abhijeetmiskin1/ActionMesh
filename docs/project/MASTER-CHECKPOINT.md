@@ -141,13 +141,32 @@ inline — it does not take a service id.
 
 ## Next executable requirement
 
-**Open Mission Control in a real window.** Every call the view makes is live-verified
-against a real backend (17/17), and the renderer module is unit-tested, but no person has
-opened the view: a GUI cannot be inspected from a script. `npm start` in `desktop/` opens
-the app; the view is the **Missions** tab. Create a template mission for a disposable
-service and confirm the list, detail, incidents and receipts render real values. That
-converts the renderer from `VERIFIED_UNIT` to `VERIFIED_NATIVE_UI`, or finds what a DOM
-harness cannot.
+**Compensation authority review, continued.** Three holes are closed (see below); what
+remains is B-04: the per-run effect scope that lets an undo precondition on what the
+apply wrote is in memory, so a restart between an interrupted apply and its rollback
+loses it. The `operation_journal` and `operation_captures` tables exist and
+`uncertain_operations()` reads them, but the apply path does not write to them.
+
+## Security review — findings and repairs (2026-11-29)
+
+Found by reviewing the routes against `/execute`, not by a test failing.
+
+1. **A request body could supply the policy it was judged by.** `_context` accepted
+   `policy` from a payload. The ParallelWorld apply built its own allow rules from the
+   graph it had just made, so a HIGH-risk write and a rollback could run with no
+   `file.write` consent — while `/execute` of the same capability was denied. The
+   session runner had the same shape through a persisted `run_policy`. Fixed: every
+   consequential route passes the standing policy, a payload policy is refused, and
+   `run_policy` is removed from the model. 70 tests depended on the old shape and were
+   repaired to install a policy and a consent, which is what a deployment does.
+2. **`device.files.create` overwrote existing files.** It opened `O_TRUNC`, so creating
+   an existing path destroyed its content and reported "created" — while a preview of the
+   same plan refuses exactly that. It now opens `O_EXCL` and refuses with a typed
+   conflict; replacing a file is an edit.
+3. **A refused approval was un-claimed and advertised.** On refusal the route put the
+   binding back to `pending` while dropping the parked execution, so the action offered
+   an approval that could no longer happen. A refusal now records `refused` and stays
+   closed.
 
 ## Remaining (not started or partial)
 
