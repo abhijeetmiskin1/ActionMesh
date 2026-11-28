@@ -91,6 +91,14 @@ DENIED_RELATIVE_PREFIXES: tuple[str, ...] = (
 #: the phone is the least trusted place to read them from.
 DENIED_SECRETFLE_PREFIXES: tuple[str, ...] = (".env",)
 
+#: ``.env.example`` and friends are the credential file's *template*: it is committed
+#: on purpose and holds placeholders rather than secrets. Denying it would refuse a
+#: standard repository shape for no protection, so the check-then-match also has to
+#: look at this set.
+TEMPLATE_ENV_SUFFIXES: frozenset[str] = frozenset(
+    {"example", "template", "sample", "dist", "defaults"}
+)
+
 #: ``C:\`` or ``D:`` as the start of a path.
 _DRIVE_LETTER = re.compile(r"^[A-Za-z]:")
 #: Percent-encoded ``.`` ``/`` ``\`` — the canonical smuggling alphabet for paths.
@@ -101,6 +109,15 @@ _MAX_COMPONENTS = 256
 
 def _fail(reason: str, supplied: object) -> NoReturn:
     raise PathEscape(f"{reason}: {supplied!r}")
+
+
+def _is_env_template(base: str) -> bool:
+    """True for ``.env.example`` / ``.env.local.template`` and other committed templates.
+
+    The template's *suffix* decides, not the stem, so ``.env.local`` (a real local
+    secret file) stays denied while ``.env.local.example`` does not.
+    """
+    return base.rsplit(".", 1)[-1] in TEMPLATE_ENV_SUFFIXES
 
 
 @dataclass(frozen=True)
@@ -234,8 +251,32 @@ class Workspace:
                 _fail("this location is not readable or writable", supplied)
         base = components[-1].lower()
         for denied in DENIED_SECRETFLE_PREFIXES:
-            if base == denied or base.startswith(denied + "."):
+            if base == denied or (base.startswith(denied + ".") and not _is_env_template(base)):
                 _fail("environment and secret files are not exposed", supplied)
+
+    def is_denied(self, relative: str) -> bool:
+        """True when ``relative`` names a location this workspace refuses to expose.
+
+        A caller that enumerates a tree needs to tell "this name is secret" apart
+        from "this name escapes the root": the first is an expected omission worth
+        reporting, the second is a failure. Deciding it by matching error text
+        would break the moment a message is reworded, so the decision itself is
+        what gets exposed here.
+        """
+        components = [part for part in relative.replace(os.sep, "/").split("/") if part]
+        if not components:
+            return False
+        lowered = [part.lower() for part in components]
+        if any(part in DENIED_BASENAMES or part in self._extra for part in lowered):
+            return True
+        joined = "/".join(lowered)
+        if any(joined == denied or joined.startswith(denied + "/") for denied in DENIED_RELATIVE_PREFIXES):
+            return True
+        base = lowered[-1]
+        return any(
+            base == denied or (base.startswith(denied + ".") and not _is_env_template(base))
+            for denied in DENIED_SECRETFLE_PREFIXES
+        )
 
     # -- mutation-safe walking --------------------------------------------
     def open_fd(self, resolved: ResolvedPath, flags: int, *, create_mode: int = 0o600) -> int:

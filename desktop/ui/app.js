@@ -2392,6 +2392,14 @@ async function refreshDevices() {
             el('dt', { text: 'Last heartbeat' }), el('dd', { text: device.last_seen ? timeAgo(device.last_seen) : 'never' }),
             el('dt', { text: 'Capabilities' }), el('dd', { text: String((device.capabilities || []).length) }),
             el('dt', { text: 'Risk ceiling' }), el('dd', { text: device.risk_ceiling || 'unknown' }),
+            el('dt', { text: 'Agent' }), el('dd', { text: device.agent_version || 'not reporting' }),
+            el('dt', { text: 'Can be routed work' }), el('dd', {
+              text: device.online && (device.capabilities || []).length
+                ? 'yes — online, with advertised capabilities'
+                : device.online
+                  ? 'no — online but advertises nothing'
+                  : 'no — offline, nothing will be queued',
+            }),
             el('dt', { text: 'Active executions' }), el('dd', { text: active === null ? 'unknown' : String(active) }),
             el('dt', { text: 'Device id' }), el('dd', { text: device.device_id }),
           ]),
@@ -2407,7 +2415,15 @@ async function refreshDevices() {
       refresh.addEventListener('click', () => refreshDevices());
       const details = el('button', { class: 'btn ghost small', type: 'button', text: 'Details' });
       details.addEventListener('click', () => {
-        toast(`${device.device_id} · ${device.kind} · enrolled ${device.enrolled ? 'yes' : 'no'} · agent ${device.agent_version || 'unknown'}`, '');
+        const caps = device.capabilities || [];
+        // The advertised list is what the device *claims* it can serve; the
+        // registry checks it at dispatch time against what this build implements.
+        toast(
+          `${device.device_id} · ${device.kind} · agent ${device.agent_version || 'unknown'}`
+          + ` · ceiling ${device.risk_ceiling || 'unknown'}`
+          + ` · advertises ${caps.length ? caps.join(', ') : 'nothing yet'}`,
+          '',
+        );
       });
       const pair = el('button', { class: 'btn ghost small', type: 'button', text: 'Pair' });
       pair.addEventListener('click', () => {

@@ -26,7 +26,7 @@ test('bundle integrity gate accepts matching staging and packaged sources', asyn
   const app = path.join(scratch, 'ActionMesh.app');
   const resources = path.join(app, 'Contents', 'Resources');
   for (const relative of integrity.PYTHON_FILES) {
-    copyRelative(repoRoot, staging, relative, `app/${relative}`);
+    copyRelative(repoRoot, staging, relative, integrity.stagedPythonPath(relative));
   }
   for (const relative of integrity.ELECTRON_FILES) copyRelative(desktopRoot, appSource, relative);
 
@@ -34,7 +34,7 @@ test('bundle integrity gate accepts matching staging and packaged sources', asyn
   integrity.verifyStaging(repoRoot, staging, manifest);
   fs.mkdirSync(path.join(resources, 'runtime'), { recursive: true });
   for (const relative of integrity.PYTHON_FILES) {
-    copyRelative(staging, path.join(resources, 'runtime'), `app/${relative}`);
+    copyRelative(staging, path.join(resources, 'runtime'), integrity.stagedPythonPath(relative));
   }
   fs.writeFileSync(
     path.join(resources, 'runtime', 'build-manifest.json'),

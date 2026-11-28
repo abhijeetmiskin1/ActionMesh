@@ -26,10 +26,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 from actionmesh.core.devices import (
     EXECUTION_KINDS,
@@ -103,6 +104,34 @@ DEFAULT_RETRYABLE = frozenset(
     }
 )
 
+
+
+class CancelledAfterClaim(RuntimeError):
+    """An execution was cancelled after its work had already been handed to an agent.
+
+    Distinct from a plain rejection because the side effect may already have
+    happened: the agent was told to run it, and it may have. Recording "cancelled"
+    would claim knowledge this process does not have, so the completion is refused
+    and the run keeps its own state.
+    """
+
+
+@dataclass
+class RemoteHandoff:
+    """One authorized node waiting for its target device's own agent to claim it.
+
+    The parameters are held here rather than in the record on purpose: the record is
+    what a history view reads, and an action's arguments can carry a path or a
+    command. An agent receives them only after proving it is the device the node was
+    addressed to.
+    """
+
+    execution_id: str
+    node_id: str
+    action_id: str
+    action_type: str
+    device_id: str
+    parameters: dict[str, Any]
 
 
 @dataclass
@@ -327,6 +356,14 @@ class ExecutionEngine:
         self._inflight: dict[str, asyncio.Future] = {}
         self._approvals: dict[str, ApprovalRequest] = {}
         self._records: dict[str, ExecutionRecord] = {}
+        #: Nodes an agent must run, keyed ``execution_id:node_id``. Guarded by
+        #: ``_remote_lock`` so a claim is exactly-once: two agents racing for the
+        #: same side effect cannot both win.
+        self._remote_nodes: dict[str, RemoteHandoff] | None = {}
+        self._remote_lock = threading.Lock()
+        #: Hand-offs already taken. A retry consults this so a claimed node is
+        #: reported unknown instead of being queued a second time.
+        self._claimed_remote: dict[str, dict[str, str]] = {}
         self._max_pending = max(1, int(max_pending))
         # Executions that stopped because a human has to answer. Insertion-ordered,
         # so the cap evicts the stalest rather than the newest.
@@ -1245,6 +1282,198 @@ class ExecutionEngine:
             device_id=wanted,
         )
 
+    def _target_can_be_reached(self, resolved: object) -> bool:
+        """Can the target device plausibly run this, right now?
+
+        Three things have to hold before handing work over, and each one is a
+        question the registry can answer rather than a hope:
+
+        * the device is enrolled (it has an identity, not just a name on a list);
+        * it is online by its own heartbeat, not by a record that has never beat;
+        * it advertises the capability this node needs.
+
+        A device failing any of these keeps the old behaviour: the run fails with a
+        reason a person can read. Queuing work for a device that will never claim it
+        would turn a clear refusal into a run that hangs and then reports unknown.
+        """
+        if self._target is None or self.devices is None:
+            return False
+        if not self._target.identity_id:
+            return False
+        if not self.devices.is_online(self._target):
+            return False
+        action = cast(Any, resolved).action
+        advertised = set(self._target.capabilities)
+        return action.type in advertised
+
+    def _hand_off_remote(
+        self,
+        graph: ActionGraph,
+        node: GraphNode,
+        execution_id: str,
+        resolved: object,
+        outcome: object,
+    ) -> NodeOutcome:
+        """Queue an authorized node for the target device's own agent.
+
+        Nothing here executes anything. The node has already passed the same risk
+        ceiling and the same policy verdict a local node does, and the record keeps
+        the parameters server-side so an agent receives an execution id, not an
+        argument vector. Two consequences worth stating:
+
+        * No second execution path exists. The agent calls back into the same
+          execution id, and its reported result is written to the record this
+          engine already owns.
+        * A retry re-enters this function only while the node has no claimed owner.
+          Once an agent claims it, the run is *unknown* rather than re-queued, which
+          is the only honest reading of "the request may already have touched the
+          world".
+        """
+        result = cast(NodeOutcome, outcome)
+        action = cast(Any, resolved).action
+        result.state = ActionState.EXECUTING
+        result.provider = f"remote:{self._target.device_id}" if self._target else "remote"
+        result.simulated = False
+        if self._remote_nodes is None:
+            self._remote_nodes = {}
+        device_id = self._target.device_id if self._target else ""
+        self._remote_nodes[f"{execution_id}:{node.node_id}"] = RemoteHandoff(
+            execution_id=execution_id,
+            node_id=node.node_id,
+            action_id=action.action_id,
+            action_type=action.type,
+            device_id=device_id,
+            parameters=dict(action.parameters),
+        )
+        self.events.publish(
+            MeshEvent(
+                event_type="node.awaiting_agent",
+                execution_id=execution_id,
+                action_id=action.action_id,
+                actor=self._actor.id if self._actor else "system",
+                payload={
+                    "node_id": node.node_id,
+                    "action_type": action.type,
+                    "device_id": device_id,
+                },
+            )
+        )
+        return result
+
+    def complete_remote(
+        self,
+        device_id: str,
+        execution_id: str,
+        *,
+        success: bool,
+        result: dict[str, Any] | None = None,
+        error: str = "",
+    ) -> ExecutionRecord:
+        """Record what a remote agent reports, without certifying it.
+
+        The agent is the *executor*, so its report is evidence, not a verdict. It is
+        stored with ``verified`` left False and the record is finalised as success or
+        failure by what the agent said happened; whether the intended state actually
+        holds is decided by the verification strategy, exactly as it is for a local
+        action. A repair or a side effect that reports "done" is therefore still
+        capable of being reported as unverified.
+
+        Raises ``KeyError`` when the device owns no such run, which is the guard
+        that stops one agent from writing another device's record.
+        """
+        with self._remote_lock:
+            claim = self._claimed_remote.get(execution_id)
+        if claim is None or claim.get("device_id") != device_id:
+            raise KeyError(
+                f"device {device_id!r} has no claimed execution {execution_id!r}"
+            )
+        # A cancellation that landed after the work was handed over still counts.
+        # The agent may already be performing it, so the honest answer is a refusal
+        # to *record* it as done -- the side effect's real state is unknown, and
+        # saying "cancelled" would be as much of a guess as saying "success".
+        if self.is_cancelled(execution_id) or self._cancel_requested_elsewhere(execution_id):
+            raise CancelledAfterClaim(
+                f"execution {execution_id!r} was cancelled after it was claimed"
+            )
+        record = self._records.get(execution_id)
+        if record is None:
+            record = ExecutionRecord(
+                execution_id=execution_id, device_id=device_id, device_name=device_id
+            )
+        record = self._stamp(record)
+        record.state = ActionState.SUCCESS if success else ActionState.FAILED
+        record.finished_at = _utcnow()
+        record.node_states = {claim["node_id"]: record.state.value}
+        if result is not None:
+            record.results = {claim["action_id"]: dict(result)}
+        if error:
+            record.error = error
+        self._records[execution_id] = record
+        if self.store is not None:
+            self.store.save_record(record)
+        self.events.publish(
+            MeshEvent(
+                event_type="execution.remote_completed",
+                execution_id=execution_id,
+                action_id=claim["action_id"],
+                actor=self._actor.id if self._actor else "system",
+                payload={
+                    "device_id": device_id,
+                    "state": record.state.value,
+                    "agent_reported_success": bool(success),
+                    # Stated explicitly so no reader can mistake an agent's own
+                    # report for independent confirmation.
+                    "independently_verified": False,
+                },
+            )
+        )
+        return record
+
+    def claim_remote(
+        self, device_id: str, *, execution_id: str = "", node_id: str = ""
+    ) -> RemoteHandoff | None:
+        """Claim one queued node for ``device_id``, or ``None`` if there is none.
+
+        This is the duplicate-execution guard. A hand-off leaves the queue exactly
+        once: the pop and the "claimed by" stamp happen under the engine's lock, so
+        two agents racing for the same node cannot both be told to run it. A second
+        claim finds nothing, which the route reports as "no work" rather than as an
+        error — an agent polling on a timer will usually be told that.
+
+        ``parameters`` are returned because the *authorized* agent is the thing that
+        must perform the action; they never travelled over a request from the
+        control plane's perspective, and the record of what was authorized stays
+        server-side in the audit chain.
+        """
+        with self._remote_lock:
+            if self._remote_nodes is None:
+                return None
+            for key, handoff in list(self._remote_nodes.items()):
+                if handoff.device_id != device_id:
+                    continue
+                if execution_id and handoff.execution_id != execution_id:
+                    continue
+                if node_id and handoff.node_id != node_id:
+                    continue
+                del self._remote_nodes[key]
+                self._claimed_remote[handoff.execution_id] = {
+                    "node_id": handoff.node_id,
+                    "action_id": handoff.action_id,
+                    "device_id": device_id,
+                }
+                return handoff
+            return None
+
+    def claim_was_made(self, execution_id: str) -> bool:
+        """Has this execution's remote node already been handed to an agent?
+
+        Answers the question a retry must ask: re-queueing a claimed node would let
+        the same side effect run twice, so a claimed run is reported as unknown
+        instead.
+        """
+        with self._remote_lock:
+            return execution_id in self._claimed_remote
+
     async def _run_node(
         self, graph: ActionGraph, node: GraphNode, execution_id: str
     ) -> NodeOutcome:
@@ -1383,6 +1612,23 @@ class ExecutionEngine:
                     )
                 )
             return outcome
+
+        # --- remote hand-off -------------------------------------------------
+        # The node is authorized exactly as a local one: the same registry
+        # resolution, the same device risk ceiling, the same policy verdict above.
+        # What changes is only *who runs it* -- and only when that is actually
+        # possible. A target this process does not serve is handed to its agent
+        # only if the registry says that device is enrolled, online and able to
+        # perform this action. Otherwise the original refusal stands, because
+        # "queued for an agent that is not there" is a slower way of failing and
+        # a dishonest one. The hand-off is pull-based: this package may not open an
+        # outbound connection, so an agent proves itself on the way in and claims.
+        if (
+            self._target is not None
+            and not self._serves_locally(self._target)
+            and self._target_can_be_reached(resolved)
+        ):
+            return self._hand_off_remote(graph, node, execution_id, resolved, outcome)
 
         provider = self.provider_for(resolved.action)
         outcome.simulated = provider.simulated

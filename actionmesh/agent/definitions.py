@@ -473,7 +473,8 @@ def device_definitions() -> list[ActionDefinition]:
         ),
         _def(
             "device.files.preview_plan", RiskLevel.MEDIUM, ["file.read"],
-            {"operations": {"type": "array"}}, ["operations"],
+            {"operations": {"type": "array"}, "project_root": {"type": "string"}},
+            ["operations"],
             "Preview a bounded file operation plan in an isolated shadow workspace",
         ),
         # --- media (C42, contract §2.3) ------------------------------------

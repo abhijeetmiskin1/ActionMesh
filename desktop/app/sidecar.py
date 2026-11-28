@@ -1,15 +1,14 @@
-/**
- * The same FastAPI application the dashboard serves, started as a desktop sidecar.
- *
- * Nothing is re-implemented here: this is a launcher, so that a packaged app can
- * start its managed backend without a system Python and without a shell script the
- * installer has to guess at. The startup order the app documents — directories,
- * configuration, credentials, backend, agent, /ready — is enforced by `main.js`,
- * which sets the environment before this process exists.
- *
- * Arguments: ``--host`` and ``--port`` only. Everything else is environment, so the
- * process table cannot be used to read or alter the configuration.
- */
+"""The same FastAPI application the dashboard serves, started as a desktop sidecar.
+
+Nothing is re-implemented here: this is a launcher, so that a packaged app can
+start its managed backend without a system Python and without a shell script the
+installer has to guess at. The startup order the app documents -- directories,
+configuration, credentials, backend, agent, /ready -- is enforced by ``main.js``,
+which sets the environment before this process exists.
+
+Arguments: ``--host`` and ``--port`` only. Everything else is environment, so the
+process table cannot be used to read or alter the configuration.
+"""
 import argparse
 import sys
 

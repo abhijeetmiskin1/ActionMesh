@@ -283,13 +283,23 @@ class TestRoleGating(RoutingCase):
 
 class TestWrongMachine(RoutingCase):
     def test_target_not_served_by_this_process_is_never_dispatched(self) -> None:
-        result = run(
-            self.engine.execute(single(send(), self.other_laptop()), context(["message.send"]))
-        )
+        device = self.other_laptop()
+        result = run(self.engine.execute(single(send(), device), context(["message.send"])))
 
-        self.assertIs(result.state, ActionState.FAILED)
-        self.assertIn("not this machine", result.error)
+        # The invariant has always been "the wrong machine must not run it". Once a
+        # device can host an agent, the honest way to honour it is to queue the work
+        # for that device rather than to fail -- so this asserts the stronger pair:
+        # the local agent stayed silent, and the node is waiting for that device's
+        # own agent rather than lost.
         self.assertEqual(self.provider.calls, [], "the local agent must not run it")
+        self.assertNotEqual(result.state, ActionState.SUCCESS)
+        handoff = self.engine.claim_remote(device)
+        self.assertIsNotNone(handoff, "the node is queued for its own device")
+        assert handoff is not None
+        self.assertEqual(handoff.device_id, device)
+        self.assertEqual(handoff.action_type, "message.send")
+        # A device that was never the target cannot take it.
+        self.assertIsNone(self.engine.claim_remote("dev_someone_else"))
 
     def test_local_serving_is_by_declared_id_not_resemblance(self) -> None:
         # A device that merely looks like this host (same kind, same platform) is
@@ -300,8 +310,12 @@ class TestWrongMachine(RoutingCase):
 
         result = run(self.engine.execute(single(send(), twin), context(["message.send"])))
 
-        self.assertIs(result.state, ActionState.FAILED)
+        self.assertNotEqual(result.state, ActionState.SUCCESS)
         self.assertEqual(self.provider.calls, [])
+        self.assertIsNotNone(
+            self.engine.claim_remote(twin),
+            "resemblance routes to the named device, never to the local one",
+        )
 
     def test_provider_carrying_the_device_id_is_the_adapter_for_it(self) -> None:
         # What a future agent transport will do: an adapter that declares which

@@ -45,3 +45,60 @@ jobs:
           node-version: '24'
       - name: Desktop tests
         run: npm test
+
+  # The packaged macOS app is a different artifact from the source tree: it ships a
+  # frozen Python runtime and a JS-comment-in-a-Python-file once reached a release
+  # because nothing ever parsed the staged tree. This job builds the arm64 candidate
+  # on a real macOS runner and runs the same gate a release build runs, so that class
+  # of defect fails CI instead of a release.
+  macos-package:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the Swift-free identity helper
+        run: |
+          python scripts/build_procident.py
+          test -x actionmesh/agent/_native/actionmesh-procident
+      - name: Install backend (server extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[server]"
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm install
+      - name: Desktop tests
+        working-directory: desktop
+        run: npm test
+      - name: Build, parse-check, and verify the packaged candidate
+        working-directory: desktop
+        run: npm run build:acceptance:v68r11
+      - name: Packaged backend imports and registers every capability
+        run: |
+          APP=desktop/release/actionmesh-v6-8-r11/mac-arm64/ActionMesh.app
+          "$APP/Contents/Resources/runtime/python/bin/python3" -I -c "
+          import sys; sys.path.insert(0, 'desktop/release/actionmesh-v6-8-r11/mac-arm64/ActionMesh.app/Contents/Resources/runtime/app')
+          from actionmesh.api import app, _API_CONTRACT
+          from actionmesh.agent.definitions import CAPABILITIES, IMPLEMENTED
+          assert set(CAPABILITIES) == set(IMPLEMENTED), 'SUPPORTED != IMPLEMENTED in the package'
+          assert _API_CONTRACT >= 1
+          print('packaged capabilities:', len(CAPABILITIES))
+          "
+      - name: Packaged app starts its own backend and answers /ready
+        run: |
+          APP=desktop/release/actionmesh-v6-8-r11/mac-arm64/ActionMesh.app
+          PROFILE=$(mktemp -d)
+          "$APP/Contents/MacOS/ActionMesh" --user-data-dir="$PROFILE" --actionmesh-profile="$PROFILE" &
+          APP_PID=$!
+          for i in $(seq 1 90); do
+            if lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -q "python"; then READY=1; break; fi
+            sleep 1
+          done
+          [ "${READY:-0}" = "1" ] || { echo "packaged backend never listened"; exit 1; }
+          PORT=$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep python | head -1 | sed 's/.*://')
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
+          [ "$CODE" = "401" ] || { echo "expected keyless /ready to be 401, got $CODE"; exit 1; }
+          kill "$APP_PID" || true
+          echo "packaged backend alive and authenticating on :$PORT"

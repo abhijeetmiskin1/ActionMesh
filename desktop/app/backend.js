@@ -25,6 +25,11 @@ const path = require('path');
 
 const READY_TIMEOUT_MS = 45_000;
 const READY_POLL_MS = 150;
+
+// The backend's HTTP surface has its own version, separate from both release
+// numbers, and this shell is written against exactly one of them. Bump this only
+// together with actionmesh/api.py's `_API_CONTRACT`.
+const REQUIRED_API_CONTRACT = 1;
 /** Keep the backend log from growing without bound across restarts. */
 const LOG_ROTATE_BYTES = 8 * 1024 * 1024;
 
@@ -464,6 +469,19 @@ class Backend {
               error.code = 'PROFILE_IDENTITY_MISMATCH';
               throw error;
             }
+            // Release numbers are independent (the shell is 6.x, the backend a
+            // Python package at 0.x), so they are not compared. The API contract is
+            // the pair that has to agree: a shell built against contract 1 must
+            // refuse a backend serving anything else rather than fail later, one
+            // route at a time, against a surface it was never written for.
+            if (body.api_contract !== REQUIRED_API_CONTRACT) {
+              const error = new Error(
+                `backend serves API contract ${body.api_contract ?? 'unknown'}, `
+                + `this shell requires ${REQUIRED_API_CONTRACT}`,
+              );
+              error.code = 'API_CONTRACT_MISMATCH';
+              throw error;
+            }
             return body;
           }
           lastFailure = `readiness endpoint returned HTTP ${response.status} (${body?.status || 'not ready'})`;
@@ -471,7 +489,7 @@ class Backend {
           lastFailure = `readiness endpoint returned HTTP ${response.status}`;
         }
       } catch (error) {
-        if (error && error.code === 'PROFILE_IDENTITY_MISMATCH') throw error;
+        if (error && (error.code === 'PROFILE_IDENTITY_MISMATCH' || error.code === 'API_CONTRACT_MISMATCH')) throw error;
         lastFailure = error && error.name === 'TimeoutError'
           ? 'readiness request timed out'
           : String(error && error.message || 'readiness request failed').slice(0, 200);

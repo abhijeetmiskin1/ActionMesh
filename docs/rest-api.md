@@ -49,6 +49,10 @@ simulated providers. Deployments and tests may inject an `ExecutionEngine`.
 | POST | `/pairing/code` | Mint a pairing code for an enrolled laptop — **loopback only** |
 | POST | `/pairing/revoke` | Burn every outstanding code — **loopback only** |
 | POST | `/pair` | Spend a code: binds a phone identity and returns its token, once |
+| POST | `/agents/register` | The paired device registers **itself** into the mesh. Device identity comes from the presented credential, never from the body; advertised capabilities must exist in this deployment's registry |
+| POST | `/agents/heartbeat` | Keep the credential's own device current. A device that stops beating turns offline by the registry's staleness rule |
+| POST | `/agents/claim` | Take one authorized action queued for this device, or `{"claimed": false}`. Exactly-once: the node leaves the queue as it is handed over, so two agents cannot both run it |
+| POST | `/agents/complete` | Report what the agent did. The report is evidence, not a verdict: the record is finalised `independently_verified: false` and the action's verification strategy still decides |
 | GET | `/metrics` | Process counters |
 | GET | `/audit` | Audit chain records — **only the caller's own**; the chain verdict and head are shared |
 | GET | `/audit/verify` | Recompute the hash chain and report where it breaks |

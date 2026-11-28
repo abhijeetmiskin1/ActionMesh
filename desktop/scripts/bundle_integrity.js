@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const asar = require('@electron/asar');
 
 const PYTHON_FILES = [
@@ -16,8 +16,11 @@ const PYTHON_FILES = [
   'actionmesh/agent/ides.py',
   'actionmesh/core/executor/serialization.py',
   'actionmesh/agent/parallelworld.py',
+  'actionmesh/agent/paths.py',
+  'actionmesh/agent/apps.py',
+  'actionmesh/agent/runner.py',
   'actionmesh/core/verification/engine.py',
-  'actionmesh/agent/ides.py',
+  'desktop/app/sidecar.py',
 ];
 
 const ELECTRON_FILES = [
@@ -38,6 +41,14 @@ function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
+// Where a PYTHON_FILES entry lives inside the staged runtime, relative to the
+// runtime root. The package tree mirrors the repo under app/; the sidecar is copied
+// to app/ itself.
+function stagedPythonPath(relative) {
+  if (relative.startsWith('desktop/')) return relative.slice('desktop/'.length);
+  return `app/${relative}`;
+}
+
 function bytesAt(root, relative) {
   return fs.readFileSync(path.join(root, ...relative.split('/')));
 }
@@ -45,9 +56,9 @@ function bytesAt(root, relative) {
 function sourceManifest(repoRoot, packageVersion, architecture = 'arm64') {
   const files = {};
   for (const relative of [...PYTHON_FILES, ...ELECTRON_FILES]) {
-    const sourcePath = relative.startsWith('actionmesh/')
-      ? relative
-      : `desktop/${relative}`;
+    // PYTHON_FILES lists repo-relative paths (one entry is under desktop/);
+    // ELECTRON_FILES lists paths relative to desktop/.
+    const sourcePath = PYTHON_FILES.includes(relative) ? relative : `desktop/${relative}`;
     files[sourcePath] = sha256(bytesAt(repoRoot, sourcePath));
   }
   const sourceFingerprint = sha256(Buffer.from(
@@ -72,7 +83,7 @@ function sourceManifest(repoRoot, packageVersion, architecture = 'arm64') {
 function verifyStaging(repoRoot, stagingRoot, manifest) {
   for (const relative of PYTHON_FILES) {
     const source = bytesAt(repoRoot, relative);
-    const staged = bytesAt(stagingRoot, `app/${relative}`);
+    const staged = bytesAt(stagingRoot, stagedPythonPath(relative));
     if (!source.equals(staged)) throw new Error(`stale staged runtime source: ${relative}`);
   }
   return manifest;
@@ -90,7 +101,7 @@ function verifyPackage(repoRoot, appPath, stagingRoot, manifest) {
   const runtimeRoot = path.join(resources, 'runtime');
   for (const relative of PYTHON_FILES) {
     const source = bytesAt(repoRoot, relative);
-    const staged = bytesAt(runtimeRoot, `app/${relative}`);
+    const staged = bytesAt(runtimeRoot, stagedPythonPath(relative));
     if (!source.equals(staged)) throw new Error(`packaged runtime differs from source: ${relative}`);
   }
   const archive = path.join(resources, 'app.asar');
@@ -103,7 +114,7 @@ function verifyPackage(repoRoot, appPath, stagingRoot, manifest) {
     ...manifest,
     bundled_files: {
       ...Object.fromEntries(PYTHON_FILES.map((relative) => [
-        relative, sha256(bytesAt(runtimeRoot, `app/${relative}`)),
+        relative, sha256(bytesAt(runtimeRoot, stagedPythonPath(relative))),
       ])),
       ...Object.fromEntries(ELECTRON_FILES.map((relative) => [
         `desktop/${relative}`, sha256(asar.extractFile(archive, relative)),
@@ -112,4 +123,39 @@ function verifyPackage(repoRoot, appPath, stagingRoot, manifest) {
   };
 }
 
-module.exports = { PYTHON_FILES, ELECTRON_FILES, sourceManifest, verifyStaging, verifyPackage };
+//: Every staged Python file must *parse* with the runtime that will execute it.
+//: Hash comparison proves the bytes were copied; it says nothing about whether they
+//: are Python. A `/** ... */` comment header once shipped this way and the packaged
+//: app could not start its backend at all, while every hash in the manifest matched.
+function verifyPythonParses(pythonBin, runtimeRoot) {
+  const appRoot = path.join(runtimeRoot, 'app');
+  const targets = [];
+  const walk = (directory) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== '__pycache__') walk(full); }
+      else if (entry.name.endsWith('.py')) targets.push(full);
+    }
+  };
+  walk(appRoot);
+  const result = spawnSync(pythonBin, ['-I', '-c', [
+    'import os, py_compile, sys, tempfile',
+    'bad = []',
+    'with tempfile.TemporaryDirectory() as scratch:',
+    '    for index, path in enumerate(sys.argv[1:]):',
+    '        try:',
+    '            py_compile.compile(path, cfile=os.path.join(scratch, f"{index}.pyc"), doraise=True)',
+    '        except Exception as exc:',
+    '            bad.append(f"{path}: {exc}")',
+    'print("\\n".join(bad))',
+    'sys.exit(1 if bad else 0)',
+  ].join('\n'), ...targets], { encoding: 'utf8' });
+  if (result.status !== 0) {
+    throw new Error(`staged Python does not parse:\n${(result.stdout || result.stderr || '').trim()}`);
+  }
+}
+
+module.exports = {
+  PYTHON_FILES, ELECTRON_FILES, sourceManifest, verifyStaging, verifyPackage, verifyPythonParses,
+  stagedPythonPath,
+};

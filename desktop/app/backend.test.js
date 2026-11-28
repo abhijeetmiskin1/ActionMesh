@@ -50,6 +50,60 @@ test('backend identity mismatch fails immediately instead of being retried as no
   );
 });
 
+test('a backend serving another API contract is refused rather than retried', async (t) => {
+  // Release numbers differ on purpose (shell 6.x, backend 0.x), so the contract is
+  // what the shell pins. A backend advertising anything else must be refused up
+  // front, not discovered route by route later.
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({
+      status: 'ready', profile_id: 'expected-profile', profile_dir: '/tmp/expected-profile',
+      api_contract: 99,
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const backend = Object.create(Backend.prototype);
+  backend.baseUrl = `http://127.0.0.1:${server.address().port}`;
+  backend.key = 'test-only-key';
+  backend.profileId = 'expected-profile';
+  backend.dataDir = '/tmp/expected-profile';
+  backend.child = { pid: 1 };
+
+  await assert.rejects(
+    backend.waitReady(10_000),
+    (error) => error.code === 'API_CONTRACT_MISMATCH',
+  );
+});
+
+test('a backend that omits the API contract is refused, not assumed compatible', async (t) => {
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({
+      status: 'ready', profile_id: 'expected-profile', profile_dir: '/tmp/expected-profile',
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const backend = Object.create(Backend.prototype);
+  backend.baseUrl = `http://127.0.0.1:${server.address().port}`;
+  backend.key = 'test-only-key';
+  backend.profileId = 'expected-profile';
+  backend.dataDir = '/tmp/expected-profile';
+  backend.child = { pid: 1 };
+
+  await assert.rejects(
+    backend.waitReady(10_000),
+    (error) => error.code === 'API_CONTRACT_MISMATCH',
+  );
+});
+
 test('backend readiness timeout reports the last HTTP failure without response content', async (t) => {
   const server = http.createServer((_request, response) => {
     response.writeHead(401, { 'content-type': 'application/json' });

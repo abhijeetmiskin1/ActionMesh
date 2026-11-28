@@ -42,7 +42,7 @@ async function boot() {
   // Both strings are constants in the bundle, not values from the backend: a title
   // in an About window should not be something a running process can rewrite.
   const license = document.getElementById('aboutLicense');
-  if (license) license.textContent = 'Licensed under Apache-2.0. Built with Electron.';
+  if (license) license.textContent = 'Licensed under MIT. Built with Electron.';
 }
 
 document.addEventListener('DOMContentLoaded', boot);

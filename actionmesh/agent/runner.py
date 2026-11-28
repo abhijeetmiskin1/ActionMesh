@@ -36,6 +36,7 @@ import contextlib
 import os
 import pathlib
 import signal
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -410,8 +411,19 @@ _PROCIDENT_CANDIDATES = (
 
 def _procedent_path() -> pathlib.Path | None:
     for candidate in _PROCIDENT_CANDIDATES:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            continue
+        # The helper answers a security question -- "is this still my process?" -- so
+        # it must be a file only its owner can change. A group- or world-writable
+        # helper would let anyone who can write it answer that question for us, and
+        # the failure would be silent because the output is parsed as kernel facts.
+        try:
+            info = candidate.stat()
+        except OSError:
+            continue
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            continue
+        return candidate
     return None
 
 

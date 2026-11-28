@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
+from actionmesh.agent.errors import PathEscape
 from actionmesh.agent.files import MAX_WRITE_BYTES, FilesEngine
 from actionmesh.agent.paths import Workspace
 from actionmesh.protocol.models import FailureKind
@@ -41,6 +42,8 @@ class PreviewRecord:
     before: dict[str, dict[str, Any]]
     after: dict[str, dict[str, Any]]
     diff: str
+    skipped: tuple[str, ...] = ()
+    scope: str = ""
     apply_started: bool = False
     apply_execution_id: str = ""
     actor_id: str = ""
@@ -89,20 +92,41 @@ def _normalise_operations(raw: object) -> list[dict[str, Any]]:
     return result
 
 
-def _snapshot(workspace: Workspace) -> dict[str, dict[str, Any]]:
-    """Read regular files using Workspace's no-follow fd boundary and strict caps."""
-    root_fd = workspace.walk_fd("")
+def _snapshot(workspace: Workspace, scope: str = "") -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Read regular files using Workspace's no-follow fd boundary and strict caps.
+
+    A name the workspace refuses to expose is skipped and reported rather than
+    failing the run. A project routinely holds a credential-shaped file — an
+    ``.env``, a ``.npmrc`` — and that says nothing about the operation being
+    previewed; refusing the whole project would make ParallelWorld unusable on
+    exactly the repositories it is meant for. Skipped names are *not* silently
+    dropped: they are returned so the operator sees what was left out, and they
+    are absent from the shadow workspace, so no plan can read or write them.
+
+    ``scope`` restricts the walk to one subtree, which is what makes a preview of a
+    registered project practical: a repository with a package tree is far wider than
+    the snapshot caps, and the operation list only ever names paths inside the
+    project anyway. The cap is about bounding work, not about refusing real
+    repositories, so it is applied to the part of the tree the plan can actually
+    touch.
+    """
+    root_fd = workspace.walk_fd(scope)
     found: dict[str, dict[str, Any]] = {}
+    skipped: list[str] = []
     total = 0
     directories = 0
+    scope = scope.strip("/")
+    # The depth limit is measured below the scope, so a project nested in a deep
+    # workspace is judged by its own shape rather than by where it happens to sit.
+    scope_depth = scope.count("/") + 1 if scope else 0
     try:
-        stack: list[tuple[int, str]] = [(os.dup(root_fd), "")]
+        stack: list[tuple[int, str]] = [(os.dup(root_fd), scope)]
         while stack:
             directory_fd, prefix = stack.pop()
             try:
                 for entry in os.scandir(directory_fd):
                     rel = f"{prefix}/{entry.name}".strip("/")
-                    if len(rel.split("/")) > MAX_DEPTH:
+                    if len(rel.split("/")) - scope_depth > MAX_DEPTH:
                         _fail(f"workspace exceeds the {MAX_DEPTH}-level preview depth limit")
                     info = entry.stat(follow_symlinks=False)
                     if stat.S_ISLNK(info.st_mode):
@@ -116,12 +140,22 @@ def _snapshot(workspace: Workspace) -> dict[str, dict[str, Any]]:
                         continue
                     if not stat.S_ISREG(info.st_mode):
                         _fail(f"unsupported filesystem object in preview workspace: {rel}")
+                    if workspace.is_denied(rel):
+                        skipped.append(rel)
+                        continue
                     if len(found) >= MAX_FILES:
                         _fail(f"workspace exceeds the {MAX_FILES}-file preview limit")
                     if info.st_size > MAX_FILE_BYTES or total + info.st_size > MAX_TOTAL_BYTES:
                         _fail("workspace exceeds ParallelWorld's per-file or total snapshot size limit")
                     resolved = workspace.resolve(rel, must_exist=True)
-                    fd = workspace.open_fd(resolved, os.O_RDONLY)
+                    try:
+                        fd = workspace.open_fd(resolved, os.O_RDONLY)
+                    except PathEscape:
+                        # A name that passed ``is_denied`` but is refused on open is
+                        # refused by the same policy through a different door; the
+                        # preview must not expose it and must not fail either.
+                        skipped.append(rel)
+                        continue
                     try:
                         pinned = os.fstat(fd)
                         if (pinned.st_dev, pinned.st_ino) != (info.st_dev, info.st_ino):
@@ -156,7 +190,7 @@ def _snapshot(workspace: Workspace) -> dict[str, dict[str, Any]]:
                 os.close(directory_fd)
     finally:
         os.close(root_fd)
-    return found
+    return found, skipped
 
 
 def _apply_shadow(root: str, operations: list[dict[str, Any]]) -> None:
@@ -236,11 +270,19 @@ def _diff(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -
     return diff[:200_000] if len(diff) > 200_000 else diff
 
 
-def preview(workspace: Workspace, raw_operations: object) -> tuple[PreviewRecord, dict[str, Any]]:
+def preview(
+    workspace: Workspace, raw_operations: object, scope: str = ""
+) -> tuple[PreviewRecord, dict[str, Any]]:
     operations = _normalise_operations(raw_operations)
-    before = _snapshot(workspace)
+    scope = scope.strip("/")
+    before, skipped = _snapshot(workspace, scope)
     for index, item in enumerate(operations):
         if item["op"] != "create" and item["path"] not in before:
+            if workspace.is_denied(item["path"]):
+                _fail(
+                    f"operation {index + 1} names a location this workspace does not expose: "
+                    f"{item['path']}"
+                )
             _fail(f"operation {index + 1} must name an existing regular file")
         if item["op"] in {"copy", "rename", "move"} and item["to"] in before:
             _fail(f"operation {index + 1} destination already exists")
@@ -253,10 +295,10 @@ def preview(workspace: Workspace, raw_operations: object) -> tuple[PreviewRecord
             os.chmod(target, entry["mode"])
         _apply_shadow(shadow, operations)
         shadow_workspace = Workspace(shadow)
-        after = _snapshot(shadow_workspace)
+        after, _ = _snapshot(shadow_workspace)
         diff = _diff(before, after)
-    record = PreviewRecord(uuid.uuid4().hex, operations, before, after, diff)
-    if _public(_snapshot(workspace)) != _public(before):
+    record = PreviewRecord(uuid.uuid4().hex, operations, before, after, diff, tuple(skipped), scope=scope)
+    if _public(_snapshot(workspace, scope)[0]) != _public(before):
         _fail("source workspace changed while preview was being prepared; preview discarded")
     with _LOCK:
         _PREVIEWS[record.preview_id] = record
@@ -268,6 +310,8 @@ def preview(workspace: Workspace, raw_operations: object) -> tuple[PreviewRecord
         **summary_counts(record),
         "files_changed": len(set(before) ^ set(after)) + sum(1 for p in set(before) & set(after) if before[p]["sha256"] != after[p]["sha256"]),
         "diff_bytes": len(diff.encode("utf-8")),
+        "skipped": list(skipped),
+        "skipped_count": len(skipped),
         "permission_requirements": sorted({"file.read", *({"file.delete"} if any(op["op"] == "trash" for op in operations) else set()), *({"file.write"} if any(op["op"] != "trash" for op in operations) else set())}),
     }
 
@@ -291,7 +335,7 @@ def list_previews() -> list[PreviewRecord]:
 
 
 def check_fresh(workspace: Workspace, record: PreviewRecord) -> bool:
-    return check_expected(workspace, record.before, require_identity=True)
+    return check_expected(workspace, record.before, require_identity=True, scope=record.scope)
 
 
 def check_expected(
@@ -299,9 +343,14 @@ def check_expected(
     expected: dict[str, dict[str, Any]],
     *,
     require_identity: bool,
+    scope: str = "",
 ) -> bool:
-    """Compare current file metadata to a captured state, optionally pinning inodes."""
-    observed = _public(_snapshot(workspace))
+    """Compare current file metadata to a captured state, optionally pinning inodes.
+
+    ``scope`` must be the same subtree the snapshot was taken from, or the key sets
+    cannot match and every preview would read as stale.
+    """
+    observed = _public(_snapshot(workspace, scope)[0])
     wanted = _public(expected)
     if observed.keys() != wanted.keys():
         return False

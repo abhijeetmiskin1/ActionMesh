@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
+from actionmesh import PROTOCOL_VERSION, __version__
 from actionmesh.agent import parallelworld
 from actionmesh.agent.browser_bridge import browser_bridge_config_from_env
 from actionmesh.agent.commands import CommandPolicy
@@ -35,11 +36,12 @@ from actionmesh.core.audit import AuditLog, FileAuditAnchor, SqliteAuditBackend
 from actionmesh.core.config import AppConfig
 from actionmesh.core.credentials import Credential, CredentialError, CredentialStore
 from actionmesh.core.devices import DeviceRegistry, SQLiteDeviceRegistry
-from actionmesh.core.executor import ExecutionEngine
+from actionmesh.core.executor import CancelledAfterClaim, ExecutionEngine
 from actionmesh.core.graph.builder import graph_from_actions
 from actionmesh.core.graph.errors import GraphError
 from actionmesh.core.graph.serialization import graph_from_dict
 from actionmesh.core.identity import IdentityError, IdentityStore, SQLiteIdentityStore
+from actionmesh.core.intent_compiler import IntentCompiler
 from actionmesh.core.output import (
     MAX_DOCUMENT_BYTES,
     OUTPUT_EVENT_TYPE,
@@ -68,6 +70,7 @@ from actionmesh.protocol.models import (
     ActionGraph,
     ApprovalRequest,
     DeviceInfo,
+    DeviceKind,
     Identity,
     MeshEvent,
     Policy,
@@ -494,6 +497,14 @@ def _build_consent_store() -> ConsentStore:
         return ConsentStore()
 
 
+#: The shape of the HTTP surface this backend serves, as one integer. It moves only
+#: when a route the desktop shell calls changes shape or disappears -- adding a route
+#: or a response field does not move it. That makes it the useful half of a
+#: compatibility check: a shell requiring contract 1 is satisfied by any backend that
+#: still serves contract 1, whatever either side's release number happens to be.
+_API_CONTRACT = 1
+
+
 def create_app(
     engine: ExecutionEngine | None = None,
     consent_store: ConsentStore | None = None,
@@ -584,6 +595,7 @@ def create_app(
     #: Intent -> untrusted candidate plan. The default planner is deterministic
     #: and offline, exactly like the default mock providers.
     app.state.planner = planner if planner is not None else RuleBasedPlanner()
+    app.state.intent_compiler = None
     #: VoiceOS (C34) — conversation and task state, kept apart from every
     # authority-bearing store. A session remembers what was asked and what the
     # executor reported. It holds no grants, and nothing reads it when a permission
@@ -842,6 +854,11 @@ def create_app(
     # that captured the earlier instance is left holding an unfiltered one.
     if planner is None:
         app.state.planner = RuleBasedPlanner(known_action=engine.registry.has)
+    # The compiler annotates whichever planner is in force, and asks the registry
+    # which capability a recognised request can actually be served by.
+    app.state.intent_compiler = IntentCompiler(
+        app.state.planner, available=engine.registry.has
+    )
 
     #: C37 — the reasoning provider, resolved once at startup.
     #:
@@ -1103,6 +1120,13 @@ def create_app(
                 "local_device_id": _voiceos_local_device_id(),
                 "profile_id": os.environ.get("ACTIONMESH_PROFILE_ID", ""),
                 "profile_dir": os.path.realpath(os.environ.get("ACTIONMESH_PROFILE_DIR", "")),
+                # What the desktop shell is talking to. The two are versioned
+                # independently -- the shell ships an Electron release, the backend a
+                # Python package -- so the shell needs to be able to say which pair it
+                # is running, and refuse a pairing it was not built against.
+                "backend_version": __version__,
+                "protocol_version": PROTOCOL_VERSION,
+                "api_contract": _API_CONTRACT,
             },
         )
 
@@ -1311,6 +1335,230 @@ def create_app(
             "laptop_device_id": credential.label,
         }
 
+    # -- MeshLink: the agent side of the mesh -------------------------------
+    # Four routes make a paired device a *participant* rather than a controller.
+    # Every one of them derives the device from the presented credential and never
+    # from the request body: a device's identity is what its credential proves, so
+    # a body field naming another device is not an argument, it is an attempt.
+
+    def _agent_credential(request: Request) -> Credential:
+        """The credential this request proved, or a uniform 401.
+
+        A shared API-key caller (the desktop operator) has no device identity, and
+        is refused here rather than silently treated as some device: "which computer
+        is this" must never be guessed.
+        """
+        credential = getattr(request.state, "credential", None)
+        if credential is None:
+            raise HTTPException(status_code=401, detail="a device credential is required")
+        return credential
+
+    @app.post("/agents/register")
+    def agent_register(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Admit the device this credential belongs to into the mesh registry.
+
+        Admission is not authorization. This records that the device exists, what it
+        is and what it can do; every later action still goes through the consent
+        store and the policy engine like any other actor. The capabilities are what
+        the device *says* it has, and they are stored as a claim to be checked
+        against the action registry at dispatch time, not as a grant.
+        """
+        credential = _agent_credential(request)
+        device_id = credential.device_id
+        already_known = any(
+            device.device_id == device_id for device in app.state.devices.all_devices()
+        )
+        if not already_known and app.state.devices.identities is None:
+            raise HTTPException(status_code=409, detail="this deployment has no identity store")
+        kind_raw = payload.get("kind", DeviceKind.LAPTOP.value)
+        try:
+            kind = DeviceKind(str(kind_raw))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="unsupported device kind") from exc
+        if kind is DeviceKind.UNKNOWN:
+            # UNKNOWN is the fail-closed default for a record that has not declared
+            # itself. A device claiming it would be visible but never routable.
+            raise HTTPException(status_code=422, detail="a registering agent must declare its kind")
+        capabilities = payload.get("capabilities", [])
+        if not isinstance(capabilities, list) or not all(
+            isinstance(item, str) for item in capabilities
+        ):
+            raise HTTPException(status_code=422, detail="capabilities must be a list of names")
+        # A capability this deployment does not implement cannot be advertised;
+        # letting it through would promise work that can never be served.
+        unknown = sorted(
+            {name for name in capabilities if not engine.registry.has(name)}
+        )
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown capability: {unknown[0]}",
+            )
+        info = DeviceInfo(
+            device_id=device_id,
+            name=str(payload.get("name", "") or device_id),
+            kind=kind,
+            platform=str(payload.get("platform", "")),
+            os_version=str(payload.get("os_version", "")),
+            agent_version=str(payload.get("agent_version", "")),
+            arch=str(payload.get("arch", "")),
+            capabilities=sorted(set(capabilities)),
+            risk_ceiling=credential.max_risk,
+        )
+        # The registry refuses a device that has no bound identity, and it should:
+        # an identity is what the audit trail attributes work to. A device that
+        # paired already has one; a laptop running its own agent for the first time
+        # does not, and enrolling it here mints the identity *for* it -- the same
+        # credential-proven device, not a self-asserted one. A revoked identity is
+        # not resurrected: revoke-then-enroll is deliberately two steps, and this
+        # route does not perform the second one on someone's behalf.
+        identities = app.state.devices.identities
+        existing_identity = (
+            identities.for_device(device_id) if identities is not None else None
+        )
+        if existing_identity is None:
+            if identities is None:
+                raise HTTPException(
+                    status_code=409, detail="this deployment has no identity store"
+                )
+            device = app.state.devices.enroll(
+                device_id=device_id,
+                kind=kind,
+                name=info.name,
+                platform=info.platform,
+                os_version=info.os_version,
+                agent_version=info.agent_version,
+                capabilities=info.capabilities,
+                arch=info.arch,
+                app_version=info.app_version,
+                risk_ceiling=credential.max_risk,
+            )
+        elif existing_identity.revoked:
+            raise HTTPException(
+                status_code=409,
+                detail="this device's identity was revoked; pair it again",
+            )
+        else:
+            # The identity is the one the credential was issued against; carrying it
+            # onto the record is what ties the audit trail to this device.
+            info.identity_id = existing_identity.identity_id
+            device = app.state.devices.register(info)
+        app.state.devices.mark_connected(device_id)
+        return {
+            "device_id": device.device_id,
+            "kind": device.kind.value,
+            "capabilities": device.capabilities,
+            "risk_ceiling": device.risk_ceiling.value,
+            "online": app.state.devices.is_online(device),
+        }
+
+    @app.post("/agents/heartbeat")
+    def agent_heartbeat(request: Request) -> dict[str, Any]:
+        """Keep this device's presence current.
+
+        Only the credential's own device is touched. Presence is what lets a
+        controller show a device as reachable, and a device that stops beating turns
+        offline by the registry's own staleness rule rather than by anyone deciding
+        to say so.
+        """
+        credential = _agent_credential(request)
+        try:
+            device = app.state.devices.heartbeat(credential.device_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail="this device is not registered in the mesh"
+            ) from exc
+        return {
+            "device_id": device.device_id,
+            "online": app.state.devices.is_online(device),
+            "last_seen": device.last_seen.isoformat() if device.last_seen else None,
+        }
+
+    @app.post("/agents/claim")
+    def agent_claim(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Take one queued action for this device, or report that there is none.
+
+        This is the whole of remote dispatch. The control plane never opens a
+        connection to an agent -- it may not -- so a device proves itself on the way
+        in and takes work addressed to it. A claim is exactly-once: the node leaves
+        the queue as it is handed over, so two agents cannot both be told to perform
+        the same side effect.
+        """
+        credential = _agent_credential(request)
+        body = payload or {}
+        handoff = engine.claim_remote(
+            credential.device_id,
+            execution_id=str(body.get("execution_id", "") or ""),
+            node_id=str(body.get("node_id", "") or ""),
+        )
+        if handoff is None:
+            return {"claimed": False}
+        return {
+            "claimed": True,
+            "execution_id": handoff.execution_id,
+            "node_id": handoff.node_id,
+            "action_id": handoff.action_id,
+            "action_type": handoff.action_type,
+            "parameters": handoff.parameters,
+            # A cancellation that landed before the claim is delivered with the
+            # work, so the agent does not start an action the operator already
+            # stopped. It is advisory: the server still refuses a late completion.
+            "cancel_requested": engine.is_cancelled(handoff.execution_id),
+            # The action definition travels with the work so the agent runs the
+            # version the control plane authorized rather than its own copy.
+            "definition": _agent_action_definition(handoff.action_type),
+        }
+
+    def _agent_action_definition(action_type: str) -> dict[str, Any]:
+        try:
+            definition = engine.registry.get(action_type)
+        except Exception:
+            return {}
+        return {
+            "name": definition.name,
+            "version": getattr(definition, "version", ""),
+            "permissions": list(definition.permissions),
+            "risk_level": definition.risk_level.value,
+            "input_schema": dict(getattr(definition, "input_schema", {}) or {}),
+        }
+
+    @app.post("/agents/complete")
+    def agent_complete(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Report what the agent did, for the execution it claimed.
+
+        The report is *evidence*, never a verdict: the record is finalised with
+        ``independently_verified: False`` and the action's own verification strategy
+        still decides whether the intended state holds. A device may only complete a
+        run it actually claimed.
+        """
+        credential = _agent_credential(request)
+        execution_id = str(payload.get("execution_id", "") or "")
+        if not execution_id:
+            raise HTTPException(status_code=422, detail="execution_id is required")
+        success = bool(payload.get("success"))
+        result = payload.get("result")
+        if result is not None and not isinstance(result, dict):
+            raise HTTPException(status_code=422, detail="result must be an object")
+        try:
+            record = engine.complete_remote(
+                credential.device_id,
+                execution_id,
+                success=success,
+                result=result,
+                error=str(payload.get("error", "") or ""),
+            )
+        except CancelledAfterClaim as exc:
+            # 409, not 500 and not 200: the work was handed over and then cancelled,
+            # so the honest answer is "your report cannot be recorded as the outcome".
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "execution_id": record.execution_id,
+            "state": record.state.value,
+            "independently_verified": False,
+        }
+
     @app.post("/plan")
     def propose(payload: dict[str, Any]) -> dict[str, Any]:
         """Propose candidate actions from natural-language intent.
@@ -1324,11 +1572,19 @@ def create_app(
         if not isinstance(intent, str) or not intent.strip():
             raise HTTPException(status_code=400, detail="intent must be a non-empty string")
         proposed = app.state.planner.plan(intent)
-        return {
+        body: dict[str, Any] = {
             "intent": proposed.intent,
             "actions": [action.as_dict() for action in proposed.actions],
             "notes": list(proposed.notes),
         }
+        # The compiled form is additive: it says what success looks like and what is
+        # missing, and it is the only place a caller learns that a request it sent is
+        # answerable with a question rather than a plan. It authorizes nothing, exactly
+        # like the action list beside it.
+        compiler = app.state.intent_compiler
+        if compiler is not None:
+            body["goal"] = compiler.compile(intent).as_dict()
+        return body
 
     @app.post("/execute")
     async def execute(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
@@ -4040,14 +4296,25 @@ def create_app(
         identity = f"{workspace_root}\0{project_root}"
         return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
-    def _parallel_project_operations(workspace: Workspace, project_id: object, operations: object) -> object:
+    def _parallel_project(project_id: object) -> dict[str, Any] | None:
+        """The registered project named by ``project_id``, or None for a workspace preview.
+
+        Kept separate from the operation rewriting because the project's own root is
+        what bounds the snapshot: a preview is limited to the subtree the plan can
+        actually name, not to the whole configured workspace.
+        """
         if project_id is None:
-            return operations
+            return None
         if not isinstance(project_id, str) or not project_id:
             raise HTTPException(status_code=422, detail="project_id must identify a registered project")
         project = project_goal_store.get_project(project_id)
         if project is None or project["archived_at"] is not None:
             raise HTTPException(status_code=404, detail="registered project not found")
+        return project
+
+    def _parallel_project_operations(workspace: Workspace, project: dict[str, Any] | None, operations: object) -> object:
+        if project is None:
+            return operations
         if not isinstance(operations, list):
             return operations
         root = str(project["root"] or "").strip("/")
@@ -4110,11 +4377,15 @@ def create_app(
         if not engine.registry.has("device.files.preview_plan"):
             raise HTTPException(status_code=409, detail="ParallelWorld preview capability is unavailable")
         workspace = _parallel_workspace()
-        operations = _parallel_project_operations(workspace, payload.get("project_id"), payload.get("operations"))
+        project = _parallel_project(payload.get("project_id"))
+        operations = _parallel_project_operations(workspace, project, payload.get("operations"))
         action = validate_action({
             "type": "device.files.preview_plan",
             "provider": PROVIDER,
-            "parameters": {"operations": operations},
+            "parameters": {
+                "operations": operations,
+                "project_root": str(project["root"] or "").strip("/") if project else "",
+            },
         })
         graph = graph_from_actions([action], intent="Preview proposed workspace file operations")
         context = _context(
@@ -4216,7 +4487,7 @@ def create_app(
         workspace = _parallel_workspace()
         if execution_record is not None and execution_record.state.value == "success":
             result["source_current"] = parallelworld.check_expected(
-                workspace, record.after, require_identity=False
+                workspace, record.after, require_identity=False, scope=record.scope
             )
         else:
             result["source_current"] = parallelworld.check_fresh(workspace, record)

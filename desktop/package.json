@@ -2,8 +2,8 @@
   "name": "actionmesh-desktop",
   "productName": "ActionMesh",
   "version": "6.8.0",
-  "description": "ActionMesh — your devices, one intent. AI proposes, policy decides, you approve, the laptop acts, verification confirms.",
-  "license": "Apache-2.0",
+  "description": "ActionMesh \u2014 your devices, one intent. AI proposes, policy decides, you approve, the laptop acts, verification confirms.",
+  "license": "MIT",
   "author": {
     "name": "ActionMesh",
     "email": "desktop@actionmesh.invalid"
@@ -28,7 +28,12 @@
     "dist:linux": "electron-builder --linux deb --x64",
     "dist:linux-all": "electron-builder --linux deb AppImage rpm --x64",
     "dist:win": "electron-builder --win nsis msi --x64",
-    "dist:mac": "electron-builder --mac dmg --x64 --arm64"
+    "dist:mac": "electron-builder --mac dmg --x64 --arm64",
+    "build:acceptance:v68r7": "node scripts/build_acceptance_v68r7.js",
+    "build:acceptance:v68r8": "node scripts/build_acceptance_v68r8.js",
+    "build:acceptance:v68r9": "node scripts/build_acceptance_v68r9.js",
+    "build:acceptance:v68r10": "node scripts/build_acceptance_v68r10.js",
+    "build:acceptance:v68r11": "node scripts/build_acceptance_v68r11.js"
   },
   "devDependencies": {
     "electron": "45.2.1",
@@ -37,7 +42,7 @@
   "build": {
     "appId": "com.actionmesh.voiceos",
     "productName": "ActionMesh",
-    "copyright": "Copyright © ActionMesh contributors",
+    "copyright": "Copyright \u00a9 ActionMesh contributors",
     "artifactName": "ActionMesh-${version}-${arch}.${ext}",
     "directories": {
       "output": "release",

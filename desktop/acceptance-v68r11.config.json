@@ -1,0 +1,39 @@
+{
+  "appId": "com.actionmesh.voiceos.acceptance.v68r11",
+  "extraMetadata": {
+    "actionmeshAppId": "com.actionmesh.voiceos.acceptance.v68r11",
+    "actionmeshRequireExplicitProfile": true
+  },
+  "directories": {
+    "output": "release/actionmesh-v6-8-r11"
+  },
+  "electronDist": "node_modules/electron/dist",
+  "files": [
+    "app/**/*",
+    "ui/**/*",
+    "assets/**/*",
+    "!app/*.test.js",
+    "!**/*.map",
+    "!**/*.key",
+    "!**/settings.json",
+    "!**/.env",
+    "!**/settings.json.bak",
+    "!runtime/**/*.pem",
+    "!runtime/app/**/__pycache__/**",
+    "!runtime/app/**/*.pyc"
+  ],
+  "extraResources": [
+    {
+      "from": "runtime",
+      "to": "runtime"
+    }
+  ],
+  "mac": {
+    "category": "public.app-category.productivity",
+    "icon": "assets/icon.icns",
+    "extendInfo": {
+      "NSMicrophoneUsageDescription": "ActionMesh records microphone audio when you request a voice transcription."
+    }
+  },
+  "artifactName": "ActionMesh-${version}-${arch}.${ext}"
+}

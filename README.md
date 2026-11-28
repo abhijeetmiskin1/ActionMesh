@@ -12,7 +12,7 @@ Speak or type a request. Follow the task as it runs. See what was verified, what
 
 ![macOS](https://img.shields.io/badge/macOS-desktop-111827?logo=apple&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
-![License](https://img.shields.io/badge/license-Apache--2.0-2ea44f)
+![License](https://img.shields.io/badge/license-MIT-2ea44f)
 [![CI](https://github.com/abhijeetmiskin1/ActionMesh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/abhijeetmiskin1/ActionMesh/actions/workflows/ci.yml)
 
 <br>
@@ -180,7 +180,7 @@ From the project root:
 | [System architecture](docs/project/SYSTEM_ARCHITECTURE.md) | [Security model](docs/project/SECURITY_MODEL.md) |
 | [Development guide](docs/project/DEVELOPMENT_GUIDE.md) | [Execution contract](docs/c42-execution-contract.md) |
 | [Integrations](docs/project/INTEGRATIONS.md) | [Testing and acceptance](docs/project/TESTING_AND_ACCEPTANCE.md) |
-| [Roadmap](docs/project/ROADMAP.md) | [Changelog](CHANGELOG.md) · [Apache 2.0 license](LICENSE) |
+| [Roadmap](docs/project/ROADMAP.md) | [Changelog](CHANGELOG.md) · [MIT license](LICENSE) |
 
 <div align="center">
 

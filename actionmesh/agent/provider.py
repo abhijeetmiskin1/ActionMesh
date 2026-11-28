@@ -806,7 +806,10 @@ class LaptopProvider(ActionProvider):
         if self.workspace is None:
             raise ProviderError("no workspace configured", FailureKind.AUTHORIZATION)
         record, summary = await asyncio.to_thread(
-            parallelworld.preview, self.workspace, action.parameters.get("operations")
+            parallelworld.preview,
+            self.workspace,
+            action.parameters.get("operations"),
+            str(action.parameters.get("project_root") or ""),
         )
         self._effects[action.action_id] = {
             "action_type": action.type,
