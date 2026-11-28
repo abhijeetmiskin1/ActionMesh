@@ -583,6 +583,37 @@ class ProcessRegistry:
         self._tell(record)
         return record
 
+    def adopt_reconciled(self, record: ProcessRecord) -> bool:
+        """Take back a child a previous process started, after re-proving it is ours.
+
+        Called only by reconciliation, and only after the caller has already matched the
+        child's kernel start-instant identity — this method does not read the kernel
+        itself, because a second reading here could disagree with the one the caller just
+        made and there would be no way to say which was right.
+
+        Refusals are the point: a name already owned by a live child, or a full cap,
+        means adopting would create two records of one process (or exceed a bound the
+        operator set). ``False`` says "not adopted", never "gone".
+        """
+        if record.state != RUNNING or record.pid is None or not record.identity:
+            return False
+        if observe_process(record.pid, record.identity) != ProcessObservation.RUNNING:
+            return False
+        existing = self._servers.get(record.label) if record.kind == "server" else None
+        if existing is not None:
+            held = self._records.get(existing)
+            if held is not None and held.state == RUNNING:
+                return False
+        if record.process_id and record.process_id in self._records:
+            return False
+        if self.running() >= self.max_children:
+            return False
+        self._records[record.process_id or f"recovered_{len(self._records) + 1:04d}"] = record
+        if record.kind == "server" and record.label:
+            self._servers[record.label] = record.process_id
+        self._tell(record)
+        return True
+
     def _tell(self, record: ProcessRecord) -> None:
         """Hand the current state of one child to the ledger, if there is one."""
         if self.journal is not None:

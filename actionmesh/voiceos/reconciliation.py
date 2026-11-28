@@ -1,0 +1,316 @@
+"""Restart reconciliation for autonomous missions.
+
+A process that dies mid-work leaves three things behind, and each needs a different
+honest answer rather than one blanket "recover it":
+
+1. **A parked repair.** The execution and its graph are in the execution store. If the
+   engine forgot the parked run (it lives in memory), an approval arriving after a
+   restart would find nothing to resume. Reconciliation puts the run back so exactly one
+   approval can still answer it — and marks the attempt interrupted if the graph is gone,
+   because an approval for an operation nobody can name is not one anybody can honour.
+
+2. **An attempt whose effect is unknown.** It was reserved or dispatching when the
+   process died. The effect may have happened. The rule is never to re-dispatch it: the
+   reconciler re-observes the resource and records what it found. If the condition holds
+   now it was recovered; if it does not, the attempt failed and the budget stays spent.
+   What it must not do is start a second repair on top of an effect nobody established.
+
+3. **A running managed process.** A child survives its parent. Its row says "running"
+   with a pid and a start-instant identity. Reconciliation re-reads the kernel and only
+   keeps the row when the identity still matches; a pid alone is not evidence, because a
+   pid is reused and a listening port can belong to anything.
+
+Nothing here dispatches. It reads the world and records what it found, which is the one
+thing a freshly started process can say without inventing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections.abc import Callable
+from typing import Any
+
+from actionmesh.voiceos.continuum_mission import (
+    Lifecycle,
+    Mission,
+    TransitionError,
+    Verdict,
+    record_observation,
+    transition,
+)
+from actionmesh.voiceos.recovery import RecoveryState
+
+
+def _loads_attempts(store: Any) -> list[dict[str, Any]]:
+    getter = getattr(store, "unresolved_attempts", None)
+    if not callable(getter):
+        return []
+    try:
+        return list(getter())
+    except Exception:
+        return []
+
+
+def _attempt_state(value: str) -> RecoveryState | None:
+    try:
+        return RecoveryState(str(value))
+    except ValueError:
+        return None
+
+
+def _settle_attempt(store: Any, attempt_id: str, *, state: str, detail: str) -> None:
+    setter = getattr(store, "settle_attempt", None)
+    if not callable(setter):
+        return
+    try:
+        setter(attempt_id, state=state, detail=detail, now=time.time())
+    except Exception:
+        return
+
+
+def restore_parked_approvals(store: Any, engine: Any) -> dict[str, int]:
+    """Put back the parked repairs an approval can still answer.
+
+    The engine preserves a parked run across a restart only if it can reload the graph
+    and context from its own store. When it cannot, the action id still needs an
+    approval route that can name it, so the binding is closed and the mission is told
+    the attempt is interrupted. When it can, the paired attempt is marked
+    ``waiting_approval`` so a receipt can still bind the decision to its mission.
+    """
+    summary = {"restored": 0, "interrupted": 0}
+    for attempt in _loads_attempts(store):
+        state = _attempt_state(attempt.get("state", ""))
+        if state is not RecoveryState.WAITING_APPROVAL:
+            continue
+        action_id = str(attempt.get("action_id") or "")
+        if not action_id:
+            summary["interrupted"] += 1
+            _settle_attempt(
+                store, attempt["attempt_id"], state=RecoveryState.INTERRUPTED.value,
+                detail="the parked repair names no action, so no approval can answer it",
+            )
+            continue
+        parked: list[dict[str, Any]] = list(
+            getattr(engine, "awaiting_approval", lambda: [])()
+        )
+        still_parked = any(
+            candidate.get("action_id") == action_id
+            for entry in parked
+            for candidate in entry.get("actions", [])
+        )
+        if still_parked:
+            summary["restored"] += 1
+            continue
+        summary["interrupted"] += 1
+        _settle_attempt(
+            store, attempt["attempt_id"], state=RecoveryState.INTERRUPTED.value,
+            detail=(
+                "the parked execution did not survive the restart, so its approval can "
+                "no longer be honoured"
+            ),
+        )
+        binding = None
+        look = getattr(store, "action_binding", None)
+        if callable(look):
+            try:
+                binding = look(action_id)
+            except Exception:
+                binding = None
+        if binding and str(binding.get("state")) == "pending":
+            claim = getattr(store, "claim_action_decision", None)
+            if callable(claim):
+                with contextlib.suppress(Exception):
+                    claim(action_id, decision="interrupted", now=time.time())
+    return summary
+
+
+async def reconcile_attempts(
+    store: Any,
+    *,
+    observer: Any,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, int]:
+    """Re-observe the resources behind attempts whose outcome a restart lost.
+
+    Never re-dispatches. The re-observation decides: ``MET`` means the effect happened
+    after all and the attempt is recorded recovered; ``VIOLATED`` means it did not and
+    the attempt failed; anything else is left ``UNKNOWN`` rather than guessed at.
+    """
+    summary = {"examined": 0, "recovered": 0, "failed": 0, "unknown": 0}
+    attempts = [
+        attempt for attempt in _loads_attempts(store)
+        if (_attempt_state(attempt.get("state", "")) or RecoveryState.UNKNOWN)
+        in {RecoveryState.RESERVED, RecoveryState.DISPATCHING, RecoveryState.DISPATCHED,
+            RecoveryState.VERIFYING}
+    ]
+    for attempt in attempts:
+        summary["examined"] += 1
+        loaded = store.get_mission(attempt.get("mission_id") or "")
+        if loaded is None:
+            _settle_attempt(
+                store, attempt["attempt_id"], state=RecoveryState.UNKNOWN.value,
+                detail="the mission behind this attempt is no longer stored",
+            )
+            summary["unknown"] += 1
+            continue
+        mission, due = loaded
+        observed = await _observe(observer, mission)
+        state, detail = _outcome(observed)
+        _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail)
+        if state is RecoveryState.RECOVERED:
+            summary["recovered"] += 1
+        elif state is RecoveryState.FAILED:
+            summary["failed"] += 1
+        else:
+            summary["unknown"] += 1
+        try:
+            record_observation(mission, observed.verdict, evidence=observed.evidence, now=clock())
+            _reflect(mission, state, detail, due=due, now=clock())
+            store.save_mission(mission, next_observation_at=due)
+        except TransitionError:
+            pass
+    return summary
+
+
+async def _observe(observer: Any, mission: Mission) -> Any:
+    from actionmesh.voiceos.coordinator import ObservationResult
+    from actionmesh.voiceos.recovery import _observe as observe_once
+
+    try:
+        return await observe_once(observer, mission)
+    except Exception as exc:
+        return ObservationResult(
+            Verdict.UNKNOWN, reason=f"the observer failed: {type(exc).__name__}"
+        )
+
+
+def _outcome(observed: Any) -> tuple[RecoveryState, str]:
+    if observed.verdict is Verdict.MET:
+        return (
+            RecoveryState.RECOVERED,
+            "a repair was in flight when the process stopped; the resource is healthy now, "
+            "observed independently",
+        )
+    if observed.verdict is Verdict.VIOLATED:
+        return (
+            RecoveryState.FAILED,
+            "a repair was in flight when the process stopped and the resource is still "
+            "unhealthy; the attempt was not replayed",
+        )
+    return (
+        RecoveryState.UNKNOWN,
+        "a repair was in flight when the process stopped and the resource could not be "
+        "observed, so its outcome is unknown",
+    )
+
+
+def _reflect(
+    mission: Mission, state: RecoveryState, detail: str, *, due: float | None, now: float
+) -> None:
+    """Move the mission to what the reconciled attempt implies, without re-dispatching."""
+    target = {
+        RecoveryState.RECOVERED: Lifecycle.ACTIVE,
+        RecoveryState.FAILED: Lifecycle.ESCALATED,
+        RecoveryState.UNKNOWN: Lifecycle.ESCALATED,
+    }.get(state)
+    if target is None:
+        return
+    try:
+        transition(mission, target, reason=detail, now=now)
+    except TransitionError:
+        return
+    del due
+
+
+def reconcile_managed_processes(
+    provider: Any, *, known_identity: Callable[[int, str | None], str] | None = None
+) -> dict[str, Any]:
+    """Re-read the kernel for every server the agent's ledger says is running.
+
+    The registry keeps its records in memory, and a restart empties it — so the durable
+    ledger is the only place that knows a child might still be running. This re-reads
+    each recorded server through the same identity function the registry uses and
+    reports, per server, whether the identity still matches, has gone, or cannot be
+    confirmed.
+
+    A row is adopted only on a positive identity match. A pid alone is never enough: the
+    same number can belong to an unrelated process after a restart, and adopting it would
+    hand "stop my server" the power to kill someone else's work.
+    """
+    observe = known_identity
+    if observe is None:
+        from actionmesh.agent.processes import observe_process
+
+        def observe(pid: int, identity: str | None) -> str:  # type: ignore[misc]
+            return observe_process(pid, identity)
+
+    from actionmesh.agent.processes import ProcessObservation, ProcessRecord
+
+    registry = getattr(provider, "processes", None)
+    ledger = getattr(provider, "ledger", None)
+    summary: dict[str, Any] = {
+        "examined": 0, "running": 0, "gone": 0, "unknown": 0, "adopted": 0, "servers": [],
+    }
+    if ledger is None or registry is None:
+        return summary
+    list_running = getattr(ledger, "running_dispatches", None)
+    rows: list[dict[str, Any]] = []
+    if callable(list_running):
+        try:
+            rows = list(list_running())
+        except Exception:
+            rows = []
+    for row in rows:
+        summary["examined"] += 1
+        kind = str(row.get("kind") or "")
+        if kind != "server":
+            continue
+        pid = int(row.get("pid") or 0)
+        identity = row.get("identity") or None
+        observation = observe(pid, identity)
+        entry = {
+            "process_id": row.get("process_id") or "",
+            "label": row.get("label") or "",
+            "pid": pid,
+            "observed": observation,
+            "execution_id": row.get("execution_id") or "",
+        }
+        if observation == ProcessObservation.RUNNING:
+            summary["running"] += 1
+            # Only a server this registry does not already know is adopted, and only
+            # under its recorded name, so the rows agree with the ledger rather than
+            # creating a second record of the same child.
+            name = str(row.get("label") or "").strip()
+            existing = registry.find_server(name) if name else None
+            if name and existing is None:
+                record = ProcessRecord(
+                    process_id=str(row.get("process_id") or ""),
+                    kind="server",
+                    label=name,
+                    command=str(row.get("command") or ""),
+                    pid=pid,
+                    identity=identity,
+                    pgid=int(row.get("pgid") or pid or 0),
+                    execution_id=str(row.get("execution_id") or ""),
+                    action_id=str(row.get("action_id") or ""),
+                )
+                adopt = getattr(registry, "adopt_reconciled", None)
+                if callable(adopt) and adopt(record):
+                    summary["adopted"] += 1
+                    entry["adopted"] = True
+                else:
+                    entry["adopted"] = False
+        elif observation == ProcessObservation.GONE:
+            summary["gone"] += 1
+        else:
+            summary["unknown"] += 1
+        summary["servers"].append(entry)
+    return summary
+
+
+__all__ = [
+    "reconcile_attempts",
+    "reconcile_managed_processes",
+    "restore_parked_approvals",
+]

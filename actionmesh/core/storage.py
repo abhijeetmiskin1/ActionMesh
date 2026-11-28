@@ -372,6 +372,21 @@ class SQLiteStore:
         return dict(zip(_DISPATCH_COLUMNS, row, strict=True)) if row else None
 
     @guarded
+    def running_dispatches(self) -> list[dict[str, Any]]:
+        """Rows the ledger still calls running, read by a process that did not start them.
+
+        The registry holds live children in memory, and a restart empties it. This is
+        what survives: the last thing the agent wrote about each child it owned. A caller
+        re-reads the kernel against these; the row itself is a claim, not evidence.
+        """
+        rows = self.connection.execute(
+            "SELECT action_id, execution_id, process_id, kind, pid, pgid, state, "
+            "exit_code, observation, started_at, ended_at, identity FROM agent_dispatch "
+            "WHERE state = 'running' ORDER BY started_at"
+        ).fetchall()
+        return [dict(zip(_DISPATCH_COLUMNS, row, strict=True)) for row in rows]
+
+    @guarded
     def trim_dispatch(self, *, keep: int = 500) -> int:
         """Forget the oldest dispatched work, so a long-lived agent does not accumulate.
 

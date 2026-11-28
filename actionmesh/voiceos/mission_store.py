@@ -707,6 +707,32 @@ class MissionStore:
         self.connection.commit()
 
     @guarded
+    def settle_attempt_for_action(self, action_id: str, *, state: str, detail: str,
+                                  now: float) -> str:
+        """Close the attempt behind a parked action, once that action has run.
+
+        Returns the attempt's mission id (empty when there was none), because the caller
+        needs it to re-observe the resource the resumed repair was for. Without this the
+        attempt would stay ``waiting_approval`` forever and a receipt could never bind
+        the approval to an outcome.
+        """
+        row = self.connection.execute(
+            "SELECT attempt_id, mission_id FROM mission_attempts "
+            "WHERE action_id = ? AND state = 'waiting_approval' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (action_id,),
+        ).fetchone()
+        if row is None:
+            return ""
+        self.connection.execute(
+            "UPDATE mission_attempts SET state = ?, detail = ?, updated_at = ? "
+            "WHERE attempt_id = ?",
+            (state, detail, now, row[0]),
+        )
+        self.connection.commit()
+        return str(row[1])
+
+    @guarded
     def attempts_for(self, mission_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         """The mission's attempts, newest first — the record a receipt is built from."""
         rows = self.connection.execute(

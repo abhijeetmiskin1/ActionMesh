@@ -407,6 +407,7 @@ async def _mission_scheduler(app: FastAPI, stop: asyncio.Event) -> None:
     interval = float(getattr(app.state, "mission_interval_s", 15.0))
     while not stop.is_set():
         try:
+            await _settle_resumed_missions(app)
             result = await asyncio.to_thread(coordinator.cycle)
             app.state.mission_last_cycle = result.as_dict()
             app.state.mission_last_cycle_at = time.time()
@@ -417,6 +418,90 @@ async def _mission_scheduler(app: FastAPI, stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except TimeoutError:
             continue
+
+
+async def _settle_resumed_missions(app: FastAPI) -> None:
+    """Re-observe the resource behind every repair an approval just resumed.
+
+    The approval route dispatches the effect and records the mission as pending
+    verification. This is where that pending verification happens — independently, from
+    the mission's own observer — because the execution reporting success is not a verdict
+    about the service. Nothing is re-dispatched: an attempt that cannot be observed is
+    left as it is rather than repaired again.
+    """
+    pending = list(getattr(app.state, "mission_resumes_pending", []) or [])
+    if not pending:
+        return
+    store = getattr(app.state, "mission_store", None)
+    observer = getattr(app.state, "mission_observer", None)
+    if store is None or observer is None:
+        app.state.mission_resumes_pending = []
+        return
+    from actionmesh.voiceos.reconciliation import reconcile_attempts
+
+    summary = await reconcile_attempts(store, observer=observer.observe, clock=time.time)
+    app.state.mission_resumes_pending = []
+    app.state.mission_resume_summary = summary
+
+
+async def _reconcile_missions(app: FastAPI) -> None:
+    """Say what can honestly be said about missions a previous process left behind.
+
+    Three outcomes, each recorded on the runtime state so the health route reports them
+    instead of a caller having to guess: parked repairs that survived are confirmed,
+    ones that did not are marked interrupted, and attempts whose effect is unknown are
+    re-observed — never re-dispatched. Best-effort: a mission store that will not answer
+    must not stop the service from starting the rest of the product.
+    """
+    store = getattr(app.state, "mission_store", None)
+    app.state.mission_reconciliation = {
+        "parked": {"restored": 0, "interrupted": 0},
+        "attempts": {"examined": 0, "recovered": 0, "failed": 0, "unknown": 0},
+        "processes": {"examined": 0, "running": 0, "gone": 0, "unknown": 0, "adopted": 0},
+    }
+    if store is None:
+        return
+    from actionmesh.voiceos.reconciliation import (
+        reconcile_attempts,
+        reconcile_managed_processes,
+        restore_parked_approvals,
+    )
+
+    try:
+        app.state.mission_reconciliation["parked"] = restore_parked_approvals(
+            store, app.state.engine
+        )
+    except Exception as exc:
+        app.state.mission_reconciliation["parked_error"] = (
+            f"{type(exc).__name__}: {exc}"
+        )
+    observer = getattr(app.state, "mission_observer", None)
+    if observer is not None:
+        try:
+            app.state.mission_reconciliation["attempts"] = await reconcile_attempts(
+                store, observer=observer.observe, clock=time.time,
+            )
+        except Exception as exc:
+            app.state.mission_reconciliation["attempts_error"] = (
+                f"{type(exc).__name__}: {exc}"
+            )
+    # A child the previous process started can outlive it. Re-read the kernel for every
+    # server the ledger still calls running; only a matching start-instant identity is
+    # adopted, so a reused pid never inherits the authority to stop it.
+    laptop_provider = next(
+        (item for item in getattr(app.state.engine, "providers", ())
+         if isinstance(item, LaptopProvider)),
+        None,
+    )
+    if laptop_provider is not None:
+        try:
+            app.state.mission_reconciliation["processes"] = reconcile_managed_processes(
+                laptop_provider
+            )
+        except Exception as exc:
+            app.state.mission_reconciliation["processes_error"] = (
+                f"{type(exc).__name__}: {exc}"
+            )
 
 
 async def _close_missions(state: Any) -> None:
@@ -476,6 +561,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     reconcile = getattr(app.state.engine, "reconcile_interrupted", None)
     if reconcile is not None:
         app.state.startup_reconciliation = await reconcile()
+    # The engine above restored the executions it could. Missions need their own pass,
+    # and it must run before the coordinator starts: a parked repair whose execution did
+    # not survive can no longer be honoured, and an attempt that was in flight has an
+    # unknown effect that must be re-observed rather than replayed. Doing this after the
+    # scheduler starts would let the first cycle repair on top of it.
+    await _reconcile_missions(app)
     stop = asyncio.Event()
     task = asyncio.create_task(agent.run(stop)) if agent is not None else None
     # Startup reconciliation is a snapshot. A process killed hard leaves a lease that
@@ -2219,8 +2310,9 @@ def create_app(
             # whether the mission that proposed it is still allowed to act — an
             # approval is a decision about one operation, not a licence that outlives
             # the mission's own state.
+            store = getattr(app.state, "mission_store", None)
+            bound = False
             if status == "approved":
-                store = getattr(app.state, "mission_store", None)
                 bound = (
                     store is not None
                     and hasattr(store, "action_binding")
@@ -2230,7 +2322,7 @@ def create_app(
                 # Two concurrent approvals of the same repair both reach this line; the
                 # store lets exactly one through, so it cannot be dispatched twice. An
                 # ordinary action has no binding, so its path is untouched.
-                if bound:
+                if bound and store is not None:
                     allowed, why = store.claim_action_decision(
                         action_id, decision="approved", now=time.time()
                     )
@@ -2246,7 +2338,7 @@ def create_app(
                     # The decision was real but the mission refused it: put the binding
                     # back so a person may still reject it, and drop the parked run so
                     # it stops advertising an approval that can never happen.
-                    if bound:
+                    if bound and store is not None:
                         with contextlib.suppress(Exception):
                             store.release_action_decision(action_id, now=time.time())
                     engine.forget_pending(execution_id)
@@ -2254,6 +2346,22 @@ def create_app(
             resumed = await engine.resume(execution_id)
             if resumed is not None:
                 out["execution"] = resumed.to_dict()
+            # A resumed repair has performed its effect. Record that on its attempt, then
+            # re-observe independently: the execution reporting success is not a verdict
+            # about the resource, and closing the attempt without looking would let the
+            # mission keep treating a broken service as repaired.
+            if store is not None and status == "approved" and bound:
+                mission_id = ""
+                with contextlib.suppress(Exception):
+                    mission_id = store.settle_attempt_for_action(
+                        action_id, state="verifying", detail="the approved repair was dispatched",
+                        now=time.time(),
+                    )
+                if mission_id:
+                    app.state.mission_resumes_pending = [
+                        *getattr(app.state, "mission_resumes_pending", []),
+                        mission_id,
+                    ]
         return out
 
     @app.post("/consents")
