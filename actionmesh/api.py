@@ -2625,13 +2625,31 @@ def create_app(
         out["receipts"] = _session_receipts(session)
         return out
 
-    def _goal_evidence_view(session: Any) -> dict[str, Any]:
-        """The goal's state as observation supports it, with the sources named.
+    def _record_goal_verdict(session: TaskSession) -> None:
+        """Write what GoalGuard concluded onto the bound goal, if it concluded anything.
 
-        Conditions that map to something a step *observed* are evaluated from that
-        observation; conditions that need a check nobody ran stay unanswered. Nothing
-        here re-reads the world — observation is the agent's job — so a condition with
-        no observation is reported as unknown rather than quietly assumed true.
+        Only an answered verdict is written. ``UNKNOWN`` and ``PARTIAL`` leave the
+        goal's ``satisfied`` as it was — ``None`` — because storing "unknown" in a
+        field that means "observed true or false" would make every unanswered goal
+        look answered. The evidence sentence carries the reason either way, so a
+        reader can see why it is still open.
+        """
+        from actionmesh.voiceos.goalguard import GoalOutcome
+
+        if session.goal is None:
+            return
+        verdict = evaluate_goal(session)
+        if verdict.outcome in {GoalOutcome.MET, GoalOutcome.VIOLATED}:
+            session.goal.satisfied = verdict.outcome is GoalOutcome.MET
+        session.goal.evidence = verdict.reason
+
+    def evaluate_goal(session: Any) -> Any:
+        """GoalGuard's verdict for a session, from what its steps actually observed.
+
+        One function used by both the read view and the recorded verdict, so the
+        answer a client sees and the answer written to the goal cannot disagree.
+        Nothing here re-reads the world: observation is the agent's job, and a
+        condition nobody observed stays unanswered.
         """
         from actionmesh.voiceos.goalguard import ConditionObservation, evaluate
 
@@ -2673,7 +2691,17 @@ def create_app(
                                 detail=str(observed.get(f"{kind}_detail") or ""),
                             )
                         )
-        return evaluate(session.goal, tuple(observations)).as_dict()
+        return evaluate(session.goal, tuple(observations))
+
+    def _goal_evidence_view(session: Any) -> dict[str, Any]:
+        """The goal's state as observation supports it, with the sources named.
+
+        Conditions that map to something a step *observed* are evaluated from that
+        observation; conditions that need a check nobody ran stay unanswered. Nothing
+        here re-reads the world — observation is the agent's job — so a condition with
+        no observation is reported as unknown rather than quietly assumed true.
+        """
+        return evaluate_goal(session).as_dict()
 
     def _session_receipts(session: Any) -> list[dict[str, Any]]:
         """One receipt per settled step that has an execution record.
@@ -2743,6 +2771,13 @@ def create_app(
                 stop_on_unverified=session.automatic,
             )
             updated: TaskSession = outcome["session"]
+            # GoalGuard closes the loop the whole pipeline exists for: the steps have
+            # run, and now the question is whether the *goal* holds. Only observations
+            # of the goal's own conditions count — a step's success is action evidence
+            # and nothing more — so this can leave a completed session with an unmet or
+            # unknown goal, which is the honest result and is recorded rather than
+            # smoothed over.
+            _record_goal_verdict(updated)
             store.save_session(updated)
             conversation = store.get_conversation(updated.actor_id)
             conversation.active_session_id = updated.session_id

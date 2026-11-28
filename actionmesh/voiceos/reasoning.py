@@ -892,7 +892,16 @@ class Reasoner:
                 )
                 for index, action in enumerate(plan.actions)
             ]
-            session = self._session(request, steps, conversation)
+            session = self._session(
+                request, steps, conversation,
+                # A plan-derived session has a goal too: the compiler states what
+                # success looks like for each capability it recognised. Without this
+                # the common path — "just do the thing" — would have steps but no
+                # stated goal, and GoalGuard would have nothing to check.
+                compiled=(
+                    self.compiler.compile(request) if self.compiler is not None else None
+                ),
+            )
             listing = "; ".join(f"{step.index + 1}) {step.label}" for step in steps)
             notes = tuple(plan.notes)
             return Understanding(
