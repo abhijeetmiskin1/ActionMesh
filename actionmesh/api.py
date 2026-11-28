@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -961,6 +961,39 @@ def create_app(
     app.state.voiceos_analyst = voiceos_analyst
     app.state.voiceos_template_refusals = ()
 
+    def _specialist_ask(switch: TrustSwitch) -> Any:
+        """A model call for a specialist, routed exactly like a planning call.
+
+        Returns ``None`` when no provider object exists, so the arena reports that it
+        could not investigate instead of a role silently returning nothing. When one
+        does exist, the call carries the specialist's system prompt *and the request*
+        through the provider — and because the provider is the routed one, TrustSwitch
+        classifies the text and the mission was charged before anything left.
+
+        A refusal is reported as "could not", not raised: one specialist failing to
+        reach a model must not abort a mission that other roles can still answer.
+        """
+        provider = getattr(app.state, "voiceos_provider", None)
+        if provider is None:
+            return None
+
+        def ask(system: str, user: str) -> str | None:
+            propose = getattr(provider, "propose", None)
+            if not callable(propose):
+                return None
+            try:
+                # The planner's provider returns a mapping; a specialist wants prose.
+                # Sending the specialist's whole brief as the request keeps one code
+                # path for routing, and the answer is read as text below.
+                answer = propose(f"{system}\n\n{user}")
+            except Exception:
+                return None
+            if isinstance(answer, Mapping):
+                return json.dumps(dict(answer), ensure_ascii=False)
+            return answer if isinstance(answer, str) else None
+
+        return ask
+
     def _voiceos_reasoner(device_id: str = "") -> Reasoner:
         # Templates are re-read per turn on purpose: an operator editing their own
         # task file should see the next request use it, and a refused entry has to
@@ -984,6 +1017,13 @@ def create_app(
             # asked in conversation and a goal compiled by an API caller cannot
             # disagree about what is missing.
             compiler=app.state.intent_compiler,
+            # AgentArena's specialists ask through the same routed provider the
+            # planner uses, so a consultation is subject to the same privacy rules,
+            # circuit breaker and mission ceiling as a planning call. Without a live
+            # provider this is `None`, and the arena reports that it could not
+            # investigate rather than inventing findings.
+            specialist_ask=_specialist_ask(voiceos_trust),
+            mission=voiceos_mission,
         )
 
     app.state.voiceos_reasoner = _voiceos_reasoner

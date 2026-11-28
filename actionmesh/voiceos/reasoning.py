@@ -23,7 +23,7 @@ from typing import Any
 from actionmesh.agent.apps import MAC_APP_ACTION, MAC_APP_STATUS, MAC_APPS
 from actionmesh.agent.connectors import DRIVE_SEARCH, GITHUB_ISSUES, GITHUB_REPOS
 from actionmesh.core.intent_compiler import resume_intent
-from actionmesh.core.planner import Planner
+from actionmesh.core.planner import Plan, Planner
 from actionmesh.voiceos.models import Conversation, GoalBinding, TaskSession, TaskStep
 from actionmesh.voiceos.targeting import TargetChoice, describe_choice
 from actionmesh.voiceos.tasks import TaskTemplate, match_template
@@ -211,6 +211,8 @@ class Reasoner:
         resolve: Callable[[str], TargetChoice] | None = None,
         local_device_id: Callable[[], str] | None = None,
         compiler: Any = None,
+        specialist_ask: Callable[[str, str], str | None] | None = None,
+        mission: Any = None,
     ) -> None:
         self.planner = planner
         self.known_action = known_action
@@ -227,6 +229,15 @@ class Reasoner:
         #: The machine this control service serves, used to answer "which computer
         #: am I talking to?" when no device was selected.
         self.local_device_id = local_device_id
+        #: How a specialist's question reaches a model, when one is configured. The
+        #: caller supplies this already routed, so an arena call is subject to the
+        #: same privacy rules, circuit breaker and budget as a planning call. Absent
+        #: means the arena does not run: a specialist with no way to think is not
+        #: worth the budget, and inventing findings would be worse.
+        self.specialist_ask = specialist_ask
+        #: The mission ledger, so an arena consultation cannot spend past the mission
+        #: it belongs to.
+        self.mission = mission
 
     # -- entry point -------------------------------------------------------
 
@@ -892,6 +903,19 @@ class Reasoner:
                 )
                 for index, action in enumerate(plan.actions)
             ]
+            # AgentArena, only where it earns its cost. A request that names a real
+            # question — why something failed, whether it worked, what could go wrong —
+            # gets specialist findings attached to the plan as *notes*; a launch or a
+            # lookup takes the path above unchanged. The findings are text a person
+            # reads, never steps: nothing a specialist says can become an action here.
+            consultation = self._consult_arena(request, len(steps))
+            if consultation is not None:
+                specialist_notes = consultation
+                plan = Plan(
+                    intent=plan.intent,
+                    actions=plan.actions,
+                    notes=(*plan.notes, *specialist_notes),
+                )
             session = self._session(
                 request, steps, conversation,
                 # A plan-derived session has a goal too: the compiler states what
@@ -959,6 +983,22 @@ class Reasoner:
                     "Enable the laptop agent (or the capability it needs) and ask again. "
                     "Nothing has run."
                 ),
+                unresolved=missing,
+            )
+        # Last resort, and the one place an investigation helps: nothing matched, so
+        # the most useful answer is what a specialist can narrow about the request
+        # itself. The findings are text with no steps — a finding is not a plan, and
+        # nothing here may become one.
+        investigated = self._consult_arena(request, len(plan.actions))
+        if investigated is not None:
+            return Understanding(
+                kind="answer",
+                reply=(
+                    "I could not map that to an action this control service registers, "
+                    "so nothing was run. Here is what an investigation found:\n"
+                    + "\n".join(f"• {line}" for line in investigated)
+                ),
+                notes=investigated,
                 unresolved=missing,
             )
         return Understanding(
@@ -1085,6 +1125,65 @@ class Reasoner:
         )
         conversation.active_session_id = session.session_id
         return session
+
+    def _consult_arena(self, request: str, steps: int) -> tuple[str, ...] | None:
+        """Ask the specialists about a request that warrants them, or ``None``.
+
+        Returns the findings as plan *notes* — text a person reads. They are never
+        turned into steps: a specialist's output is untrusted, and the one thing it
+        must not be able to do is become an action. The plan that runs is the planner's,
+        unchanged.
+
+        Returns ``None`` when the request is simple (the common case), when no model is
+        wired, or when the arena produced nothing worth quoting. A consultation that
+        failed is reported as a note saying so rather than silently — a user who asked
+        "why did it fail" deserves to know the investigation did not happen, instead of
+        believing the plan's silence meant there was nothing to find.
+        """
+        from actionmesh.voiceos.arena_supervisor import (
+            ArenaRun,
+            SpecialistRun,
+            run_arena,
+            select,
+        )
+        from actionmesh.voiceos.mission_class import classify_mission
+        from actionmesh.voiceos.specialists import model_specialist
+
+        mission_class = classify_mission(request, steps=steps)
+        if mission_class.simple:
+            return None
+        if self.specialist_ask is None:
+            # Nothing to think with. Saying so is better than a silent "no findings",
+            # which would read as "the investigation found nothing".
+            return (
+                "I could not investigate this: no model is configured to consult.",
+            )
+        chosen = select(mission_class.situations)
+        arena = ArenaRun(mission=request[:120], needs=mission_class.situations)
+        for spec in chosen:
+            arena.runs.append(SpecialistRun(role=spec.role))
+        implementations = {
+            spec.role: model_specialist(spec.role, self.specialist_ask) for spec in chosen
+        }
+        run_arena(arena, request=request, specialists=implementations, budget=self.mission)
+        lines: list[str] = []
+        for item in arena.runs:
+            if item.state.value == "failed":
+                lines.append(f"{item.role.value} could not run: {item.error}")
+                continue
+            for claim in item.claims:
+                lines.append(f"{item.role.value}: {claim.statement}")
+        if not lines:
+            return None
+        # A conflict is the most useful thing the arena can report, so it leads.
+        conflicts = [res for res in arena.resolutions if res.verdict.value == "conflicting"]
+        header = (
+            f"Consulted {len(arena.runs)} specialist(s)."
+            if not conflicts
+            else f"Consulted {len(arena.runs)} specialist(s); {len(conflicts)} finding(s) "
+            "were contested — see below."
+        )
+        return (header, *lines[:6])
 
     def _resolve_reference(
         self, request: str, conversation: Conversation
