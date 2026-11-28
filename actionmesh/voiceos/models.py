@@ -265,6 +265,12 @@ class Conversation:
     device_id: str = ""
     awaiting_deal_product: bool = False
     awaiting_github_repository: bool = False
+    #: A goal whose compilation stopped for missing facts, and the question that was
+    #: asked. Held as a whole goal rather than a boolean because the answer fills in
+    #: *one* fact: without the original request and the rest of the facts there would
+    #: be nothing to resume, and the user would have to repeat the command. Never
+    #: authority — the recompiled proposal still goes through policy like any other.
+    pending_goal: dict[str, str] | None = None
     references: list[dict[str, str]] = field(default_factory=list)
     updated_at: str = field(default_factory=_now)
     #: The session ``active_session_id`` names, resolved by whoever loaded it. Derived,
@@ -290,6 +296,9 @@ class Conversation:
             "device_id": self.device_id,
             "awaiting_deal_product": self.awaiting_deal_product,
             "awaiting_github_repository": self.awaiting_github_repository,
+            # A question survives a restart: a user who answers a prompt after the
+            # service was restarted should not have to repeat the original command.
+            "pending_goal": self.pending_goal,
             "references": list(self.references),
             "updated_at": self.updated_at,
         }
@@ -303,6 +312,11 @@ class Conversation:
             device_id=str(raw.get("device_id") or ""),
             awaiting_deal_product=raw.get("awaiting_deal_product") is True,
             awaiting_github_repository=raw.get("awaiting_github_repository") is True,
+            pending_goal=(
+                {str(k): str(v) for k, v in raw["pending_goal"].items()}
+                if isinstance(raw.get("pending_goal"), dict)
+                else None
+            ),
             references=[dict(item) for item in raw.get("references") or []],
             updated_at=str(raw.get("updated_at") or _now()),
         )

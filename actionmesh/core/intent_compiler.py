@@ -194,12 +194,50 @@ PLACEHOLDER_VALUES: frozenset[str] = frozenset(
 def _is_placeholder(value: object) -> bool:
     return str(value or "").strip().lower() in PLACEHOLDER_VALUES
 
+#: How to rebuild a complete request once its facts are known. The planner parses
+#: *sentences*, so a value handed back as "mom" has to become the sentence the user
+#: would have said if they had given everything at once. Building the sentence and
+#: re-planning keeps one parser: the conversation never assembles an action itself.
+RESUME_TEMPLATES: dict[str, tuple[tuple[str, ...], str]] = {
+    # (fact order, template). ``{name}`` is replaced by the collected value.
+    "message.send": (("to", "message"), "tell {to}: {message}"),
+    "reminder.create": (("text",), "remind me to {text}"),
+    "calendar.create": (("title",), "schedule {title}"),
+    "search.web": (("query",), "search for {query}"),
+    "device.app.launch_native": (("app",), "open {app}"),
+    "device.app.open": (("app",), "open {app}"),
+    "system.launch_app": (("app",), "open {app}"),
+    "device.files.read": (("path",), "read file {path}"),
+    "file.read": (("path",), "read file {path}"),
+}
+
+def resume_intent(action_type: str, facts: dict[str, str]) -> str | None:
+    """The sentence a user would have said, given the facts they have now supplied.
+
+    Returns ``None`` when a fact is still missing or the capability has no template,
+    which the caller treats as "ask another question" rather than "build it by hand".
+    """
+    spec = RESUME_TEMPLATES.get(action_type)
+    if spec is None:
+        return None
+    order, template = spec
+    values = {name: str(facts.get(name, "")).strip() for name in order}
+    if any(not value for value in values.values()):
+        return None
+    return template.format(**values)
+
 #: What each capability needs before it can run, expressed as the parameter that
 #: carries it and the question to ask when it is absent. Keys are capability names as
 #: the planner emits them; a capability absent from this table is assumed to need
 #: nothing beyond what its schema requires, which the validator enforces.
 REQUIRED_FACTS: dict[str, tuple[tuple[str, str], ...]] = {
-    "message.send": (("to", "Who should the message go to?"),),
+    # A message needs both halves. Listing only the recipient would let "send a
+    # message" + one answer look complete, and the body would then be whatever the
+    # resume template could not supply.
+    "message.send": (
+        ("to", "Who should the message go to?"),
+        ("message", "What should the message say?"),
+    ),
     "reminder.create": (("text", "What should the reminder say?"),),
     "calendar.create": (("title", "What should the event be called?"),),
     "search.web": (("query", "What should I search for?"),),

@@ -929,6 +929,10 @@ def create_app(
             device_id=device_id,
             resolve=lambda name: resolve_target(app.state.devices, name, phrases=True),
             local_device_id=_voiceos_local_device_id,
+            # The same compiler POST /plan uses, over the same planner, so a question
+            # asked in conversation and a goal compiled by an API caller cannot
+            # disagree about what is missing.
+            compiler=app.state.intent_compiler,
         )
 
     app.state.voiceos_reasoner = _voiceos_reasoner

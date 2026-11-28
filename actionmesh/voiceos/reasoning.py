@@ -22,6 +22,7 @@ from typing import Any
 
 from actionmesh.agent.apps import MAC_APP_ACTION, MAC_APP_STATUS, MAC_APPS
 from actionmesh.agent.connectors import DRIVE_SEARCH, GITHUB_ISSUES, GITHUB_REPOS
+from actionmesh.core.intent_compiler import resume_intent
 from actionmesh.core.planner import Planner
 from actionmesh.voiceos.models import Conversation, TaskSession, TaskStep
 from actionmesh.voiceos.targeting import TargetChoice, describe_choice
@@ -75,6 +76,17 @@ _ORDINAL_WORDS = {
 _STATUS = re.compile(r"^\s*(?:what(?:'s| is) )?(?:the |my |our )?status\b|^\s*what are you doing", re.I)
 _STOP = re.compile(r"^\s*(?:stop|cancel|abort)\b", re.I)
 _CLEAR = re.compile(r"^\s*(?:clear|forget|reset)\b[^.]{0,40}\b(?:history|conversation|context|memory)\b", re.I)
+#: Verbs that begin a command. A reply to a clarification question that starts with
+#: one of these is a change of direction, not a value for the slot being asked about.
+_COMMAND_VERBS: frozenset[str] = frozenset(
+    {
+        "clear", "forget", "reset", "stop", "cancel", "never", "no", "quit",
+        "open", "launch", "start", "close", "send", "tell", "message", "text",
+        "search", "find", "look", "show", "read", "run", "delete", "remove",
+        "schedule", "remind", "notify", "pay", "transfer", "check", "diagnose",
+        "switch", "use", "compare", "list", "help",
+    }
+)
 #: "switch to my Mac", "use the Linux workstation". The trailing span is a device
 #: name and is resolved by :mod:`actionmesh.voiceos.targeting`; this pattern only
 #: decides that the sentence *is* a switch, not that it names a real computer.
@@ -198,10 +210,15 @@ class Reasoner:
         device_id: str = "",
         resolve: Callable[[str], TargetChoice] | None = None,
         local_device_id: Callable[[], str] | None = None,
+        compiler: Any = None,
     ) -> None:
         self.planner = planner
         self.known_action = known_action
         self.templates = templates
+        #: The IntentCompiler, when one is wired. Optional so an embedding that only
+        #: wants the planner keeps working; a clarification turn is skipped rather
+        #: than guessed at when it is absent.
+        self.compiler = compiler
         self.device_id = device_id
         #: A device name -> validated target. Supplied by the API because only it
         #: holds the durable registry; a reasoner without one can still understand
@@ -248,6 +265,12 @@ class Reasoner:
             )
             if not command and re.fullmatch(r"[\w][\w +.,&/()'-]{0,119}", product):
                 return self._task(f"Find deals for {product}", conversation)
+        # An outstanding question is answered before anything else: the user's reply
+        # is far more likely to be "Calculator" than a fresh command, and treating it
+        # as one would make them repeat the whole request.
+        resumed = self._resume_goal(request, conversation)
+        if resumed is not None:
+            return resumed
         answer = self._task(request, conversation)
         conversation.awaiting_github_repository = answer.unresolved == ("github.repository",)
         conversation.awaiting_deal_product = (
@@ -549,6 +572,199 @@ class Reasoner:
         return Understanding(kind="task", reply="I can check that source.", session=session,
                              device_id=session.device_id)
 
+    def _ask_for_missing(
+        self, request: str, conversation: Conversation
+    ) -> Understanding | None:
+        """Ask the one question that stands between the user and a plan.
+
+        Returns ``None`` when the request is not a recognisable goal at all, so the
+        caller keeps its own "I could not map that" answer. When it *is* recognisable
+        but incomplete, the goal is stored on the conversation and the turn is an
+        ``answer`` carrying the question -- nothing runs, and nothing is guessed.
+        """
+        if self.compiler is None:
+            return None
+        compiled = self.compiler.compile(request)
+        if not compiled.missing:
+            return None
+        first = compiled.missing[0]
+        conversation.pending_goal = {"intent": request, "field": first.field}
+        remaining = len(compiled.missing) - 1
+        follow = (
+            f" ({remaining} more thing{'s' if remaining > 1 else ''} after that.)"
+            if remaining
+            else ""
+        )
+        return Understanding(
+            kind="answer",
+            reply=f"{first.question}{follow}",
+            unresolved=(first.field,),
+            notes=tuple(compiled.notes),
+        )
+
+    def _resume_goal(self, request: str, conversation: Conversation) -> Understanding | None:
+        """Answer a question VoiceOS asked, without asking the user to repeat it.
+
+        A goal that stopped for a missing fact is held on the conversation. This turn
+        fills in *that* fact and recompiles the original intent; every other fact is
+        already in the held goal. ``None`` when no question is outstanding, or when
+        the answer is not usable -- in the second case the question is asked again
+        rather than the answer being forced into a slot it does not fit.
+        """
+        pending = conversation.pending_goal
+        if not pending or self.compiler is None:
+            return None
+        field_name = str(pending.get("field", ""))
+        filled = {key: value for key, value in pending.items() if key.startswith("filled.")}
+        answer = request.strip()
+        # A sentence that is clearly a *new* command ends the old question rather
+        # than being swallowed as an answer to it. The test is deliberately broad: a
+        # reply beginning with a command verb is nearly always the user changing
+        # direction, and forcing "clear" or "open calculator" into a recipient slot
+        # produces a message to somebody called "clear".
+        first_word = re.split(r"[\s,:.!?]+", answer.strip(), maxsplit=1)[0].lower()
+        # "please open ..." is a command with a politeness prefix, not a name.
+        stripped = re.sub(r"^(?:please|kindly|hey|ok|okay)[\s,]+", "", answer, flags=re.I)
+        lead = re.split(r"[\s,:.!?]+", stripped.strip(), maxsplit=1)[0].lower()
+        if (
+            _CLEAR.match(answer)
+            or _STOP.match(answer)
+            or first_word in _COMMAND_VERBS
+            or lead in _COMMAND_VERBS
+            or len(answer.split()) > 12
+        ):
+            conversation.pending_goal = None
+            # Fall through to normal handling rather than answering here: the new
+            # command deserves its own interpretation, not a bare cancellation.
+            return None
+        if not answer:
+            return None
+        compiled = self.compiler.compile(str(pending.get("intent", "")))
+        if not compiled.missing:
+            conversation.pending_goal = None
+            return None
+        # The fact being answered has to be one this goal actually still needs. It is
+        # *not* required to be first in a fresh compile of the original sentence: that
+        # compile has no memory of the facts already given, so it would keep naming
+        # the first one and a later question could never be answered.
+        outstanding = {item.field for item in compiled.missing}
+        if field_name not in outstanding:
+            conversation.pending_goal = None
+            return None
+        target = field_name
+        raw = answer.rstrip(" .?!")
+        parameters = dict(filled)
+        parameters[f"filled.{target}"] = raw
+        session, still_missing = self._session_from_slots(
+            str(pending.get("intent", "")), parameters, conversation
+        )
+        if still_missing:
+            # The answer was usable but did not complete the goal. Ask the next
+            # question and keep everything collected so far, so a multi-fact request
+            # is a short exchange rather than a repeated command.
+            nxt = still_missing[0]
+            conversation.pending_goal = {
+                "intent": str(pending.get("intent", "")),
+                "field": nxt.field,
+                **parameters,
+            }
+            return Understanding(
+                kind="answer", reply=nxt.question, unresolved=(nxt.field,)
+            )
+        if session is None:
+            conversation.pending_goal = {
+                "intent": str(pending.get("intent", "")),
+                "field": target,
+                **parameters,
+            }
+            return Understanding(
+                kind="answer",
+                reply=f"I could not turn that into an action this service offers. "
+                f"{compiled.missing[0].question}",
+                unresolved=(target,),
+            )
+        conversation.pending_goal = None
+        conversation.awaiting_github_repository = False
+        conversation.awaiting_deal_product = False
+        return Understanding(
+            kind="task",
+            reply=f"Understood — {raw}. I can do that now.",
+            session=session,
+            device_id=session.device_id,
+            device_name=conversation.device_id,
+        )
+
+    def _session_from_slots(
+        self, intent: str, slots: dict[str, str], conversation: Conversation
+    ) -> tuple[TaskSession | None, tuple[Any, ...]]:
+        """Rebuild a session from an intent plus the facts collected so far.
+
+        Returns the session and whatever is *still* missing. The collected facts are
+        applied to the actions the planner derives, so what runs is what the planner
+        produced from a complete request rather than a hand-assembled action. A fact
+        that leaves the goal incomplete is reported back so the caller can ask the
+        next question instead of failing.
+        """
+        if self.compiler is None:
+            return None, ()
+        # Group the collected facts by the action they belong to.
+        facts: dict[str, dict[str, str]] = {}
+        for key, value in slots.items():
+            if not key.startswith("filled."):
+                continue
+            # ``filled.<capability>.<parameter>``. A capability name can contain dots
+            # ("message.send"), so split from the left on the marker and from the
+            # right on the parameter -- never on the capability's own separators.
+            rest = key[len("filled."):]
+            action_type, _, name = rest.rpartition(".")
+            if action_type and name:
+                facts.setdefault(action_type, {})[name] = value
+
+        # Ask the compiler which facts this kind of goal needs, so "what is still
+        # missing" is answered from the *contract* rather than from a re-parse of the
+        # original incomplete sentence -- which would report the fact just supplied
+        # as missing again.
+        contract = self.compiler.compile(intent)
+        still_missing = tuple(
+            item
+            for item in contract.missing
+            if item.field.rsplit(".", 1)[-1] not in facts.get(item.field.rsplit(".", 1)[0], {})
+        )
+        # Rebuild as soon as one capability has all of its facts; the planner parses
+        # the sentence, so the conversation never assembles an action itself.
+        sentences: list[str] = []
+        for action_type, collected in facts.items():
+            sentence = resume_intent(action_type, collected)
+            if sentence:
+                sentences.append(sentence)
+        if not sentences:
+            return None, still_missing or tuple(
+                item for item in self.compiler.compile(intent).missing
+            )
+        resumed = self.compiler.compile(" then ".join(sentences))
+        steps: list[TaskStep] = []
+        for action in resumed.actions:
+            parameters = dict(action.parameters)
+            for name, value in facts.get(action.type, {}).items():
+                parameters[name] = value
+            if not self.known_action(action.type):
+                continue
+            steps.append(
+                TaskStep(
+                    index=len(steps),
+                    label=f"Step {len(steps) + 1}: {action.type}",
+                    action_type=action.type,
+                    parameters=parameters,
+                )
+            )
+        if not steps:
+            return None, still_missing
+        if still_missing:
+            return None, still_missing
+        if not steps:
+            return None, ()
+        return self._session(intent, steps, conversation), ()
+
     def _task(self, request: str, conversation: Conversation) -> Understanding:
         compare = re.match(r"compare workspace files\s+(.+)", request, re.I)
         if compare is not None:
@@ -690,6 +906,13 @@ class Reasoner:
                 device_id=session.device_id,
             )
         missing = tuple(plan.notes) or ("no rule matched",)
+        # The planner needs a complete request. Before reporting that the words were
+        # not understood, ask whether this names a kind of goal whose details are
+        # simply missing -- that is a question, and the goal is held so the answer can
+        # be filled in without the user repeating themselves.
+        asked = self._ask_for_missing(request, conversation)
+        if asked is not None:
+            return asked
         # A *drop* is different from no rule matching: the words were understood and
         # the action simply is not offered here. Saying "I could not map that" would
         # describe a parsing failure and hide the real one -- an operator who has not
