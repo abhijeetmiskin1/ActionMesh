@@ -90,6 +90,7 @@ from actionmesh.voiceos import (
     load_templates,
     model_bridge,
 )
+from actionmesh.voiceos.arena import Claim, Proposal, Role, Verdict, arbitrate
 from actionmesh.voiceos.automation_run import Runner, schedule_next
 from actionmesh.voiceos.automation_scheduler import Scheduler, summarize_run
 from actionmesh.voiceos.automation_store import AutomationStore
@@ -398,6 +399,14 @@ MAX_EVENT_BYTES = 16384
 #: second copy of it here: one list, one source, nothing to drift.
 GUIDE_MAX_PHRASES = 40
 GUIDE_MAX_PHRASE_CHARS = 200
+
+#: Bounds for ``POST /voiceos/arbitrate``. The body is a client's proposals, so it is
+#: untrusted like any other: a plan with hundreds of roles or claims is either a
+#: mistake or an attempt to make arbitration expensive, and neither is served.
+ARENA_MAX_PROPOSALS = 9
+ARENA_MAX_CLAIMS = 12
+ARENA_MAX_STATEMENT_CHARS = 400
+ARENA_MAX_EVIDENCE = 8
 
 
 def _sse_frame(event: MeshEvent) -> str:
@@ -2243,6 +2252,90 @@ def create_app(
             # Always false from this route. Running is a separate press on a session,
             # so a sentence — heard or typed — can never set a machine going.
             "ran": False,
+        }
+
+    @app.post("/voiceos/arbitrate")
+    def voiceos_arbitrate(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Resolve several specialists' claims about the same question.
+
+        AA-1. A mission may consult more than one role; this route is where their
+        proposals are compared. It is deliberately a *pure* comparison: it runs no
+        action, authorises nothing and returns no permission — only, for each
+        contested statement, whether the roles agreed, disagreed, or were guessing,
+        and the distinct evidence behind it.
+
+        A client sends proposals it has already gathered. That is the trust boundary:
+        the body is untrusted like any other, so roles and claim counts are bounded,
+        and a role this build does not know is refused rather than accepted as a
+        free-form string. The output is a resolution list for a reader or for the
+        approval gate — never an instruction.
+        """
+        _throttle("voiceos", _credential_key(request))
+        raw = payload.get("proposals")
+        if not isinstance(raw, list) or not raw:
+            raise HTTPException(status_code=400, detail="proposals must be a non-empty list")
+        if len(raw) > ARENA_MAX_PROPOSALS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"proposals must contain at most {ARENA_MAX_PROPOSALS} entries",
+            )
+        proposals: list[Proposal] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=400, detail="each proposal must be an object")
+            role_name = str(item.get("role") or "").strip().lower()
+            try:
+                role = Role(role_name)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"unknown role {role_name!r}"
+                ) from exc
+            claims_raw = item.get("claims")
+            if not isinstance(claims_raw, list) or len(claims_raw) > ARENA_MAX_CLAIMS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"each proposal must have at most {ARENA_MAX_CLAIMS} claims",
+                )
+            claims: list[Claim] = []
+            for claim in claims_raw:
+                if not isinstance(claim, dict):
+                    raise HTTPException(status_code=400, detail="each claim must be an object")
+                statement = claim.get("statement")
+                if not isinstance(statement, str) or not statement.strip():
+                    raise HTTPException(
+                        status_code=400, detail="each claim needs a non-empty statement"
+                    )
+                evidence = claim.get("evidence") or []
+                if not isinstance(evidence, list):
+                    raise HTTPException(status_code=400, detail="evidence must be a list")
+                claims.append(
+                    Claim(
+                        role=role,
+                        statement=statement.strip()[:ARENA_MAX_STATEMENT_CHARS],
+                        evidence=tuple(str(ref)[:200] for ref in evidence[:ARENA_MAX_EVIDENCE]),
+                    )
+                )
+            notes = item.get("notes") or []
+            proposals.append(
+                Proposal(
+                    role=role,
+                    claims=tuple(claims),
+                    notes=tuple(str(note)[:300] for note in notes[:ARENA_MAX_CLAIMS])
+                    if isinstance(notes, list)
+                    else (),
+                )
+            )
+        resolutions = arbitrate(tuple(proposals))
+        return {
+            "proposals": [proposal.as_dict() for proposal in proposals],
+            "resolutions": [resolution.as_dict() for resolution in resolutions],
+            # A single flag for a client that only wants "was there a real dispute".
+            "conflicts": sum(
+                1 for item in resolutions if item.verdict is Verdict.CONFLICTING
+            ),
+            # Never true from this route: arbitration decides which finding to believe,
+            # never whether an action may run.
+            "authorizes": False,
         }
 
     @app.post("/voiceos/guide")
