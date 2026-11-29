@@ -33,7 +33,7 @@ from typing import Any
 from actionmesh.core.sqlite_guard import guarded, make_lock
 
 #: Bump by one with each migration appended below.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
@@ -206,10 +206,53 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
         )
 
 
+#: The service definition a parked action was prepared against. An approval authorises
+#: *one operation on one revision of one service*; if the definition is replaced while
+#: the decision is pending, resuming would run a program nobody approved. Kept on both
+#: the action binding (checked at the approval boundary) and the attempt (so a receipt
+#: can say which definition the recovery actually repaired).
+def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
+    """Bind a parked action and an attempt to the service revision they were made for.
+
+    A managed service's definition can now change (a new revision), and an approval is a
+    decision about one operation on one definition — not a licence that carries over to
+    whatever the service runs next. Without a revision on the binding, approving a
+    parked repair after the definition was replaced would launch a program nobody
+    reviewed, under an approval given for a different one.
+
+    Empty means "no revision was recorded" — the safe value. Such a binding cannot
+    satisfy a dispatch-time revision check, so a legacy pending approval fails closed
+    rather than silently passing one.
+    """
+    action_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(mission_actions)").fetchall()
+    }
+    if "service_id" not in action_columns:
+        connection.execute(
+            "ALTER TABLE mission_actions ADD COLUMN service_id TEXT NOT NULL DEFAULT ''"
+        )
+    if "service_revision" not in action_columns:
+        connection.execute(
+            "ALTER TABLE mission_actions ADD COLUMN service_revision INTEGER NOT NULL DEFAULT 0"
+        )
+    attempt_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(mission_attempts)").fetchall()
+    }
+    if "service_id" not in attempt_columns:
+        connection.execute(
+            "ALTER TABLE mission_attempts ADD COLUMN service_id TEXT NOT NULL DEFAULT ''"
+        )
+    if "service_revision" not in attempt_columns:
+        connection.execute(
+            "ALTER TABLE mission_attempts ADD COLUMN service_revision INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v0_to_v1,
     _migrate_v1_to_v2,
     _migrate_v2_to_v3,
+    _migrate_v3_to_v4,
 )
 
 
@@ -563,6 +606,8 @@ class MissionStore:
         device_id: str = "",
         project_id: str = "",
         resource: str = "",
+        service_id: str = "",
+        service_revision: int = 0,
     ) -> None:
         """Record that ``action_id`` would perform ``mission_id``'s proposal.
 
@@ -574,18 +619,21 @@ class MissionStore:
         """
         self.connection.execute(
             "INSERT INTO mission_actions (action_id, mission_id, proposal_digest, created_at, "
-            " action_type, parameters, actor_id, device_id, project_id, resource, state) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending') "
+            " action_type, parameters, actor_id, device_id, project_id, resource, state, "
+            " service_id, service_revision) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?) "
             "ON CONFLICT(action_id) DO UPDATE SET "
             " mission_id=excluded.mission_id, proposal_digest=excluded.proposal_digest, "
             " action_type=excluded.action_type, parameters=excluded.parameters, "
             " actor_id=excluded.actor_id, device_id=excluded.device_id, "
-            " project_id=excluded.project_id, resource=excluded.resource "
+            " project_id=excluded.project_id, resource=excluded.resource, "
+            " service_id=excluded.service_id, service_revision=excluded.service_revision "
             " WHERE mission_actions.state = 'pending'",
             (
                 action_id, mission_id, digest, now, action_type,
                 json.dumps(parameters or {}, sort_keys=True, default=str),
                 actor_id, device_id, project_id, resource,
+                service_id, int(service_revision or 0),
             ),
         )
         self.connection.commit()
@@ -604,7 +652,7 @@ class MissionStore:
         """Everything the parked action was bound to, for a dispatch-boundary check."""
         row = self.connection.execute(
             "SELECT mission_id, proposal_digest, action_type, parameters, actor_id, "
-            " device_id, project_id, resource, state, decided_at "
+            " device_id, project_id, resource, state, decided_at, service_id, service_revision "
             "FROM mission_actions WHERE action_id = ?",
             (action_id,),
         ).fetchone()
@@ -625,6 +673,8 @@ class MissionStore:
             "resource": str(row[7]),
             "state": str(row[8]),
             "decided_at": row[9],
+            "service_id": str(row[10] or ""),
+            "service_revision": int(row[11] or 0),
         }
 
     @guarded
@@ -733,8 +783,9 @@ class MissionStore:
         self.connection.execute(
             "INSERT INTO mission_attempts (attempt_id, mission_id, state, action_type, "
             " parameters, proposal_digest, execution_id, action_id, before_json, after_json, "
-            " detail, created_at, updated_at, fault, proposal_id, incident) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " detail, created_at, updated_at, fault, proposal_id, incident, "
+            " service_id, service_revision) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state, "
             " execution_id=excluded.execution_id, action_id=excluded.action_id, "
             " after_json=excluded.after_json, detail=excluded.detail, "
@@ -756,6 +807,8 @@ class MissionStore:
                 str(proposal.get("fault") or ""),
                 str(proposal.get("proposal_id") or ""),
                 str(proposal.get("incident") or ""),
+                str(proposal.get("service_id") or ""),
+                int(proposal.get("service_revision") or 0),
             ),
         )
         self.connection.commit()
@@ -841,7 +894,7 @@ class MissionStore:
         rows = self.connection.execute(
             "SELECT attempt_id, state, action_type, parameters, proposal_digest, execution_id, "
             " action_id, before_json, after_json, detail, created_at, updated_at, fault, "
-            " proposal_id, incident "
+            " proposal_id, incident, service_id, service_revision "
             "FROM mission_attempts WHERE mission_id = ? ORDER BY created_at DESC LIMIT ?",
             (mission_id, limit),
         ).fetchall()
@@ -858,6 +911,9 @@ class MissionStore:
                 "before": _loads(row[7]), "after": _loads(row[8]),
                 "detail": row[9], "created_at": row[10], "updated_at": row[11],
                 "fault": row[12] or "", "proposal_id": row[13] or "", "incident": row[14] or "",
+                # Which definition the repair was prepared against, so a reader — and
+                # a receipt — can say what the recovery actually repaired.
+                "service_id": row[15] or "", "service_revision": int(row[16] or 0),
             })
         return out
 

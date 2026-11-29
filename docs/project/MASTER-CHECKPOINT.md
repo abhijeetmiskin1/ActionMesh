@@ -235,12 +235,54 @@ One test was flaky rather than wrong in the product: `test_record_scoping.py` as
 the node id `"a1"` was absent from another actor's approvals, which failed whenever a
 random 12-hex action id happened to contain `a1`. It now compares action ids.
 
+## Service-definition revisions (2026-11-29)
+
+NI-05/NI-06. A managed service is a definition, not a row: what it runs, where, and how
+its health is judged. A repair approved against one definition must not run once the
+service has been redefined, so a definition now has an immutable version anyone can cite.
+
+| Piece | What it is |
+|---|---|
+| `managed_services.revision` / `revision_digest` | The current definition's version, and a SHA-256 over its consequential fields (schema v13) |
+| `managed_service_revisions` | Append-only history, one row per revision; triggers refuse UPDATE and DELETE |
+| `POST …/services/{id}/revision` | Authorised by the new `device.server.define` capability; validated by the *same* helper registration uses, so the two cannot drift; never launches anything; optional `expected_revision` for compare-and-swap |
+| `GET …/services/{id}/revisions` | The history a receipt or incident cites |
+| `mission_actions.service_id/service_revision` | Bound at park time (mission store v4) |
+| `mission_attempts.service_id/service_revision` | What the recovery actually repaired |
+
+The refusal is enforced where resumption happens — `_recovery_resume_refusal`, the one
+gate every repair passes — *before* `engine.resume` produces the effect. A binding with
+no recorded revision (written before revisions existed) cannot prove it is current, so a
+service that is gone refuses and a changed one refuses with both revisions named.
+
+### Acceptance: `scripts/acceptance/service_revision_live.py` — 23/23
+
+Register (rev 1) → start through the engine → met → stop (approved) → violated → repair
+parked **bound to revision 1** → definition changed to revision 2 (`device.server.define`)
+→ old approval **refused, naming `revision 1 → 2`** and launching nothing → second
+approval of the same action refused → fresh revision-B proposal offered → approved →
+recovers → both revisions recorded newest-first, revision 1 unchanged → real backend
+restart preserves the history and the service reports revision B.
+
+Negative control: disabling the revision comparison fails the integration test that
+asserts the stale approval is refused.
+
+Defects found by building it:
+
+- The revise route double-joined the working directory. A stored definition keeps it
+  already joined to the project root; treating that as request-relative resolved
+  `<root>/<root>`, which exists nowhere, and failed every definition change.
+- My first `_require_permission` looked for `grant.scopes`, a collection the grant type
+  does not have. It would have refused every change whatever the operator had granted.
+
+Unit/integration coverage: `tests/integration/test_service_revisions.py` (6 tests).
+
 ## Next executable requirement
 
-**Service-definition revisions and proposal invalidation** (NI-05/NI-06/MP-06). There is
-no supported service-update route — acceptance case E records that as a limitation
-rather than working around it — so "a repair approved for one definition that is then
-changed" cannot yet be demonstrated.
+**PID-reuse and signal-time identity acceptance** (NI-03/NI-04): a matching PID with a
+different native start instant must not authorise adoption, stop or a signal. The kernel
+identity check exists and is unit-tested; no acceptance exercises substitution of a
+reused identity end to end.
 
 The journal work earlier listed here is done: `actionmesh/voiceos/effect_journal.py`
 records intent and captures before dispatch, and the apply route calls it.

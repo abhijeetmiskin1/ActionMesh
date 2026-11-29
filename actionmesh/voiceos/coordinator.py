@@ -142,6 +142,7 @@ class Coordinator:
         resolve_target: Any = None,
         checks: Any = None,
         readiness_hold_s: float = 0.0,
+        describe_target: Any = None,
     ) -> None:
         self.store = store
         self.observer = observer
@@ -160,6 +161,10 @@ class Coordinator:
         #: The registry's schema validator, so a proposal is checked against the same
         #: schema the executor will enforce.
         self.checks = checks
+        #: Which registered service, and which revision of it, a repair would act on.
+        #: Supplied so a proposal can bind to an exact definition: an approval is a
+        #: decision about one operation on one definition, not a standing licence.
+        self.describe_target = describe_target
         #: How long a just-dispatched repair keeps the mission in a "still starting"
         #: hold. Without it, the next cycle observes a service that is still binding and
         #: reads it as a fresh violation — dispatching a second start over the first.
@@ -348,6 +353,7 @@ class Coordinator:
             resolve_target=self._resolve_target(),
             checks=getattr(self, "checks", None),
             incident=incident,
+            describe_target=getattr(self, "describe_target", None),
         )
         if proposal is None:
             self._escalate(

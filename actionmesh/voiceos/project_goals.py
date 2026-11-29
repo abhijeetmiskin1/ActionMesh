@@ -7,6 +7,7 @@ VoiceOS/ActionMesh orchestrator and linked here by execution id.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -45,7 +46,7 @@ class ProjectGoalStore:
                 "SELECT version FROM project_goal_schema WHERE singleton=1"
             ).fetchone()
             schema_version = int(version_row[0]) if version_row else 0
-            if schema_version > 12:
+            if schema_version > 13:
                 raise sqlite3.DatabaseError("project goal schema is newer than this ActionMesh build")
         if schema_version < 8 and self._database_preexisted:
             backup = Path(f"{self.path}.pre-v6-2-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.bak")
@@ -254,6 +255,47 @@ class ProjectGoalStore:
                 "ON project_resource_edges (source_key, stale);"
             )
             self.db.execute("UPDATE project_goal_schema SET version=12 WHERE singleton=1")
+            # A managed service is a definition, not just a row: what it runs, where, and
+            # how its health is judged. A repair approved against one definition must not
+            # run against another, so the definition needs a version anyone can cite and
+            # an immutable history nobody can rewrite. The revision is what an approval
+            # binds to; `service_id` stays the stable identity across revisions.
+            service_columns = {
+                str(row[1]) for row in self.db.execute("PRAGMA table_info(managed_services)").fetchall()
+            }
+            if "revision" not in service_columns:
+                self.db.execute(
+                    "ALTER TABLE managed_services ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"
+                )
+            if "revision_digest" not in service_columns:
+                self.db.execute(
+                    "ALTER TABLE managed_services ADD COLUMN revision_digest TEXT NOT NULL DEFAULT ''"
+                )
+            self.db.executescript(
+                "CREATE TABLE IF NOT EXISTS managed_service_revisions ("
+                "service_id TEXT NOT NULL REFERENCES managed_services(service_id), "
+                "revision INTEGER NOT NULL, definition_json TEXT NOT NULL, "
+                "digest TEXT NOT NULL, actor_id TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', "
+                "created_at TEXT NOT NULL, PRIMARY KEY(service_id,revision));"
+                "CREATE TRIGGER IF NOT EXISTS managed_service_revisions_no_update "
+                "BEFORE UPDATE ON managed_service_revisions "
+                "BEGIN SELECT RAISE(ABORT,'service revisions are immutable'); END;"
+                "CREATE TRIGGER IF NOT EXISTS managed_service_revisions_no_delete "
+                "BEFORE DELETE ON managed_service_revisions "
+                "BEGIN SELECT RAISE(ABORT,'service revisions are immutable'); END;"
+            )
+            self.db.execute("UPDATE project_goal_schema SET version=13 WHERE singleton=1")
+            # Backfill: a row that predates revisions is revision 1 under exactly the
+            # definition it already runs. There is no honest way to claim more, and
+            # leaving the digest empty would make a legacy approval unbindable.
+            for row in self.db.execute(
+                "SELECT * FROM managed_services WHERE revision_digest=''"
+            ).fetchall():
+                service = self._service(row)
+                self._save_service_revision(
+                    service, revision=service.get("revision") or 1, actor_id="migration",
+                    reason="recorded when service revisions were introduced",
+                )
 
     @staticmethod
     def _project(row: sqlite3.Row) -> dict[str, Any]:
@@ -691,6 +733,13 @@ class ProjectGoalStore:
                  working_directory, port, health_path, expected_status, timeout_ms, owner_id, now, now,
                  json.dumps(sorted(set(depends_on or [])))),
             )
+            # Registration is revision 1. Recording it now, inside the same transaction,
+            # is what makes the definition citable: a proposal can bind to it before
+            # anything has had a chance to change it.
+            self._save_service_revision(
+                self.get_service(service_id) or {"service_id": service_id},
+                revision=1, actor_id=owner_id, reason="registered",
+            )
         return self.get_service(service_id)  # type: ignore[return-value]
 
     def get_service(self, service_id: str) -> dict[str, Any] | None:
@@ -720,6 +769,115 @@ class ProjectGoalStore:
             (project_id,),
         ).fetchall()
         return [self._service(row) for row in rows]
+
+    # -- service definition revisions --------------------------------------
+    #: The fields a running process's identity and authority depend on. A change to any
+    #: of them is a new definition that an older approval must not authorise. Display
+    #: name, owner and timestamps are deliberately absent: renaming a service is not a
+    #: different process, and refusing around it would be noise.
+    SERVICE_CONSEQUENTIAL_FIELDS = (
+        "service_id", "project_id", "command", "arguments", "working_directory",
+        "port", "health_path", "expected_status", "timeout_ms", "depends_on",
+    )
+
+    @classmethod
+    def service_definition(cls, service: dict[str, Any]) -> dict[str, Any]:
+        """The canonical definition a revision digest is computed over."""
+        return {
+            field: service.get(field) for field in cls.SERVICE_CONSEQUENTIAL_FIELDS
+        }
+
+    @classmethod
+    def service_digest(cls, service: dict[str, Any]) -> str:
+        canonical = json.dumps(
+            cls.service_definition(service), sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _save_service_revision(
+        self, service: dict[str, Any], *, revision: int, actor_id: str, reason: str = "",
+    ) -> None:
+        """Record one definition immutably, and point the service row at it.
+
+        Written once per revision: the trigger above refuses an update, so a caller that
+        re-saves the same revision cannot quietly rewrite history.
+        """
+        definition = self.service_definition(service)
+        digest = self.service_digest(service)
+        self.db.execute(
+            "INSERT OR IGNORE INTO managed_service_revisions"
+            "(service_id,revision,definition_json,digest,actor_id,reason,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (service["service_id"], revision,
+             json.dumps(definition, sort_keys=True, separators=(",", ":"), default=str),
+             digest, actor_id, reason, _now()),
+        )
+        self.db.execute(
+            "UPDATE managed_services SET revision=?, revision_digest=?, updated_at=? "
+            "WHERE service_id=?",
+            (revision, digest, _now(), service["service_id"]),
+        )
+
+    def get_service_revision(self, service_id: str, revision: int) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM managed_service_revisions WHERE service_id=? AND revision=?",
+            (service_id, revision),
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "definition": json.loads(row["definition_json"])}
+
+    def list_service_revisions(self, service_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM managed_service_revisions WHERE service_id=? ORDER BY revision DESC",
+            (service_id,),
+        ).fetchall()
+        return [{**dict(row), "definition": json.loads(row["definition_json"])} for row in rows]
+
+    def revise_service(
+        self, service_id: str, changes: dict[str, Any], *, actor_id: str, reason: str = "",
+    ) -> dict[str, Any]:
+        """Replace the mutable part of a definition with ``changes``, as a new revision.
+
+        Only consequential fields may be supplied by a caller; the stable id and the
+        project are never taken from the body. A change that leaves the definition
+        identical is not a revision — it would churn an approval's binding for nothing.
+        """
+        current = self.get_service(service_id)
+        if current is None:
+            raise KeyError(service_id)
+        unknown = set(changes) - set(self.SERVICE_CONSEQUENTIAL_FIELDS)
+        if unknown:
+            raise ValueError(f"not a consequential service field: {sorted(unknown)}")
+        candidate = {**current, **changes}
+        if self.service_digest(candidate) == current.get("revision_digest"):
+            return current
+        revision = int(current.get("revision") or 1) + 1
+        with self.db:
+            # The row still holds the old definition at this point, so the change has to
+            # be written first — the revision record is built from what the service *is*
+            # after the update, not from what it was.
+            assignments, values = [], []
+            for field, value in changes.items():
+                if field == "arguments":
+                    assignments.append("arguments_json=?")
+                    values.append(json.dumps(value))
+                elif field == "depends_on":
+                    assignments.append("depends_on_json=?")
+                    values.append(json.dumps(sorted(set(value))))
+                else:
+                    assignments.append(f"{field}=?")
+                    values.append(value)
+            self.db.execute(
+                f"UPDATE managed_services SET {', '.join(assignments)} WHERE service_id=?",
+                (*values, service_id),
+            )
+            self._save_service_revision(
+                self.get_service(service_id) or candidate,
+                revision=revision, actor_id=actor_id, reason=reason,
+            )
+        return self.get_service(service_id)  # type: ignore[return-value]
 
     # -- resource graph -----------------------------------------------------
     def save_resource_edges(self, edges: list[dict[str, Any]]) -> int:

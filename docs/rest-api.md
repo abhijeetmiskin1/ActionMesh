@@ -76,6 +76,8 @@ simulated providers. Deployments and tests may inject an `ExecutionEngine`.
 | GET | `/api/v1/projects/{project_id}/services` | List registered managed services for the project |
 | POST | `/api/v1/projects/{project_id}/services` | Register a typed command, project-confined working directory, loopback port, and HTTP health path |
 | POST | `/api/v1/projects/{project_id}/services/{service_id}/actions` | Request start or stop for one registered service through the existing policy, approval, execution, and verification pipeline; stopping requires a live process identity owned by the current laptop agent |
+| POST | `/api/v1/projects/{project_id}/services/{service_id}/revision` | Replace a service definition as a new immutable revision, validated exactly as registration is and authorised by `device.server.define`; it never launches anything. A repair approved against an earlier revision is refused at dispatch rather than run against the new definition |
+| GET | `/api/v1/projects/{project_id}/services/{service_id}/revisions` | Read a service's definition history, newest first; each revision is immutable so a receipt or incident can cite the exact definition it acted on |
 | GET | `/api/v1/projects/{project_id}/status` | Inspect the selected directory through the laptop action pipeline; includes the authoritative execution id and verification state |
 | GET | `/api/v1/projects/{project_id}/tasks` | List the project's registered task definitions, revisions, and enabled state |
 | GET | `/api/v1/projects/{project_id}/tasks/{task_id}` | Inspect one project-scoped task and its current immutable revision snapshot |

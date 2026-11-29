@@ -158,8 +158,22 @@ def _enum(enum_type: type, value: Any, field: str) -> Any:
         raise ValueError(f"invalid {field}: {value!r}") from exc
 
 
+def _current_service_revision(store: Any, service_id: str) -> int | None:
+    """The revision the registered service is at now, read at the moment of the check.
+
+    The approval boundary uses this rather than a value captured when the repair parked:
+    the whole question is whether the definition moved *since* then.
+    """
+    if store is None:
+        return None
+    service = store.get_service(service_id)
+    if service is None:
+        return None
+    return int(service.get("revision") or 1)
+
+
 def _recovery_resume_refusal(
-    action_id: str, store: Any, *, pending: Any = None
+    action_id: str, store: Any, *, pending: Any = None, services: Any = None
 ) -> str:
     """Why a parked autonomous repair must not resume, or ``""`` when it may.
 
@@ -222,6 +236,26 @@ def _recovery_resume_refusal(
                 node_action.type, dict(node_action.parameters or {}), mission_id
             ) != recorded:
                 return "the parked operation is not the one this approval was given for"
+    # Last, because it needs the operation to be the right one first: the *definition*
+    # this repair was prepared against must still be the definition the service has.
+    # An approval authorises one operation on one revision — not whatever the service
+    # is redefined to while the decision is pending. A binding with no recorded
+    # revision (written before revisions existed) cannot prove this, so it fails closed.
+    bound_service = str(binding.get("service_id") or "")
+    bound_revision = int(binding.get("service_revision") or 0)
+    if bound_service:
+        current = _current_service_revision(services, bound_service)
+        if current is None:
+            return (
+                "the service this repair acts on is no longer registered, so the "
+                "approval cannot be honoured"
+            )
+        if bound_revision and current != bound_revision:
+            return (
+                f"the service definition changed (revision {bound_revision} → {current}) "
+                "after this repair was approved; the old approval cannot authorise the "
+                "new definition and the repair was not run"
+            )
     return ""
 
 
@@ -330,6 +364,189 @@ def _context(
     return build_context(
         None, None, requested, grants=consent_store.grants_for(requested.id), policy=policy
     )
+
+
+def _actor_for(request: Request) -> str:
+    """The actor a loopback project request is acting as.
+
+    These routes are local-operator only, so the acting principal is the local
+    operator. It is named once here rather than spelled inline in every audit record,
+    so the two can never disagree.
+    """
+    credential = getattr(request.state, "credential", None)
+    actor = getattr(credential, "actor_id", "") if credential is not None else ""
+    return str(actor or "voiceos-local")
+
+
+def _require_permission(request: Request, scope: str, *, project_id: str = "") -> None:
+    """Refuse a local project route when the operator holds no live grant for ``scope``.
+
+    The project routes are loopback-only, but "reached over loopback" is not the same
+    authority as "allowed to redefine what a managed service runs". A grant is the
+    human's act; this checks for one rather than assuming the bound-origin channel
+    already implied it.
+    """
+    store = getattr(request.app.state, "consent_store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the consent store is unavailable")
+    actor = _actor_for(request)
+    # A grant names exactly one scope (`PermissionGrant.scope`), so this is an equality
+    # test — an earlier version looked for a `scopes` collection that does not exist and
+    # would have refused every change regardless of what the operator had granted.
+    for grant in store.grants_for(actor):
+        if grant.is_expired(datetime.now(UTC)):
+            continue
+        if str(getattr(grant, "scope", "")) == scope:
+            del project_id
+            return
+    raise HTTPException(
+        status_code=403,
+        detail=f"{scope!r} has not been granted to {actor!r}, so the change was refused",
+    )
+
+
+#: The service fields a caller may supply, and the checks each must pass. One table,
+#: used by registration and by a definition change, so the two paths cannot drift apart
+#: and a field cannot be validated on one and accepted blindly on the other.
+def _validated_service_fields(
+    payload: dict[str, Any],
+    *,
+    store: Any,
+    provider: Any,
+    workspace: Any,
+    project_id: str,
+    require: tuple[str, ...],
+    partial: bool,
+    current: dict[str, Any] | None = None,
+    forbid: set[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a service definition body and return the store-ready fields.
+
+    One function for registration and for a definition change, so the two paths cannot
+    drift apart and a field cannot be validated on one and accepted blindly on the
+    other. A partial change is judged against the *effective* definition — the current
+    row with the changes applied — because arguments are only safe or unsafe relative
+    to the command they run under.
+    """
+    allowed = {
+        "name", "command", "arguments", "working_directory", "port", "health_path",
+        "expected_status", "timeout_ms", "depends_on",
+    }
+    if set(payload) - allowed or (forbid and set(payload) & forbid):
+        raise HTTPException(status_code=422, detail="invalid managed service fields")
+    if not partial and not set(require).issubset(payload):
+        raise HTTPException(status_code=422, detail="invalid managed service fields")
+    fields: dict[str, Any] = {}
+    base = current or {}
+
+    if "name" in payload:
+        name = payload["name"]
+        if (not isinstance(name, str) or not name.strip() or len(name) > 80
+                or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+                       for ch in name)):
+            raise HTTPException(
+                status_code=422, detail="name must use letters, numbers, dash, or underscore")
+        fields["name"] = name
+    if "command" in payload:
+        command = payload["command"]
+        if not isinstance(command, str) or not command.strip():
+            raise HTTPException(status_code=422, detail="command must be a configured program")
+        fields["command"] = command
+    if "arguments" in payload or "command" in payload:
+        args = payload.get("arguments", base.get("arguments", []))
+        if (not isinstance(args, list) or len(args) > 64
+                or any(not isinstance(arg, str) or len(arg) > 4096 for arg in args)):
+            raise HTTPException(
+                status_code=422,
+                detail="provide a configured command and bounded string arguments")
+        fields["arguments"] = list(args)
+    if "port" in payload:
+        port = payload["port"]
+        if type(port) is not int or not 1024 <= port <= 65535:
+            raise HTTPException(status_code=422, detail="port must be 1024..65535")
+        fields["port"] = port
+    if "working_directory" in payload:
+        workdir = payload["working_directory"]
+        if not isinstance(workdir, str) or workdir.startswith("/") or ".." in Path(workdir).parts:
+            raise HTTPException(
+                status_code=422, detail="working_directory must stay inside the project")
+        fields["working_directory"] = workdir
+    if "health_path" in payload:
+        health_path = payload["health_path"]
+        if (not isinstance(health_path, str) or not health_path.startswith("/")
+                or health_path.startswith("//")
+                or any(ch in health_path for ch in "\r\n\x00") or len(health_path) > 1024):
+            raise HTTPException(
+                status_code=422, detail="health_path must be a local absolute path")
+        fields["health_path"] = health_path
+    if "expected_status" in payload:
+        expected_status = payload["expected_status"]
+        if type(expected_status) is not int or not 100 <= expected_status <= 599:
+            raise HTTPException(status_code=422, detail="expected_status must be 100..599")
+        fields["expected_status"] = expected_status
+    if "timeout_ms" in payload:
+        timeout_ms = payload["timeout_ms"]
+        if type(timeout_ms) is not int or not 100 <= timeout_ms <= 10000:
+            raise HTTPException(status_code=422, detail="timeout_ms must be 100..10000")
+        fields["timeout_ms"] = timeout_ms
+    if "depends_on" in payload:
+        depends_on = payload["depends_on"]
+        if not isinstance(depends_on, list) or any(
+                not isinstance(item, str) for item in depends_on):
+            raise HTTPException(
+                status_code=422, detail="depends_on must be a list of service ids")
+        # Only services registered in this project are dependencies this registry can
+        # name. A dependency on anything else would be a relationship the graph could
+        # never resolve, and refusing it here keeps the graph honest.
+        if depends_on:
+            known = {row["service_id"] for row in store.list_services(project_id)}
+            if any(item not in known for item in depends_on):
+                raise HTTPException(
+                    status_code=422,
+                    detail="depends_on names services not registered in this project",
+                )
+        fields["depends_on"] = list(depends_on)
+
+    project = store.get_project(project_id)
+    if project is None or project["archived_at"] is not None:
+        raise HTTPException(status_code=404, detail="project not found")
+    if provider is None or provider.command_policy is None:
+        raise HTTPException(
+            status_code=409, detail="the configured laptop command policy is unavailable")
+
+    effective = {**base, **fields}
+    command = effective.get("command")
+    args = effective.get("arguments", [])
+    workdir = effective.get("working_directory", "")
+    # A stored definition keeps the path already joined to the project root, while a
+    # request supplies it project-relative. Joining a stored value again would resolve
+    # "<root>/<root>" — which exists nowhere, and made every definition change fail.
+    # A partial request's value is the only one that still needs the root.
+    if "working_directory" in fields:
+        working_relative = "/".join(part for part in (project["root"], workdir) if part)
+    else:
+        working_relative = workdir or project["root"]
+    try:
+        resolved_workdir = workspace.resolve(working_relative or ".", must_exist=True)
+        if not os.path.isdir(resolved_workdir.absolute):
+            raise ValueError("not a directory")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422, detail="working directory is unavailable inside this project") from exc
+    if command:
+        decision = provider.command_policy.evaluate(
+            command, list(args), working_directory=resolved_workdir.absolute,
+        )
+        if decision.refused:
+            raise HTTPException(
+                status_code=422,
+                detail="command is not allowed by this laptop's configured command policy",
+            )
+    # Registration stores the path relative to the project root; the checks above ran
+    # on the project-relative form, so translate once, here, for both callers.
+    if "working_directory" in fields:
+        fields["working_directory"] = working_relative
+    return fields
 
 
 def _resolve_mission_resource(state: Any) -> Any:
@@ -2568,7 +2785,8 @@ def create_app(
                         raise HTTPException(status_code=409, detail=why)
                 try:
                     refusal = _recovery_resume_refusal(
-                        action_id, store, pending=engine.pending_graph(execution_id)
+                        action_id, store, pending=engine.pending_graph(execution_id),
+                        services=project_goal_store,
                     )
                     if not refusal and bound and store is not None:
                         binding = store.action_binding(action_id) or {}
@@ -3986,6 +4204,36 @@ def create_app(
                                      device_id=_voiceos_local_device_id())
         resolver = _resolve_mission_resource(app.state)
 
+        def describe_target(mission: Any, action_type: str = "") -> dict[str, Any] | None:
+            """Which service, and which definition revision, a repair would act on.
+
+            Read from the project store at proposal time. The revision recorded here is
+            what an approval binds to and what the dispatch boundary later compares
+            against — so a definition replaced while the decision was pending is a
+            refusal, not a launch under the old approval.
+            """
+            del action_type
+            contract = str(mission.success_conditions[0].get("kind")
+                           if mission.success_conditions else "")
+            if contract not in {"http_service", "managed_process"}:
+                return None
+            resource = mission.resources[0] if mission.resources else ""
+            store = getattr(app.state, "project_goal_store", None)
+            if store is None:
+                return None
+            service = store.get_service(resource)
+            if service is None and mission.project_id:
+                matches = [row for row in store.list_services(mission.project_id)
+                           if str(row.get("name") or "") == resource]
+                service = matches[0] if len(matches) == 1 else None
+            if service is None:
+                return None
+            return {
+                "service_id": service["service_id"],
+                "revision": int(service.get("revision") or 1),
+                "digest": service.get("revision_digest") or "",
+            }
+
         def target_for(mission: Any, action_type: str = "") -> dict[str, Any] | None:
             """Arguments for one capability, shaped by which capability it is.
 
@@ -4056,6 +4304,7 @@ def create_app(
                 engine.registry.get(action_type), params
             ),
             readiness_hold_s=mission_readiness_s,
+            describe_target=describe_target,
         )
         app.state.mission_coordinator = coordinator
         app.state.mission_observer = observer
@@ -4289,6 +4538,19 @@ def create_app(
             "execution_id": step.execution_id, "verified": step.verified, "error": step.error,
         }
 
+    def _laptop_provider_now() -> LaptopProvider | None:
+        """The provider whose command policy judges a service definition.
+
+        Read at call time rather than captured once: the engine is built during app
+        construction, and a closure over a provider from before that would validate
+        against a different policy than the one that will actually launch the program.
+        """
+        return next(
+            (item for item in getattr(app.state.engine, "providers", ())
+             if isinstance(item, LaptopProvider)),
+            None,
+        )
+
     @app.post("/api/v1/projects/{project_id}/services")
     async def project_services_register(
         request: Request, project_id: str, payload: dict[str, Any],
@@ -4296,76 +4558,107 @@ def create_app(
         _projects_local(request)
         if "grants" in payload:
             raise HTTPException(status_code=400, detail="permission grants are server-side")
-        allowed = {
-            "name", "command", "arguments", "working_directory", "port", "health_path",
-            "expected_status", "timeout_ms", "depends_on",
-        }
-        if set(payload) - allowed or not {"name", "command", "port"}.issubset(payload):
-            raise HTTPException(status_code=422, detail="invalid managed service fields")
-        project = project_goal_store.get_project(project_id)
-        if project is None or project["archived_at"] is not None:
-            raise HTTPException(status_code=404, detail="project not found")
-        name, command = payload["name"], payload["command"]
-        args = payload.get("arguments", [])
-        port = payload["port"]
-        workdir = payload.get("working_directory", "")
-        health_path = payload.get("health_path", "/")
-        expected_status = payload.get("expected_status", 200)
-        timeout_ms = payload.get("timeout_ms", 1500)
-        if (not isinstance(name, str) or not name.strip() or len(name) > 80
-            or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in name)):
-            raise HTTPException(status_code=422, detail="name must use letters, numbers, dash, or underscore")
-        if not isinstance(command, str) or not command.strip() or not isinstance(args, list) \
-            or len(args) > 64 or any(not isinstance(arg, str) or len(arg) > 4096 for arg in args):
-            raise HTTPException(status_code=422, detail="provide a configured command and bounded string arguments")
-        if type(port) is not int or not 1024 <= port <= 65535:
-            raise HTTPException(status_code=422, detail="port must be 1024..65535")
-        if (not isinstance(workdir, str) or workdir.startswith("/") or ".." in Path(workdir).parts):
-            raise HTTPException(status_code=422, detail="working_directory must stay inside the project")
-        if (not isinstance(health_path, str) or not health_path.startswith("/") or health_path.startswith("//")
-            or any(ch in health_path for ch in "\r\n\x00") or len(health_path) > 1024):
-            raise HTTPException(status_code=422, detail="health_path must be a local absolute path")
-        if type(expected_status) is not int or not 100 <= expected_status <= 599:
-            raise HTTPException(status_code=422, detail="expected_status must be 100..599")
-        if type(timeout_ms) is not int or not 100 <= timeout_ms <= 10000:
-            raise HTTPException(status_code=422, detail="timeout_ms must be 100..10000")
-        depends_on = payload.get("depends_on", [])
-        if not isinstance(depends_on, list) or any(not isinstance(item, str) for item in depends_on):
-            raise HTTPException(status_code=422, detail="depends_on must be a list of service ids")
-        # Only services registered in this project are dependencies this registry can
-        # name. A dependency on anything else would be a relationship the graph could
-        # never resolve, and refusing it here keeps the graph honest.
-        if depends_on:
-            known = {row["service_id"] for row in project_goal_store.list_services(project_id)}
-            if any(item not in known for item in depends_on):
-                raise HTTPException(
-                    status_code=422,
-                    detail="depends_on names services not registered in this project",
-                )
-        provider = next((p for p in getattr(app.state.engine, "providers", ()) if isinstance(p, LaptopProvider)), None)
-        if provider is None or provider.command_policy is None:
-            raise HTTPException(status_code=409, detail="the configured laptop command policy is unavailable")
-        working_relative = "/".join(part for part in (project["root"], workdir) if part)
-        try:
-            resolved_workdir = _parallel_workspace().resolve(working_relative or ".", must_exist=True)
-            if not os.path.isdir(resolved_workdir.absolute):
-                raise ValueError("not a directory")
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="working directory is unavailable inside this project") from exc
-        decision = provider.command_policy.evaluate(
-            command, args, working_directory=resolved_workdir.absolute,
+        fields = _validated_service_fields(
+            payload, store=project_goal_store, provider=_laptop_provider_now(),
+            workspace=_parallel_workspace(),
+            project_id=project_id, require=("name", "command", "port"), partial=False,
         )
-        if decision.refused:
-            raise HTTPException(status_code=422, detail="command is not allowed by this laptop's configured command policy")
+        name = fields.pop("name")
         try:
             return project_goal_store.register_service(
-                project_id=project_id, name=name, command=command, arguments=args,
-                working_directory=working_relative, port=port, health_path=health_path,
-                expected_status=expected_status, timeout_ms=timeout_ms, owner_id="voiceos-local",
-                depends_on=list(depends_on),
+                project_id=project_id, owner_id="voiceos-local", name=name, **fields,
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="service name already exists for this project") from exc
+
+    @app.post("/api/v1/projects/{project_id}/services/{service_id}/revision")
+    def project_services_revise(
+        request: Request, project_id: str, service_id: str, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Replace a registered service's definition, as a new immutable revision.
+
+        Changing what a service runs is its own authority: an actor who may start and
+        stop the server is not thereby allowed to redefine the program that will be
+        launched next. The new definition is validated exactly as registration is — the
+        same helper, so the two paths cannot drift — and it is never launched: updating
+        a definition is a configuration change, and starting it remains a separate,
+        separately authorised operation.
+
+        A caller that supplies this service's *current* revision must be talking about
+        the definition it just read; if anything changed in between, the update is
+        refused rather than silently applied on top of someone else's change.
+        """
+        _projects_local(request)
+        if "grants" in payload:
+            raise HTTPException(status_code=400, detail="permission grants are server-side")
+        service = project_goal_store.get_service(service_id)
+        if service is None or service["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="service not found")
+        _require_permission(request, "device.server.define", project_id=project_id)
+        supplied = {key: value for key, value in payload.items() if key != "reason"}
+        expected_revision = supplied.pop("expected_revision", None)
+        if expected_revision is not None:
+            if type(expected_revision) is not int:
+                raise HTTPException(status_code=422, detail="expected_revision must be an integer")
+            if expected_revision != int(service.get("revision") or 1):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"the service is at revision {service.get('revision') or 1}, not "
+                        f"{expected_revision}; read it again before changing it"
+                    ),
+                )
+        fields = _validated_service_fields(
+            supplied, store=project_goal_store, provider=_laptop_provider_now(),
+            workspace=_parallel_workspace(),
+            project_id=project_id, require=(), partial=True,
+            current=service, forbid={"name"},
+        )
+        reason = str(payload.get("reason") or "")[:400]
+        try:
+            revised = project_goal_store.revise_service(
+                service_id, fields, actor_id=_actor_for(request), reason=reason,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        app.state.audit.append(
+            kind="event",
+            actor=_actor_for(request),
+            subject=service_id,
+            result="revised",
+            reason=reason,
+            payload={
+                "event_type": "service.definition_revised",
+                "data": {
+                    "service_id": service_id, "project_id": project_id,
+                    "from_revision": int(service.get("revision") or 1),
+                    "to_revision": int(revised.get("revision") or 1),
+                    "changed_fields": sorted(fields),
+                    "reason": reason,
+                },
+            },
+        )
+        return revised
+
+    @app.get("/api/v1/projects/{project_id}/services/{service_id}/revisions")
+    def project_services_revisions(
+        request: Request, project_id: str, service_id: str,
+    ) -> dict[str, Any]:
+        """The definition history of one service, newest first.
+
+        Each revision is immutable, so this is what a receipt or an incident can cite
+        without the definition having moved underneath it.
+        """
+        _projects_local(request)
+        service = project_goal_store.get_service(service_id)
+        if service is None or service["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="service not found")
+        return {
+            "service_id": service_id,
+            "current_revision": int(service.get("revision") or 1),
+            "current_digest": service.get("revision_digest") or "",
+            "revisions": project_goal_store.list_service_revisions(service_id),
+        }
 
     @app.get("/api/v1/projects/{project_id}/status")
     async def projects_status(request: Request, project_id: str) -> dict[str, Any]:

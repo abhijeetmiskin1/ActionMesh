@@ -235,7 +235,7 @@ def test_project_goal_schema_v4_preserves_existing_v2_records(tmp_path):
     raw.commit()
     raw.close()
     store = ProjectGoalStore(path)
-    assert store.db.execute("SELECT version FROM project_goal_schema WHERE singleton=1").fetchone()[0] == 12
+    assert store.db.execute("SELECT version FROM project_goal_schema WHERE singleton=1").fetchone()[0] == 13
     assert store.db.execute("SELECT value FROM prior_data").fetchone()[0] == "keep me"
     assert store.db.execute("SELECT COUNT(*) FROM managed_services").fetchone()[0] == 0
     assert list(tmp_path.glob("continuum.db.pre-v6-2-*.bak"))
@@ -265,7 +265,7 @@ def test_v3_service_rows_gain_bounded_timeout_without_data_loss(tmp_path):
     assert service is not None
     assert service["timeout_ms"] == 1500
     assert service["port"] == 9000
-    assert store.db.execute("SELECT version FROM project_goal_schema WHERE singleton=1").fetchone()[0] == 12
+    assert store.db.execute("SELECT version FROM project_goal_schema WHERE singleton=1").fetchone()[0] == 13
     assert list(tmp_path.glob("continuum.db.pre-v6-2-*.bak"))
     store.close()
 

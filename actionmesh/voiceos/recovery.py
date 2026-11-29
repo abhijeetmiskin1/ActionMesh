@@ -135,6 +135,13 @@ class Proposal:
     #: The incident this proposal answers, when one was recorded. A receipt cites it, so
     #: the repair is bound to the condition a person was actually told about.
     incident: str = ""
+    #: The registered service this repair acts on, and the exact definition revision
+    #: it was prepared against. An approval authorises one operation on one definition:
+    #: if the service is redefined while the decision is pending, resuming would launch
+    #: a program nobody reviewed, so the dispatch boundary compares these with what the
+    #: service actually is now and refuses a mismatch.
+    service_id: str = ""
+    service_revision: int = 0
     #: A unique key for *this dispatch*. The proposal digest identifies the operation and
     #: must stay stable so an approval binds to it, but it cannot identify the attempt:
     #: two repairs of one condition share a digest, and an executor that deduplicates on
@@ -159,6 +166,8 @@ class Proposal:
             "expected": self.expected,
             "requires_approval": self.requires_approval,
             "incident": self.incident,
+            "service_id": self.service_id,
+            "service_revision": self.service_revision,
             "digest": self.digest,
             "created_at": self.created_at,
         }
@@ -213,6 +222,7 @@ def propose(
     resolve_target: Any,
     checks: Any = None,
     incident: str = "",
+    describe_target: Any = None,
 ) -> Proposal | None:
     """Build a repair proposal for ``mission``, or ``None`` when none is supported.
 
@@ -237,6 +247,21 @@ def propose(
             # unavailable resource, or a schema mismatch. Try the next candidate
             # rather than dispatching something that cannot run.
             continue
+        # The revision this repair is prepared against, read from the same authority
+        # the arguments came from. Left empty when the caller cannot say — an empty
+        # revision fails the dispatch check rather than passing it silently.
+        service_id, service_revision = "", 0
+        if callable(describe_target):
+            try:
+                described = describe_target(mission, action_type) or {}
+            except Exception:
+                described = {}
+            if isinstance(described, dict):
+                service_id = str(described.get("service_id") or "")
+                try:
+                    service_revision = int(described.get("revision") or 0)
+                except (TypeError, ValueError):
+                    service_revision = 0
         return Proposal(
             proposal_id=f"prop_{uuid.uuid4().hex[:12]}",
             mission_id=mission.mission_id,
@@ -244,6 +269,8 @@ def propose(
             parameters=parameters,
             resource=mission.resources[0] if mission.resources else "",
             device_id=mission.device_id,
+            service_id=service_id,
+            service_revision=service_revision,
             reason=_describe(fault, parameters),
             fault=fault,
             evidence=evidence,
@@ -389,6 +416,8 @@ class RecoveryRunner:
                 parameters=dict(proposal.parameters), actor_id=mission.actor_id,
                 device_id=proposal.device_id or mission.device_id,
                 project_id=mission.project_id, resource=proposal.resource,
+                service_id=proposal.service_id,
+                service_revision=proposal.service_revision,
             )
         except TypeError:
             # A store too old to take the binding cannot enforce it either.

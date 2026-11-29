@@ -56,6 +56,14 @@ _SCOPES: dict[str, Permission] = {
     "device.server.control": Permission(
         "device.server.control", "Start or stop a development server", RiskLevel.HIGH
     ),
+    # Changing what a registered service runs is its own authority, not a side effect of
+    # start/stop. An actor allowed to stop a server is not thereby allowed to redefine
+    # the program that will be launched under that name next time.
+    "device.server.define": Permission(
+        "device.server.define",
+        "Change the definition of a registered managed service",
+        RiskLevel.HIGH,
+    ),
     "device.ide.open": Permission(
         "device.ide.open", "Open an IDE or editor on a project", RiskLevel.MEDIUM
     ),
