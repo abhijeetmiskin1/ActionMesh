@@ -64,7 +64,7 @@ acceptance in one app instance — see "Evidence state" below.
 
 | Area | State |
 |---|---|
-| Managed-service recovery, end to end | `VERIFIED_LIVE` (recorded above) |
+| Managed-service recovery, end to end | `VERIFIED_LIVE` — 31/31, `scripts/acceptance/managed_recovery_live.py`, one instance and one run's ids |
 | Restart in three placements (parked / after approval / after effect) | `VERIFIED_LIVE` — 43/43, `scripts/acceptance/restart_live.py` |
 | Cancellation and revocation | `VERIFIED_LIVE` — 23/23, `scripts/acceptance/cancel_revoke_live.py` |
 | MissionForge templates | `VERIFIED_INTEGRATION` (compiled through the real create route, real store) |
@@ -229,6 +229,40 @@ consent is always the authenticated actor's, read at dispatch.
 
 Read-only and planning routes do not dispatch. The audit confirmed no route builds its
 own rules, and `_context` refuses a payload policy outright.
+
+## Managed-service recovery — verified live (2026-11-29)
+
+One backend instance, one disposable service, one run's ids throughout. 31/31:
+
+| Step | Evidence |
+|---|---|
+| Service absent | confirmed before anything started |
+| Started through the capability after approval | `proc_0001`, agent-owned |
+| Identity and health | `state: running`, real HTTP 200 |
+| Mission | `met` |
+| Stopped through the capability (approved: HIGH risk) | port refused |
+| Mission | `violated` |
+| Repair proposal | real pending approval |
+| **Before approval** | service still down |
+| Approved | dispatched, `success` |
+| Registry ownership | **`proc_0002`**, running and healthy |
+| Mission | `met` |
+| Attempts | 2 dispatches, 2 attempts — one per dispatch |
+| Receipt | verifies, names the mission |
+| Monitoring | `active`/`met` |
+
+Two product defects were found by running it, not by reasoning:
+
+1. **Every repair replayed the first.** The adapter used the proposal digest as the
+   executor's idempotency key, and a digest is identical for every repair of one
+   condition — so a second start returned the first run's cached success in 2 ms,
+   dispatching nothing while the service stayed down. Each dispatch now keys on its own
+   attempt id.
+2. **A restart leaves the old process row behind**, so `device.server.status` reports two
+   servers with one label. The observer's flatten and the provider's health lookup both
+   took the first match — the dead one — and reported a live service as `UNKNOWN`. Both
+   prefer the running row now, and the provider probes health per row rather than
+   skipping it when a service id is supplied.
 
 ## Remaining (not started or partial)
 

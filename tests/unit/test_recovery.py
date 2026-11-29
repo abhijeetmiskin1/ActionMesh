@@ -398,7 +398,7 @@ class TestEachDispatchIsItsOwnOperation(unittest.TestCase):
         seen: list[str] = []
 
         class Continuum:
-            class orchestrator:  # noqa: N801 - mirrors the real shape
+            class orchestrator:
                 engine = None
 
             async def run_action(self, _probe, _action, _params, idempotency_key=""):
