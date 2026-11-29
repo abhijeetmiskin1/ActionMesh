@@ -5999,6 +5999,24 @@ def create_app(
             credentials=app.state.credentials,
             policy=app.state.standing_policy,
         )
+        # Write what each operation is about to do, and capture the content an undo would
+        # restore, *before* the dispatch. A crash after this leaves a question the
+        # reconciler can answer; a crash before it leaves nothing to reconcile, which is
+        # correct because nothing happened. The captured originals live in the store's own
+        # table with their own retention, so they are not lost with the process.
+        from actionmesh.voiceos.effect_journal import record_applied, record_prepared
+
+        # The operation journal lives on the mission store, which owns those tables:
+        # the project store keeps registrations, not execution evidence.
+        manifest_id = str(getattr(record, "preview_id", "") or "")
+        journal_store = getattr(app.state, "mission_store", None)
+        if journal_store is not None:
+            record_prepared(
+                journal_store, record, planned,
+                actor_id=str((payload.get("actor") or {}).get("id") or ""),
+                device_id=str(getattr(record, "device_id", "") or ""),
+                project_id=str(getattr(record, "project_id", "") or ""),
+            )
         result = await engine.execute(graph, context)
         record.apply_execution_id = result.execution_id
         body = result.to_dict()
@@ -6039,6 +6057,23 @@ def create_app(
             final_outcome = "PARTIAL"
         else:
             final_outcome = "FAILED"
+        # Record what each operation actually produced, once the run has settled. An
+        # operation whose result was never observed is settled as uncertain by the
+        # journal, never as applied — the effect may have landed and the record must not
+        # choose the convenient answer. A parked apply has no outcome yet, so its
+        # operations stay `dispatching`, which is exactly what reconciliation looks for.
+        if not pending:
+            outcomes = {}
+            for index, status in enumerate(operation_status):
+                node = nodes[index] if index < len(nodes) and isinstance(nodes[index], dict) else {}
+                raw = node.get("observed") if node else None
+                observed = raw if isinstance(raw, dict) else {}
+                outcomes[f"op_{index}"] = {
+                    "state": str(status.get("state") or ""),
+                    "sha256": str(observed.get("sha256") or ""),
+                }
+            if journal_store is not None:
+                record_applied(journal_store, manifest_id, outcomes=outcomes)
         project_goal_store.update_parallelworld_preview(
             preview_id,review_state="AWAITING_APPROVAL" if pending else result.state.value.upper(),
             execution_id=result.execution_id,operation_status=operation_status,

@@ -896,15 +896,20 @@ class MissionStore:
     @guarded
     def save_operation(self, entry: Any, *, scope: str = "", device_id: str = "",
                        expires_at: float | None = None, preview_id: str = "") -> None:
+        operation = getattr(entry, "operation", {}) or {}
+        # Keyed by the operation's own id when it has one, so two operations on the same
+        # path in one manifest do not overwrite each other's record. The path-keyed form
+        # is the fallback for a row written before operation ids existed.
+        key = str(operation.get("operation_id") or operation.get("path", ""))
         self.connection.execute(
             "INSERT INTO operation_journal (edge_id, manifest_id, preview_id, state, scope, "
             " device_id, compensable, expires_at, payload) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(edge_id) DO UPDATE SET state=excluded.state, payload=excluded.payload",
             (
-                f"{entry.manifest_id}:{entry.operation.get('path', '')}",
+                f"{entry.manifest_id}:{key}",
                 entry.manifest_id,
-                preview_id,
+                preview_id or str(operation.get("preview_id") or ""),
                 entry.state,
                 scope,
                 device_id,
@@ -914,6 +919,38 @@ class MissionStore:
             ),
         )
         self.connection.commit()
+
+    @guarded
+    def settle_operation(self, edge_id: str, *, state: str, after_digest: str,
+                         now: float) -> bool:
+        """Record what an operation actually produced, once it has been observed.
+
+        The payload is rewritten as well as the state column, because every reader of an
+        operation needs the after-digest and it lives in the payload. An operation whose
+        result was never observed is settled as ``uncertain`` by the caller — this method
+        records what it is told and never invents a digest.
+        """
+        row = self.connection.execute(
+            "SELECT payload FROM operation_journal WHERE edge_id = ?", (edge_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            payload = json.loads(row[0])
+        except ValueError:
+            payload = {}
+        operation = payload.get("operation") or {}
+        if after_digest:
+            operation["after_digest"] = after_digest
+        payload["operation"] = operation
+        payload["state"] = state
+        payload["settled_at"] = now
+        self.connection.execute(
+            "UPDATE operation_journal SET state = ?, payload = ? WHERE edge_id = ?",
+            (state, json.dumps(payload), edge_id),
+        )
+        self.connection.commit()
+        return True
 
     @guarded
     def operations_for(self, manifest_id: str) -> list[dict[str, Any]]:

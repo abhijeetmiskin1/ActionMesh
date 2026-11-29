@@ -150,11 +150,44 @@ def irreversible_applies(planned: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item for item in planned if not item["reversible"]]
 
 
+def pin_undo_preconditions(
+    graph: Any, *, after_digests: dict[str, str]
+) -> int:
+    """Give each undo node the digest it must find before restoring.
+
+    Two sources feed an undo's precondition, and the difference matters. During one run
+    the provider fills it from what *this* apply wrote, which is exact. After a restart
+    that map is gone, so the digest comes from the durable journal's observed after-state.
+    If neither knows it, the undo must not run at all: an unconditional restore would
+    overwrite whatever is there now.
+
+    Returns the number of undo nodes whose precondition is now stated. A node left without
+    one is removed from consideration by the caller, not guessed at.
+    """
+    pinned = 0
+    for node in graph.nodes:
+        action = node.action
+        if node.node_type.value != "compensation" or action is None:
+            continue
+        path = str((action.parameters or {}).get("path") or "")
+        digest = after_digests.get(path, "")
+        if not digest:
+            continue
+        parameters = dict(action.parameters or {})
+        parameters["expected_sha256"] = digest
+        node.action = action.model_copy(update={"parameters": parameters})
+        if node.compensation is not None:
+            node.compensation = node.action
+        pinned += 1
+    return pinned
+
+
 __all__ = [
     "APPLY_ACTION",
     "UnsupportedOperation",
     "build_compensating_graph",
     "compensatable_applies",
     "irreversible_applies",
+    "pin_undo_preconditions",
     "undo_for",
 ]
