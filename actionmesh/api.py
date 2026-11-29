@@ -447,7 +447,13 @@ async def _settle_resumed_missions(app: FastAPI) -> None:
         return
     from actionmesh.voiceos.reconciliation import reconcile_attempts
 
-    summary = await reconcile_attempts(store, observer=observer.observe, clock=time.time)
+    summary = await reconcile_attempts(
+        store, observer=observer.observe, clock=time.time,
+        # This runs immediately after an approved dispatch, so a managed service may
+        # still be binding. The configured start-up grace is what tells that apart from
+        # a repair that did not work.
+        readiness_grace_s=float(getattr(app.state, "mission_readiness_s", 0.0) or 0.0),
+    )
     app.state.mission_resumes_pending = []
     app.state.mission_resume_summary = summary
 
@@ -3984,6 +3990,9 @@ def create_app(
             return parameters
 
         mission_readiness_s = float(getattr(app_config, "mission_readiness_s", 0.0) or 0.0)
+        # Kept on the app so the settle path (which runs after an approved dispatch) can
+        # apply the same start-up grace the recovery runner uses.
+        app.state.mission_readiness_s = mission_readiness_s
         def dependency_check(mission: Any) -> dict[str, Any] | None:
             """A declared dependency of this mission's resource that is observed down.
 

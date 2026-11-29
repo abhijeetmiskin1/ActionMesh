@@ -164,7 +164,15 @@ class ContinuumExecutor:
             probe,
             proposal.action_type,
             dict(proposal.parameters),
-            idempotency_key=proposal.digest,
+            # The *attempt's* id, not the proposal's digest. A digest is a function of
+            # the action and its arguments, so every repair of one condition produces
+            # the same one — and the executor's ledger replays a completed key as a
+            # cached success. A second repair of the same broken service therefore
+            # "succeeded" in two milliseconds, returning the first run's result, without
+            # starting anything: the service stayed down and the mission recorded a
+            # repair that never happened. The digest still binds the proposal to its
+            # approval; it is simply not an identity for this dispatch.
+            idempotency_key=proposal.attempt_key or proposal.digest,
         )
         # An action parked for approval is reported as such, with the action id an
         # approval has to name. Without these the caller cannot tell "waiting for a

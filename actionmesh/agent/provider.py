@@ -1532,10 +1532,17 @@ class LaptopProvider(ActionProvider):
                 or params.get("expected_status") != service["expected_status"]):
                 raise ProviderError("health parameters must match the registered service", FailureKind.INVALID_INPUT)
             service_entry: dict[str, Any] | None = None
-            for candidate in entries:
-                if candidate.get("label") == service["name"]:
-                    service_entry = candidate
-                    break
+            # A restart leaves the previous row behind under the same label. The health
+            # reading belongs to the process that is actually running; taking the first
+            # match measured the dead one and reported the live service as unknown.
+            candidates = [item for item in entries if item.get("label") == service["name"]]
+            running_candidates = [
+                item for item in candidates if str(item.get("state") or "") == "running"
+            ]
+            if running_candidates:
+                service_entry = running_candidates[0]
+            elif candidates:
+                service_entry = candidates[0]
             if service_entry is None:
                 service_entry = {
                     "service_id": service["service_id"], "label": service["name"],

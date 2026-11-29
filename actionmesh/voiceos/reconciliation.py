@@ -137,12 +137,20 @@ async def reconcile_attempts(
     *,
     observer: Any,
     clock: Callable[[], float] = time.time,
+    readiness_grace_s: float = 0.0,
+    poll_s: float = 0.5,
 ) -> dict[str, int]:
     """Re-observe the resources behind attempts whose outcome a restart lost.
 
     Never re-dispatches. The re-observation decides: ``MET`` means the effect happened
     after all and the attempt is recorded recovered; ``VIOLATED`` means it did not and
     the attempt failed; anything else is left ``UNKNOWN`` rather than guessed at.
+
+    ``readiness_grace_s`` matters when this runs immediately after a dispatch rather
+    than after a restart: a managed service that was just started has not bound its
+    port yet, and a single look would record a perfectly good repair as unknown. The
+    wait is bounded and observes repeatedly, exactly as the recovery runner's own
+    verification does — a repair must not be judged by the first instant of startup.
     """
     summary = {"examined": 0, "recovered": 0, "failed": 0, "unknown": 0}
     attempts = [
@@ -163,6 +171,10 @@ async def reconcile_attempts(
             continue
         mission, due = loaded
         observed = await _observe(observer, mission)
+        if readiness_grace_s > 0 and observed.verdict is Verdict.VIOLATED:
+            observed = await _observe_until_ready(
+                observer, mission, clock=clock, grace_s=readiness_grace_s, poll_s=poll_s,
+            )
         state, detail = _outcome(observed)
         _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail,
                         after=observed.as_dict())
@@ -179,6 +191,30 @@ async def reconcile_attempts(
         except TransitionError:
             pass
     return summary
+
+
+async def _observe_until_ready(
+    observer: Any, mission: Any, *, clock: Callable[[], float], grace_s: float, poll_s: float,
+) -> Any:
+    """Look again until the resource answers or the start-up grace expires.
+
+    A service that was dispatched a moment ago is still binding its port. Without this,
+    the first look records a working repair as unknown, the mission escalates, and the
+    attempt is spent for nothing — which is exactly what a live acceptance caught.
+
+    The wait ends on anything that is not a violation: ``MET`` is the answer, and an
+    ``UNKNOWN`` means the observer itself could not look, which waiting will not change.
+    """
+    import asyncio
+
+    deadline = clock() + max(0.0, grace_s)
+    observed = await _observe(observer, mission)
+    for _ in range(10_000):
+        if observed.verdict is not Verdict.VIOLATED or clock() >= deadline:
+            break
+        await asyncio.sleep(max(0.05, poll_s))
+        observed = await _observe(observer, mission)
+    return observed
 
 
 async def _observe(observer: Any, mission: Mission) -> Any:

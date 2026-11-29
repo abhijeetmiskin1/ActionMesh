@@ -374,3 +374,59 @@ class TestASlowServiceIsWaitedFor(unittest.TestCase):
         attempt = asyncio.run(runner.attempt(self.mission, self.proposal()))
         self.assertIs(attempt.state, RecoveryState.FAILED,
                       "an unconfigured deployment keeps the immediate behaviour")
+
+
+class TestEachDispatchIsItsOwnOperation(unittest.TestCase):
+    """Found live: a second repair of one condition replayed the first as a success.
+
+    The executor deduplicates on the idempotency key, and the recovery adapter used the
+    *proposal digest* — a function of action and arguments, so identical for every repair
+    of the same condition. A second start therefore returned the first run's cached
+    success in two milliseconds, dispatching nothing: the service stayed down while the
+    mission recorded a repair that never happened.
+    """
+
+    def test_the_attempt_id_is_the_idempotency_key_not_the_digest(self) -> None:
+        import asyncio
+
+        from actionmesh.voiceos.recovery import Proposal
+
+        proposal = Proposal(
+            proposal_id="p1", mission_id="m1", action_type="device.server.start",
+            parameters={"name": "api"}, resource="svc-api", device_id="laptop-1",
+        )
+        seen: list[str] = []
+
+        class Continuum:
+            class orchestrator:  # noqa: N801 - mirrors the real shape
+                engine = None
+
+            async def run_action(self, _probe, _action, _params, idempotency_key=""):
+                seen.append(idempotency_key)
+                return type("Step", (), {
+                    "execution_id": "e1", "state": "success", "verified": True, "error": "",
+                })()
+
+        from actionmesh.voiceos.recovery_adapters import ContinuumExecutor
+
+        mission = type("M", (), {"device_id": "laptop-1"})()
+        # Two dispatches of the *same* proposal: one proposal, two attempts.
+        for attempt in ("rec_a", "rec_b"):
+            proposal.attempt_key = attempt
+            asyncio.run(ContinuumExecutor(continuum=Continuum())(mission, proposal))
+        self.assertEqual(seen, ["rec_a", "rec_b"])
+        self.assertEqual(len(set(seen)), 2, "two dispatches must not share a key")
+        self.assertNotEqual(proposal.digest, seen[0],
+                            "the digest identifies the operation, not the dispatch")
+
+    def test_a_proposal_without_an_attempt_key_falls_back_to_the_digest(self) -> None:
+        # A caller that never set one still gets a stable key rather than an empty string,
+        # which would make every unrelated action share one ledger entry.
+        from actionmesh.voiceos.recovery import Proposal
+
+        proposal = Proposal(
+            proposal_id="p1", mission_id="m1", action_type="device.server.start",
+            parameters={"name": "api"}, resource="svc-api",
+        )
+        self.assertEqual(proposal.attempt_key, "")
+        self.assertEqual(len(proposal.digest), 64)

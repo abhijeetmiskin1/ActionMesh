@@ -139,15 +139,23 @@ class RuntimeObserver:
         if not isinstance(rows, list):
             return observed
         wanted = str(parameters.get("name") or "").lower()
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if wanted and str(row.get("label") or "").lower() != wanted:
-                continue
-            return {**observed, **row}
-        # The named resource is not in the report at all. That is a real answer about
-        # its absence for a managed process, and the caller decides what it means.
-        return {**observed, "absent": True}
+        matching = [
+            row for row in rows
+            if isinstance(row, dict)
+            and (not wanted or str(row.get("label") or "").lower() == wanted)
+        ]
+        if not matching:
+            # The named resource is not in the report at all. That is a real answer about
+            # its absence for a managed process, and the caller decides what it means.
+            return {**observed, "absent": True}
+        # A restart leaves the previous row behind: the same label can appear twice, one
+        # stopped and one running. Taking the first match read the dead process, saw no
+        # health, and reported UNKNOWN for a service that was answering — which escalated
+        # the mission and spent the repair. The live row is this resource; a stopped
+        # sibling is its history.
+        running = [row for row in matching if str(row.get("state") or "") == "running"]
+        chosen = running[0] if running else matching[0]
+        return {**observed, **chosen}
 
     async def _run(self, action_type: str, parameters: dict[str, Any]) -> Any:
         """Execute one observation through the existing runner, or ``None``."""

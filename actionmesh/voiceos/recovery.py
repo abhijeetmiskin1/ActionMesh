@@ -135,6 +135,11 @@ class Proposal:
     #: The incident this proposal answers, when one was recorded. A receipt cites it, so
     #: the repair is bound to the condition a person was actually told about.
     incident: str = ""
+    #: A unique key for *this dispatch*. The proposal digest identifies the operation and
+    #: must stay stable so an approval binds to it, but it cannot identify the attempt:
+    #: two repairs of one condition share a digest, and an executor that deduplicates on
+    #: it replays the first as a cached success. Set by the runner at dispatch time.
+    attempt_key: str = ""
 
     @property
     def digest(self) -> str:
@@ -455,6 +460,10 @@ class RecoveryRunner:
         record.state = RecoveryState.DISPATCHING
         record.updated_at = self.clock()
         self._persist(record)
+        # Each dispatch gets its own idempotency key, so a second repair of the same
+        # condition is a new operation rather than a replay of the first. The proposal
+        # digest stays what an approval is bound to.
+        proposal.attempt_key = record.attempt_id
         result = None
         try:
             result = await self.execute(mission, proposal)
