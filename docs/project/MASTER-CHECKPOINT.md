@@ -201,6 +201,25 @@ effect, newer change, revoked authority or expired capture — each with its own
 and survives a restart because nothing reads memory. A negative control that skips the
 capture write fails four tests, including restart eligibility.
 
+## Route-authority matrix (bounded audit, 2026-11-29)
+
+Every path that reaches a side effect, and where its authority comes from. "Standing"
+means `app.state.standing_policy`, loaded from `ACTIONMESH_POLICY_FILE` at construction;
+consent is always the authenticated actor's, read at dispatch.
+
+| Entry point | Policy source | Consent | Approval | Notes |
+|---|---|---|---|---|
+| `POST /execute` (api.py:2269) | standing, explicit | actor/credential | HIGH/CRITICAL → ASK | request body cannot carry one |
+| `POST /parallelworld/previews` (5880) | standing, explicit | actor | — | no longer self-authorized |
+| `POST /parallelworld/previews/{id}/apply` (6053) | standing, explicit | actor | per capability | undos use the same policy |
+| `POST /voiceos/sessions/{id}/run` → `orchestrator.advance` (3793) | standing, explicit | actor/credential | per step | `run_policy` removed |
+| Continuum `run_action` (11 sites) | standing via the injected lambda | `voiceos-local` | per capability | one gateway, not a second engine |
+| `POST /approvals` → `engine.resume` (2577) | current standing on restore | current grants | the approval itself | one-shot claim; refused stays closed |
+| Recovery (`RecoveryRunner`) | `PolicyAuthorizer` → engine evaluate | current grants via `grants_now()` | proposal `requires_approval` | cannot exceed an ordinary action |
+
+Read-only and planning routes do not dispatch. The audit confirmed no route builds its
+own rules, and `_context` refuses a payload policy outright.
+
 ## Remaining (not started or partial)
 
 CausalXRay runtime wiring, ResourceGraph population, dependency-aware recovery,
