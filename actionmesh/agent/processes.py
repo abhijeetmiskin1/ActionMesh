@@ -58,6 +58,9 @@ RUNNING = "running"
 EXITED = "exited"
 STOPPED = "stopped"
 TERMINATED = "terminated"
+#: A ledger row for an action that looked at the world and dispatched nothing. It has
+#: no child to own, so it must never be read as one still running.
+OBSERVED = "observed"
 
 
 class ProcessObservation:
@@ -675,6 +678,11 @@ class ProcessRegistry:
     def reap(self) -> int:
         """Pull in exit codes for children that have finished. Returns how many.
 
+        A child adopted after a restart has no local transport — the process that
+        started it is gone — so its liveness is the kernel's answer for its recorded
+        start instant. Missing that case marked every adopted child exited on the first
+        reap and reported a live service as gone.
+
         Also closes the transport. asyncio keeps a watch and a pipe fd open until
         `close()` is called, so a laptop that runs a hundred short commands without
         reaping would accumulate a hundred dead file descriptors -- an fd leak earned
@@ -712,6 +720,15 @@ class ProcessRegistry:
             _close(process)
             self._tell(record)
             changed += 1
+        for process_id, record in list(self._records.items()):
+            # Adopted children only: no local handle, but a start instant to check.
+            if record.state != RUNNING or process_id in self._live:
+                continue
+            if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
+                record.state = EXITED
+                record.ended_at = datetime.now(UTC)
+                self._tell(record)
+                changed += 1
         return changed
 
     async def stop(self, process_id: str, *, grace_s: float = 3.0) -> ProcessRecord:
@@ -748,6 +765,18 @@ class ProcessRegistry:
             else:
                 record.exit_code = process.returncode
             _close(process)
+        else:
+            # Adopted after a restart: no transport, but the kernel still knows the
+            # group. Signalling by pid+identity is the same check that admitted it, and
+            # recording STOPPED without signalling left the service running while the
+            # agent reported it stopped — a live port behind a record that said gone.
+            if not stop_group(record, grace_s=grace_s) and observe_process(
+                record.pid, record.identity
+            ) == ProcessObservation.RUNNING:
+                raise ProcessError(
+                    f"the signal was sent to {process_id} but it is still running; "
+                    "the stop is unconfirmed"
+                )
         record.state = STOPPED
         record.ended_at = datetime.now(UTC)
         self._tell(record)
@@ -840,6 +869,7 @@ __all__ = [
     "EXITED",
     "MAX_CHILDREN",
     "MAX_LOG_BYTES",
+    "OBSERVED",
     "RUNNING",
     "STOPPED",
     "TERMINATED",

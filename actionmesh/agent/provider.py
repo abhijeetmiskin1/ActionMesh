@@ -60,6 +60,7 @@ from actionmesh.agent.processes import (
     CONTINUUM_NAME,
     CONTINUUM_PORT,
     EXITED,
+    OBSERVED,
     RUNNING,
     STOPPED,
     MissingServerName,
@@ -1544,6 +1545,10 @@ class LaptopProvider(ActionProvider):
             elif candidates:
                 service_entry = candidates[0]
             if service_entry is None:
+                # No record of this service at all: the listener on its port is not
+                # this agent's, but neither is it provably dead. "unknown" keeps the
+                # ownership answer honest — `process_running` stays unset while the
+                # endpoint's health is reported on its own axis.
                 service_entry = {
                     "service_id": service["service_id"], "label": service["name"],
                     "kind": "server", "state": "unknown", "process_state": "unknown",
@@ -2246,21 +2251,31 @@ class LaptopProvider(ActionProvider):
             return
         row = self.ledger.get_dispatch(action_id) or {}
         moment = datetime.now(UTC).isoformat()
+        dispatched = bool(
+            row.get("process_id") or row.get("pid")
+            or changes.get("process_id") or changes.get("pid")
+        )
         merged = {
             "action_id": action_id,
             "execution_id": row.get("execution_id") or current_execution_id() or "",
             "process_id": row.get("process_id", ""),
             "kind": row.get("kind", ""),
+            "label": row.get("label", ""),
             "pid": row.get("pid", 0),
             "pgid": row.get("pgid", 0),
             "identity": row.get("identity", ""),
-            "state": row.get("state", RUNNING),
+            # An action that dispatched nothing is recorded as observed, not as a
+            # process the restart reconciliation should go looking for. Only the
+            # registry's own journal can turn a row into a live child.
+            "state": row.get("state") or (RUNNING if dispatched else OBSERVED),
             "exit_code": row.get("exit_code"),
             "observation": row.get("observation", ""),
             "started_at": row.get("started_at") or moment,
             "ended_at": row.get("ended_at", ""),
         }
         merged.update({key: value for key, value in changes.items() if value is not None})
+        if merged.get("process_id"):
+            merged["kind"] = merged.get("kind") or "process"
         self.ledger.save_dispatch(merged)
 
     def _journal_child(self, record: ProcessRecord) -> None:
@@ -2272,6 +2287,7 @@ class LaptopProvider(ActionProvider):
             execution_id=record.execution_id,
             process_id=record.process_id,
             kind=record.kind,
+            label=record.label,
             pid=record.pid or 0,
             pgid=record.pgid or record.pid or 0,
             identity=record.identity or "",

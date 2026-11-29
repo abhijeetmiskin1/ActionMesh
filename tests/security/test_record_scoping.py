@@ -10,6 +10,7 @@ it is the entire guarantee.
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 
@@ -263,7 +264,18 @@ class TestApprovalAndAuditScoping(_TwoDevices):
         ).json()
         self.assertEqual(parked["state"], "waiting_permission")
         body = self.remote.get("/approvals", headers=self.bearer(self.token_b)).text
-        self.assertNotIn("a1", body)
+        # The parked action id, not the node id. A bare "a1" matched a hex character
+        # pair inside an unrelated actor's random action id (`act_a1b95f825bf3`), so
+        # this assertion failed for reasons that had nothing to do with scoping.
+        parked_ids = [
+            action["action_id"]
+            for entry in json.loads(body)
+            for action in entry.get("actions", [])
+        ]
+        self.assertTrue(parked_ids, "the fixture parks at least one approval")
+        for candidate in parked_ids:
+            self.assertNotEqual(candidate, parked["nodes"]["a1"]["action_id"],
+                                "another actor's approval must not appear")
         self.assertNotIn("secret draft to carol", body)
         # The setup's own run parked one approval for alice; asking again above parked a
         # second. Both are equally invisible to bob, which is the property under test.

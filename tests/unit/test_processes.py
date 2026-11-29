@@ -568,5 +568,59 @@ class TestLogBounding(unittest.TestCase):
         self.assertIsNone(self.registry.read_log(record.process_id, max_bytes=64))
 
 
+class TestAnAdoptedChildIsManagedLikeAnyOther(_Spawn):
+    """A child a *previous* process started has no local transport.
+
+    Found live: reconciliation adopted the surviving server correctly and then the
+    first reap marked it exited — the reaper only knew how to read children it holds a
+    handle for — and a stop recorded STOPPED without ever signalling the group. Both
+    leave a live service behind a record that says it is gone.
+    """
+
+    def _survivor(self) -> subprocess.Popen[bytes]:
+        process = subprocess.Popen(
+            ["python3", self.sleeper()], start_new_session=True,
+        )
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def _adopted(self, *, name: str = "api") -> subprocess.Popen[bytes]:
+        from actionmesh.agent.processes import ProcessRecord, process_identity
+
+        survivor = self._survivor()
+        record = ProcessRecord(
+            process_id="proc_recovered", kind="server", label=name,
+            command="python3", pid=survivor.pid, identity=process_identity(survivor.pid),
+            pgid=survivor.pid,
+        )
+        self.assertTrue(self.registry.adopt_reconciled(record))
+        return survivor
+
+    def test_reaping_keeps_a_surviving_adopted_child_running(self) -> None:
+        self._adopted()
+        self.registry.reap()
+        self.assertEqual(self.registry.find_server("api").state, RUNNING)
+        self.assertEqual(self.registry.running(), 1)
+
+    def test_reaping_notices_an_adopted_child_that_died(self) -> None:
+        survivor = self._adopted()
+        survivor.kill()
+        survivor.wait(timeout=10)
+        self.registry.reap()
+        self.assertEqual(self.registry.find_server("api").state, EXITED)
+
+    def test_stopping_an_adopted_child_actually_signals_it(self) -> None:
+        survivor = self._adopted()
+        stopped = self.stop("proc_recovered")
+        self.assertEqual(stopped.state, STOPPED)
+        # The record saying STOPPED is the claim; the kernel is the evidence.
+        try:
+            survivor.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the record says stopped but the process is still running")
+        self.assertIsNotNone(survivor.returncode)
+
+
+
 if __name__ == "__main__":
     unittest.main()

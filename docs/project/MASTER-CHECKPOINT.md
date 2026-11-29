@@ -74,6 +74,8 @@ acceptance in one app instance — see "Evidence state" below.
 | Native Mission Control | `VERIFIED_UNIT` renderer + `VERIFIED_LIVE` endpoints — 17/17, `scripts/acceptance/mission_control_live.py`; the window itself has not been opened |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
+| Managed-process adoption across a backend restart | `VERIFIED_LIVE` — 20/20, `scripts/acceptance/managed_process_restart_live.py`, two uvicorn processes |
+| Durable attempt identity, two repair cycles, interrupted attempt across restart | `VERIFIED_LIVE` — 31/31, `scripts/acceptance/durable_attempt_identity_live.py` |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
 | Start-up grace | `VERIFIED_UNIT` (simulated clock) plus the live slow-start scenario |
 
@@ -139,13 +141,109 @@ inline — it does not take a service id.
   flakes under full-suite load (passes in isolation and on a clean re-run); the cap is
   enforced, but the assertion about a freed slot is timing-sensitive.
 
+## Managed-process reconciliation across a real backend restart (2026-11-29)
+
+`scripts/acceptance/managed_process_restart_live.py` — **20/20**, two real uvicorn
+processes against one profile, `SIGKILL` between them, one disposable service.
+
+| Case | What was proved |
+|---|---|
+| A | Started through the capability, the registry owns `proc_0001`, the port answers |
+| B (surviving child) | Backend `SIGKILL`ed, child alive, **the new backend re-adopts it** under the same `proc_0001`, and it survives the first reap |
+| C (stopped during downtime) | Stopped and approved, killed, restarted: not running, nothing on the port |
+| D (unrelated listener) | A stranger on the service's port is reported `observed` but **not owned**; a `managed_process` mission over it reaches **`violated`**, not `met` |
+| E (definition change) | No `PUT .../services/{id}` route — recorded as a limitation, not worked around |
+
+### Four defects found by running it, not by reasoning
+
+1. **The ledger never stored a label.** `agent_dispatch` had the pid and the start
+   instant but not the name the child was started under, so `reconcile_managed_processes`
+   built an empty label, refused every adoption, and a surviving managed service was
+   reported absent. Schema v5 adds `label` (additive migration; v4 rows read empty).
+2. **The reaper only knew children it held a handle for.** An adopted child has no local
+   transport, so the first `reap()` marked it exited and a live service read as gone.
+   The reaper now also checks every running record without a handle against its
+   kernel start instant.
+3. **Stopping an adopted child recorded `STOPPED` without signalling it.** With no local
+   handle the group was never signalled, so the service kept the port behind a record
+   that said stopped. It now uses `stop_group` — the same pid+identity check that
+   admitted it — and refuses rather than claiming an unconfirmed stop.
+4. **Observation rows were written as `running` dispatches.** A `device.server.status`
+   row joined `running_dispatches` with pid 0, and restart reconciliation re-read the
+   kernel for a process that never existed. Non-dispatching rows are now `observed`.
+
+Negative controls (each reverted fix fails its test): removing the label write fails the
+ledger test; neutering the adopted-child reap fails the "died" test; removing the
+`stop_group` branch hangs the stop test on a child that is still running.
+
+Re-verified after the change, no regressions: managed recovery **31/31**, restart
+**43/43**, cancellation **23/23**; suite 2533 passed; desktop 244; ruff and mypy clean.
+
+Also observed: `restart_live.py` left three children running after it finished. They were
+killed by working directory (`am-rs-live-*`), never by port or name. Worth a cleanup
+pass in that script.
+
+## Durable execution identity across two cycles (2026-11-29)
+
+`scripts/acceptance/durable_attempt_identity_live.py` — **31/31**. One mission, two
+genuine stop→repair cycles, then a real backend `SIGKILL` with a repair parked.
+
+| Case | What was proved |
+|---|---|
+| cycle 0 | The initial start is one attempt with its own dispatch identity |
+| cycle 1 | Stop (approved) → `violated` → real pending approval → service still down before it → approved → `met`; a **new** attempt id and a dispatch id seen nowhere before; one attempt per dispatch |
+| cycle 2 | The same again: `proc_0003`, a third distinct attempt, a third distinct dispatch |
+| identity | Exactly one managed process is running afterwards, and this deployment owns it |
+| DE-04 | Parked repair, backend killed, restarted: the attempt keeps its id, no replacement is invented, the approval is still answerable, and the recovery uses the attempt that survived |
+
+### Five defects found by building and running it
+
+1. **A `managed_process` mission could never repair anything.** The resolver supplied
+   the start's command arguments only inside the `http_service` branch, so a
+   `managed_process` start resolved to `{"name": …}` alone, failed the schema, produced
+   no proposal, and the mission escalated "no registered capability". Every earlier
+   acceptance used `http_service`, so nothing exercised it.
+2. **A plain status row was never read.** `_verdict` read `process_state`, but
+   `device.server.status` reports a managed server's lifecycle as `state`; only the
+   registered-service view carries `process_state`. Every `managed_process` observation
+   was therefore `UNKNOWN` — a live, owned, running server judged "not holding". The
+   observer test file supplied `process_state` in every case, which is why it passed.
+3. **The readiness grace never applied.** Two independent causes: the coordinator granted
+   it on the runner's *returned* state, which is `RECOVERED`/`FAILED`, never
+   `dispatched`/`verifying`; and `readiness_remaining` subtracted wall-clock time while
+   the deadline was written with the injected clock. Both fixed; a test fails if either
+   is reverted.
+4. **`UNKNOWN` ended the start-up wait immediately.** Both the runner's `_verify` and
+   reconciliation's `_observe_until_ready` retried only on `VIOLATED` — but a managed
+   process started a moment ago reports "not established yet" as `UNKNOWN`. The
+   coordinator's cycle got the grace and the approval path did not.
+5. **A live settlement was reported as a backend crash** (DR-06). One function settles
+   both post-crash attempts and approved dispatches, and labelled every one "a repair was
+   in flight when the process stopped". It now takes an explicit `origin`.
+
+Also fixed: `restart_live.py` left three children running after a pass. Its cleanup
+matched an absolute script path against `ps` output that shows a relative one; it now
+gates on the process's working directory. Verified: 43/43 and no orphans. Separately, a
+stale `continuum-demo` server from an earlier acceptance had been holding the reserved
+port 18743 since 2026-11-28 and made unrelated managed-process missions report UNKNOWN —
+found by inspecting process working directories, never by port or name alone.
+
+Regression after all of this: managed recovery 31/31, restart 43/43, adoption 20/20,
+cancellation 23/23, mission control 17/17; suite 2542 passed; ruff and mypy clean.
+
+One test was flaky rather than wrong in the product: `test_record_scoping.py` asserted
+the node id `"a1"` was absent from another actor's approvals, which failed whenever a
+random 12-hex action id happened to contain `a1`. It now compares action ids.
+
 ## Next executable requirement
 
-**Compensation authority review, continued.** Three holes are closed (see below); what
-remains is B-04: the per-run effect scope that lets an undo precondition on what the
-apply wrote is in memory, so a restart between an interrupted apply and its rollback
-loses it. The `operation_journal` and `operation_captures` tables exist and
-`uncertain_operations()` reads them, but the apply path does not write to them.
+**Service-definition revisions and proposal invalidation** (NI-05/NI-06/MP-06). There is
+no supported service-update route — acceptance case E records that as a limitation
+rather than working around it — so "a repair approved for one definition that is then
+changed" cannot yet be demonstrated.
+
+The journal work earlier listed here is done: `actionmesh/voiceos/effect_journal.py`
+records intent and captures before dispatch, and the apply route calls it.
 
 ## Security review — findings and repairs (2026-11-29)
 

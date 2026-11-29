@@ -363,22 +363,29 @@ def _resolve_mission_resource(state: Any) -> Any:
                 service = matches[0] if len(matches) == 1 else None
             if service is None:
                 return None, None
+            if action_type.endswith(("start", "restart")):
+                # A start needs the command it was registered with, not the health
+                # parameters a status check takes. Proposing a start with the status
+                # arguments produced a repair that was dispatched and could not
+                # possibly run.
+                #
+                # This is shared by both contracts on purpose. It used to live inside
+                # the `http_service` branch only, so a `managed_process` mission — which
+                # observes the same managed server — resolved a start to `{"name": ...}`
+                # alone. That fails the schema, no proposal is built, and the mission
+                # escalates "no registered capability can repair this" even though one
+                # is registered. Measured as UNKNOWN ownership before, also wrong.
+                return (
+                    {
+                        "name": service["name"],
+                        "command": service["command"],
+                        "arguments": list(service.get("arguments") or []),
+                        "working_directory": service["working_directory"],
+                        "port": service["port"],
+                    },
+                    service.get("expected_status"),
+                )
             if contract == "http_service":
-                if action_type.endswith(("start", "restart")):
-                    # A start needs the command it was registered with, not the health
-                    # parameters a status check takes. Proposing a start with the
-                    # status arguments produced a repair that was dispatched and could
-                    # not possibly run.
-                    return (
-                        {
-                            "name": service["name"],
-                            "command": service["command"],
-                            "arguments": list(service.get("arguments") or []),
-                            "working_directory": service["working_directory"],
-                            "port": service["port"],
-                        },
-                        service.get("expected_status"),
-                    )
                 return (
                     {
                         "name": service["name"],
@@ -453,6 +460,9 @@ async def _settle_resumed_missions(app: FastAPI) -> None:
         # still be binding. The configured start-up grace is what tells that apart from
         # a repair that did not work.
         readiness_grace_s=float(getattr(app.state, "mission_readiness_s", 0.0) or 0.0),
+        # This is a live settlement, not a restart: without this the recorded reason
+        # told a reader a backend process had stopped, which never happened.
+        origin="approval",
     )
     app.state.mission_resumes_pending = []
     app.state.mission_resume_summary = summary

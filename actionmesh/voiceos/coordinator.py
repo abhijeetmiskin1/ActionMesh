@@ -336,7 +336,7 @@ class Coordinator:
         reason. It does not retry: the next cycle observes again, and a further repair
         waits for the mission's own policy and budget.
         """
-        from actionmesh.voiceos.recovery import propose
+        from actionmesh.voiceos.recovery import RecoveryState, propose
 
         fault = str(getattr(self, "last_fault", "") or "")
         incident = str(getattr(self, "last_incident", "") or "")
@@ -362,7 +362,14 @@ class Coordinator:
         # A repair that was actually dispatched gets a start-up grace. Until it expires
         # the next cycles treat "not healthy yet" as in-progress rather than as a new
         # violation, so a slow-binding service is not started twice.
-        if attempt.state.value in {"dispatched", "verifying", "recovered"}:
+        #
+        # The state is the one the runner *returns*: a synchronous `attempt_now` has
+        # already run the after-observation, so a successful dispatch reads RECOVERED —
+        # and a slow start reads FAILED. Watching for "dispatched"/"verifying" (states
+        # only a crash leaves behind) meant the grace was never granted, and
+        # ACTIONMESH_MISSION_READINESS_S did nothing on this path.
+        if attempt.state in {RecoveryState.DISPATCHED, RecoveryState.VERIFYING,
+                             RecoveryState.RECOVERED, RecoveryState.FAILED}:
             self._start_readiness_grace(mission)
         if attempt.state.value == "interrupted":
             # The dispatch may have happened. Leaving the mission active would let the
@@ -442,7 +449,14 @@ class Coordinator:
         getter = getattr(self.store, "readiness_remaining", None)
         if callable(getter):
             try:
-                remaining = getter(mission.mission_id)
+                # The same clock that wrote the deadline; a store reading wall-clock
+                # time here compared two timescales and the grace never applied.
+                remaining = getter(mission.mission_id, now=now)
+            except TypeError:
+                try:
+                    remaining = getter(mission.mission_id)
+                except Exception:
+                    remaining = None
             except Exception:
                 remaining = None
         if remaining is None:

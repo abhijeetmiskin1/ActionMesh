@@ -30,7 +30,7 @@ from actionmesh.voiceos.continuum_mission import (
 )
 from actionmesh.voiceos.coordinator import Coordinator, ObservationResult
 from actionmesh.voiceos.mission_store import MissionStore
-from actionmesh.voiceos.recovery import RecoveryRunner
+from actionmesh.voiceos.recovery import Proposal, RecoveryRunner
 
 
 class _Base(unittest.TestCase):
@@ -347,6 +347,180 @@ class TestAParkedRepairIsNotReproposed(unittest.TestCase):
         assert loaded is not None
         self.assertEqual(loaded[0].repairs, 0, "no attempt is reserved while one is parked")
         self.assertIn("m1", result.observed)
+
+
+class TestARepairIsDispatchedOnceAndIdentitySurvives(_Base):
+    """DR-01: one intended repair, one attempt identity — and one dispatch.
+
+    Two consecutive violations of one mission are two repairs and must get two distinct
+    attempt ids (each its own execution identity), while the *same* repair is never
+    dispatched twice. Both were only ever observed live; this pins them at the unit
+    boundary so a regression shows up before an acceptance run does.
+    """
+
+    def _proposal(self) -> Proposal:
+        return Proposal(
+            proposal_id="p1", mission_id="m1", action_type="device.server.start",
+            parameters={"name": "api"}, resource="svc-api", device_id="laptop-1",
+            reason="api is not running",
+        )
+
+    def _runner(self, execute, *, verdicts=None):
+        queue = list(verdicts or [])
+
+        def observer(mission):
+            return ObservationResult(queue.pop(0) if queue else Verdict.MET)
+
+        class Decision:
+            allowed, reason = True, ""
+
+        return RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(), clock=lambda: self.now,
+        )
+
+    def test_two_repairs_get_two_attempt_ids_and_two_dispatch_keys(self) -> None:
+        self.store.save_mission(self.mission(max_repairs=4), next_observation_at=0.0)
+        keys: list[str] = []
+
+        async def execute(mission, proposal):
+            keys.append(proposal.attempt_key)
+            return type("R", (), {"execution_id": f"exec-{len(keys)}"})()
+
+        runner = self._runner(execute, verdicts=[Verdict.VIOLATED, Verdict.MET,
+                                                 Verdict.VIOLATED, Verdict.MET])
+        first = runner.attempt_now(self.store.get_mission("m1")[0], self._proposal())
+        second = runner.attempt_now(self.store.get_mission("m1")[0], self._proposal())
+        self.assertEqual(len(keys), 2, f"{first.detail} / {second.detail}")
+        self.assertEqual(len(set(keys)), 2, "each dispatch needs its own idempotency key")
+        self.assertNotEqual(first.attempt_id, second.attempt_id)
+        # The digest still identifies what was proposed, so an approval keeps its meaning.
+        self.assertEqual(first.proposal.digest, second.proposal.digest)
+
+    def test_a_dispatch_that_parks_is_one_dispatch(self) -> None:
+        self.store.save_mission(self.mission(max_repairs=4), next_observation_at=0.0)
+        dispatches = 0
+
+        async def execute(mission, proposal):
+            nonlocal dispatches
+            dispatches += 1
+            return type("R", (), {"execution_id": "", "awaiting_approval": True,
+                                  "action_id": "act_1"})()
+
+        # The condition must still be violated when the repair is about to run, or it
+        # is correctly skipped and this test would be asserting nothing.
+        runner = self._runner(execute, verdicts=[Verdict.VIOLATED])
+        attempt = runner.attempt_now(self.store.get_mission("m1")[0], self._proposal())
+        self.assertEqual(dispatches, 1)
+        self.assertEqual(attempt.state.value, "waiting_approval")
+        # The approval is bound to the exact proposal, so a person approves this repair
+        # rather than a lookalike that arrived later.
+        self.assertEqual(self.store.mission_for_action("act_1")[1], attempt.proposal.digest)
+
+
+class TestADispatchedRepairGetsAStartupGrace(unittest.TestCase):
+    """ACTIONMESH_MISSION_READINESS_S did nothing on the synchronous repair path.
+
+    Found by inspection: the coordinator granted the grace when the runner returned
+    "dispatched"/"verifying"/"recovered", but a synchronous `attempt_now` runs the
+    after-observation itself, so a successful repair returns RECOVERED and a slow one
+    returns FAILED. Neither matched, so no grace was ever granted and the next cycle
+    repaired a service that was merely still importing.
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="grace-")
+        self.store = MissionStore(str(Path(self.dir, "m.db")))
+        self.now = 1000.0
+        self.dispatches = 0
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def _coordinator(self, verdicts: list[Verdict]) -> Coordinator:
+        queue = list(verdicts)
+
+        def observer(mission):
+            # The repair "succeeded" but the service is still starting, so the
+            # observation right after it is still a violation.
+            return ObservationResult(queue.pop(0) if queue else Verdict.VIOLATED)
+
+        class Decision:
+            allowed, reason = True, ""
+
+        async def execute(mission, proposal):
+            self.dispatches += 1
+            return type("R", (), {"execution_id": f"exec-{self.dispatches}"})()
+
+        runner = RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(), clock=lambda: self.now,
+        )
+        return Coordinator(
+            self.store, observer=observer, holder="worker-a", recovery=runner,
+            known=lambda name: True,
+            resolve_target=lambda mission, action_type="": {"name": "api"},
+            checks=lambda action_type, params: None,
+            clock=lambda: self.now, interval_s=1.0, readiness_hold_s=8.0,
+        )
+
+    def _mission(self) -> Mission:
+        return Mission(
+            mission_id="m1", objective="keep api up", state=Lifecycle.ACTIVE,
+            recovery=RecoveryPolicy.PREAUTHORIZED_BOUNDED_REPAIR, max_repairs=4,
+            resources=("svc-api",), device_id="laptop-1",
+            success_conditions=({"kind": "http_service"},),
+        )
+
+    def test_a_slow_starting_service_is_not_repaired_twice(self) -> None:
+        self.store.save_mission(self._mission(), next_observation_at=0.0)
+        # Cycle 1: violated, repair dispatched, still violated right after.
+        # Cycle 2: violated again — but the grace says it is still starting.
+        coordinator = self._coordinator([Verdict.VIOLATED, Verdict.VIOLATED,
+                                         Verdict.VIOLATED])
+        coordinator.cycle()
+        self.assertEqual(self.dispatches, 1, "the first cycle repairs")
+        # Make it due again, as the next poll would be. Without this the second cycle
+        # never observes and the assertion would pass for the wrong reason.
+        current = self.store.get_mission("m1")
+        assert current is not None
+        self.store.save_mission(current[0], next_observation_at=0.0)
+        coordinator.cycle()
+        self.assertEqual(self.dispatches, 1, "the grace prevents a second repair")
+
+    def test_no_grace_means_the_immediate_behaviour(self) -> None:
+        self.store.save_mission(self._mission(), next_observation_at=0.0)
+        queue = [Verdict.VIOLATED] * 4
+
+        def observer(mission):
+            return ObservationResult(queue.pop(0))
+
+        class Decision:
+            allowed, reason = True, ""
+
+        async def execute(mission, proposal):
+            self.dispatches += 1
+            return type("R", (), {"execution_id": "e"})()
+
+        runner = RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(), clock=lambda: self.now,
+        )
+        coordinator = Coordinator(
+            self.store, observer=observer, holder="worker-a", recovery=runner,
+            known=lambda name: True,
+            resolve_target=lambda mission, action_type="": {"name": "api"},
+            checks=lambda action_type, params: None,
+            clock=lambda: self.now, interval_s=1.0, readiness_hold_s=0.0,
+        )
+        coordinator.cycle()
+        # Make the mission due again: after a repair it is scheduled one interval out,
+        # and the clock here does not advance.
+        current = self.store.get_mission("m1")
+        assert current is not None
+        self.store.save_mission(current[0], next_observation_at=0.0)
+        coordinator.cycle()
+        self.assertEqual(self.dispatches, 2, "an unconfigured deployment keeps repairing")
 
 
 if __name__ == "__main__":

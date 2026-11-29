@@ -108,6 +108,43 @@ class TestSchemaVersioning(unittest.TestCase):
             self.assertEqual(row["state"], "running")
             self.assertEqual(row["identity"], "")
 
+    def test_a_v4_dispatch_row_gains_the_label_it_needs_for_re_adoption(self) -> None:
+        # The label is what reconciliation matches a surviving child to. A database
+        # written before it existed must still open, and must report the empty label
+        # rather than a missing column.
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._path(directory)
+            raw = sqlite3.connect(str(path))
+            raw.execute(
+                "CREATE TABLE agent_dispatch (action_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL, "
+                "process_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', "
+                "pid INTEGER NOT NULL DEFAULT 0, pgid INTEGER NOT NULL DEFAULT 0, "
+                "state TEXT NOT NULL DEFAULT 'running', exit_code INTEGER, "
+                "observation TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '', "
+                "ended_at TEXT NOT NULL DEFAULT '', identity TEXT NOT NULL DEFAULT '')"
+            )
+            raw.execute("INSERT INTO agent_dispatch(action_id, execution_id, state) VALUES ('a1','e1','running')")
+            raw.execute("PRAGMA user_version=4")
+            raw.commit()
+            raw.close()
+            store = SQLiteStore(path)
+            self.addCleanup(store.close)
+            row = store.get_dispatch("a1")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["label"], "")
+
+    def test_a_dispatch_label_round_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore(self._path(directory))
+            self.addCleanup(store.close)
+            store.save_dispatch({
+                "action_id": "a1", "execution_id": "e1", "process_id": "proc_0001",
+                "kind": "server", "label": "api", "pid": 4321, "pgid": 4321,
+                "state": "running", "identity": "darwin:501:1.0:2",
+            })
+            self.assertEqual(store.get_dispatch("a1")["label"], "api")
+            self.assertEqual(store.running_dispatches()[0]["label"], "api")
+
 
 class TestRecordRoundTrip(unittest.TestCase):
     def test_timestamps_and_results_survive_the_store(self) -> None:

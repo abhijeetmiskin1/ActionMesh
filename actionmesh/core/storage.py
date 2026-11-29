@@ -36,7 +36,7 @@ _TERMINAL_STATES = frozenset(
 )
 
 #: The schema this code writes. Bump by one with each migration appended below.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
@@ -128,6 +128,23 @@ def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
+    """Persist the label a child was started under, so a restart can re-adopt it.
+
+    Reconciliation matches a surviving server to the name it was registered as. That
+    name was never written down — the ledger held the pid and the start-instant but not
+    what the child was called — so every adoption was refused for having no name, and a
+    restarted backend reported a live managed service as absent.
+    """
+    columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(agent_dispatch)").fetchall()
+    }
+    if "label" not in columns:
+        connection.execute(
+            "ALTER TABLE agent_dispatch ADD COLUMN label TEXT NOT NULL DEFAULT ''"
+        )
+
+
 #: Each entry upgrades from its index to index+1. Appending a step is the only way the
 #: version moves; there is no branching on "does this table exist".
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
@@ -135,6 +152,7 @@ MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v1_to_v2,
     _migrate_v2_to_v3,
     _migrate_v3_to_v4,
+    _migrate_v4_to_v5,
 )
 
 
@@ -327,8 +345,8 @@ class SQLiteStore:
         """
         self.connection.execute(
             "INSERT OR REPLACE INTO agent_dispatch(action_id, execution_id, process_id, "
-            "kind, pid, pgid, state, exit_code, observation, started_at, ended_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "kind, pid, pgid, state, exit_code, observation, started_at, ended_at, label) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row.get("action_id", ""),
                 row.get("execution_id", ""),
@@ -341,6 +359,7 @@ class SQLiteStore:
                 row.get("observation", ""),
                 row.get("started_at", ""),
                 row.get("ended_at", ""),
+                row.get("label", ""),
             ),
         )
         self.connection.execute(
@@ -353,7 +372,7 @@ class SQLiteStore:
     def list_dispatch(self, execution_id: str) -> list[dict[str, Any]]:
         rows = self.connection.execute(
             "SELECT action_id, execution_id, process_id, kind, pid, pgid, state, "
-            "exit_code, observation, started_at, ended_at, identity FROM agent_dispatch "
+            "exit_code, observation, started_at, ended_at, identity, label FROM agent_dispatch "
             "WHERE execution_id = ? ORDER BY started_at",
             (execution_id,),
         ).fetchall()
@@ -365,7 +384,7 @@ class SQLiteStore:
     def get_dispatch(self, action_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
             "SELECT action_id, execution_id, process_id, kind, pid, pgid, state, "
-            "exit_code, observation, started_at, ended_at, identity FROM agent_dispatch "
+            "exit_code, observation, started_at, ended_at, identity, label FROM agent_dispatch "
             "WHERE action_id = ?",
             (action_id,),
         ).fetchone()
@@ -381,7 +400,7 @@ class SQLiteStore:
         """
         rows = self.connection.execute(
             "SELECT action_id, execution_id, process_id, kind, pid, pgid, state, "
-            "exit_code, observation, started_at, ended_at, identity FROM agent_dispatch "
+            "exit_code, observation, started_at, ended_at, identity, label FROM agent_dispatch "
             "WHERE state = 'running' ORDER BY started_at"
         ).fetchall()
         return [dict(zip(_DISPATCH_COLUMNS, row, strict=True)) for row in rows]
@@ -481,6 +500,7 @@ _DISPATCH_COLUMNS = (
     "started_at",
     "ended_at",
     "identity",
+    "label",
 )
 
 

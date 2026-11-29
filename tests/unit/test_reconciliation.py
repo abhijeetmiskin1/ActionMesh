@@ -187,6 +187,25 @@ class TestUnknownEffectsAreNotReplayed(_MissionCase):
         attempts = self.store.attempts_for("m1")
         self.assertEqual(attempts[0]["state"], RecoveryState.UNKNOWN.value)
 
+    def test_the_settlement_wording_follows_its_origin(self) -> None:
+        # DR-06. This one function settles both an attempt a crashed process lost and an
+        # approved dispatch whose effect is being verified. It labelled every one of
+        # them "in flight when the process stopped", so a person reading a live repair's
+        # incident was told a backend crash had happened.
+        self.attempt(state=RecoveryState.DISPATCHING)
+        observer, _calls = self._observe(Verdict.VIOLATED)
+        asyncio.run(reconcile_attempts(self.store, observer=observer))
+        restart_detail = self.store.attempts_for("m1")[0]["detail"]
+        self.assertIn("process stopped", restart_detail)
+
+        self.attempt(state=RecoveryState.DISPATCHING)
+        observer, _calls = self._observe(Verdict.VIOLATED)
+        asyncio.run(reconcile_attempts(self.store, observer=observer, origin="approval"))
+        approval_detail = self.store.attempts_for("m1")[0]["detail"]
+        self.assertIn("approved repair", approval_detail)
+        self.assertNotIn("process stopped", approval_detail,
+                         "a live settlement must not claim a backend crash")
+
     def test_a_settled_attempt_is_not_looked_at_again(self) -> None:
         self.attempt(state=RecoveryState.RECOVERED)
         observer, calls = self._observe(Verdict.MET)

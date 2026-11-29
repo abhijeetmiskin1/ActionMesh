@@ -334,8 +334,15 @@ def scenario(kill_when: str) -> None:
 
 
 def stop_disposable_services(workspace: str) -> None:
-    """Kill only processes whose argv names *this* scenario's svc.py."""
-    marker = os.path.join(workspace, "svc.py")
+    """Kill only processes whose working directory is *this* scenario's workspace.
+
+    Matching the script path against `ps` output never worked: the child is spawned as
+    `python3 svc.py`, so its command line carries the relative name and not the
+    absolute path this function used to look for. Three children were left running by
+    a completed run because of it. The working directory is unique per scenario and
+    cannot be shared with an unrelated process, so it is what gates the signal.
+    """
+    project_dir = os.path.realpath(workspace)
     try:
         listing = subprocess.run(["ps", "-Ao", "pid=,command="], capture_output=True,
                                  text=True, timeout=20).stdout
@@ -346,9 +353,19 @@ def stop_disposable_services(workspace: str) -> None:
         if len(parts) != 2:
             continue
         pid, command = parts
-        if marker in command and "svc.py" in command:
-            with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):
-                os.kill(int(pid), 15)
+        if "svc.py" not in command:
+            continue
+        try:
+            cwd = subprocess.run(
+                ["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+        except Exception:
+            continue
+        if project_dir not in cwd:
+            continue
+        with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):
+            os.kill(int(pid), 15)
 
 
 def main() -> int:

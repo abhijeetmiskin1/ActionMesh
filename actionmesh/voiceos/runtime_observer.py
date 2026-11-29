@@ -200,6 +200,14 @@ class RuntimeObserver:
     def _verdict(self, contract: str, observed: dict[str, Any], field: str, expected: Any) -> Verdict:
         """Compare the verified observation with what the mission asked for."""
         value = observed.get(field)
+        if contract == "managed_process" and value is None:
+            # `device.server.status` reports a managed server's lifecycle as `state`.
+            # `process_state` is only present on the registered-service view. Reading
+            # the registered field alone made every plain managed_process observation
+            # UNKNOWN — a live, owned, running server judged "not holding". The
+            # http_service path always supplied its own field, so no acceptance using
+            # that contract could have caught it.
+            value = observed.get("state")
         if observed.get("absent") and contract in {"managed_process", "http_service"}:
             # The service the mission names is not in the agent's own registry. For a
             # managed process that is an observable stopped state, not an unknown one:

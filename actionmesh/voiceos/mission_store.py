@@ -369,11 +369,15 @@ class MissionStore:
             return None
 
     @guarded
-    def readiness_remaining(self, mission_id: str) -> float | None:
+    def readiness_remaining(self, mission_id: str, *, now: float | None = None) -> float | None:
         """Seconds left of a just-dispatched repair's start-up grace, or ``None``.
 
         Stored as an absolute deadline (``readiness_wait``) rather than a duration, so a
         restart mid-grace continues the countdown instead of restarting it.
+
+        ``now`` must be the caller's clock — the same one that wrote the deadline. This
+        used to subtract wall-clock time unconditionally, so a coordinator running on an
+        injected clock compared two different timescales and the grace never applied.
         """
         row = self.connection.execute(
             "SELECT readiness_wait FROM missions WHERE mission_id = ?", (mission_id,)
@@ -384,7 +388,8 @@ class MissionStore:
             deadline = float(row[0] or 0.0)
         except (TypeError, ValueError):
             return None
-        return max(0.0, deadline - time.time())
+        current = time.time() if now is None else float(now)
+        return max(0.0, deadline - current)
 
     @guarded
     def due_missions(self, *, now: float, limit: int = 25) -> list[tuple[Any, float | None]]:

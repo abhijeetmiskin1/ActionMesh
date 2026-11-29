@@ -539,13 +539,24 @@ class RecoveryRunner:
         from an earlier configuration cannot outlive the setting that created it.
         """
         after = await _observe(self.observer, mission)
-        if self.readiness_grace_s <= 0 or after.verdict is not Verdict.VIOLATED:
+        # UNKNOWN is not settled either. A managed process that was started a moment
+        # ago has no verified row yet, so the observation is "not established" rather
+        # than "unconfirmed" — and treating those the same meant a live repair from the
+        # approval path failed on its first look with no wait at all, while the same
+        # repair judged by the coordinator's cycle got its grace.
+        if self.readiness_grace_s <= 0 or after.verdict not in {Verdict.VIOLATED,
+                                                               Verdict.UNKNOWN}:
             return after
         wait = self.readiness_grace_s
         getter = getattr(self.store, "readiness_remaining", None)
         if callable(getter):
             try:
-                remaining = getter(mission.mission_id)
+                remaining = getter(mission.mission_id, now=self.clock())
+            except TypeError:
+                try:
+                    remaining = getter(mission.mission_id)
+                except Exception:
+                    remaining = None
             except Exception:
                 remaining = None
             # A stored *deadline* is authoritative when it is still ahead. Zero means
@@ -558,7 +569,7 @@ class RecoveryRunner:
         # normally ends the wait.
         deadline = self.clock() + max(0.0, wait)
         for _ in range(_MAX_READINESS_POLLS):
-            if after.verdict is not Verdict.VIOLATED or self.clock() >= deadline:
+            if after.verdict is Verdict.MET or self.clock() >= deadline:
                 break
             await _sleep(self.readiness_poll_s)
             after = await _observe(self.observer, mission)

@@ -139,12 +139,19 @@ async def reconcile_attempts(
     clock: Callable[[], float] = time.time,
     readiness_grace_s: float = 0.0,
     poll_s: float = 0.5,
-) -> dict[str, int]:
-    """Re-observe the resources behind attempts whose outcome a restart lost.
+    origin: str = "restart",
+) -> dict[str, Any]:
+    """Re-observe the resources behind attempts whose outcome a caller lost sight of.
 
     Never re-dispatches. The re-observation decides: ``MET`` means the effect happened
     after all and the attempt is recorded recovered; ``VIOLATED`` means it did not and
     the attempt failed; anything else is left ``UNKNOWN`` rather than guessed at.
+
+    ``origin`` says *why* the outcome was not already recorded, and it is what the
+    recorded detail says. One function settles both an attempt a crashed process lost and
+    an approved dispatch whose effect the live process is about to verify — and it used
+    to label every one of them "a repair was in flight when the process stopped". A
+    person reading an incident then saw a backend crash that never happened.
 
     ``readiness_grace_s`` matters when this runs immediately after a dispatch rather
     than after a restart: a managed service that was just started has not bound its
@@ -152,7 +159,8 @@ async def reconcile_attempts(
     wait is bounded and observes repeatedly, exactly as the recovery runner's own
     verification does — a repair must not be judged by the first instant of startup.
     """
-    summary = {"examined": 0, "recovered": 0, "failed": 0, "unknown": 0}
+    summary: dict[str, Any] = {"examined": 0, "recovered": 0, "failed": 0, "unknown": 0,
+                               "origin": origin}
     attempts = [
         attempt for attempt in _loads_attempts(store)
         if (_attempt_state(attempt.get("state", "")) or RecoveryState.UNKNOWN)
@@ -175,7 +183,7 @@ async def reconcile_attempts(
             observed = await _observe_until_ready(
                 observer, mission, clock=clock, grace_s=readiness_grace_s, poll_s=poll_s,
             )
-        state, detail = _outcome(observed)
+        state, detail = _outcome(observed, origin=origin)
         _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail,
                         after=observed.as_dict())
         if state is RecoveryState.RECOVERED:
@@ -202,15 +210,17 @@ async def _observe_until_ready(
     the first look records a working repair as unknown, the mission escalates, and the
     attempt is spent for nothing — which is exactly what a live acceptance caught.
 
-    The wait ends on anything that is not a violation: ``MET`` is the answer, and an
-    ``UNKNOWN`` means the observer itself could not look, which waiting will not change.
+    The wait ends on ``MET`` — that is the answer. ``UNKNOWN`` keeps waiting inside the
+    grace, because a managed process started a moment ago has no verified row yet and
+    reports not-established, not unconfirmed; treating the two the same ended the wait
+    at once and recorded a working repair as unknown.
     """
     import asyncio
 
     deadline = clock() + max(0.0, grace_s)
     observed = await _observe(observer, mission)
     for _ in range(10_000):
-        if observed.verdict is not Verdict.VIOLATED or clock() >= deadline:
+        if observed.verdict is Verdict.MET or clock() >= deadline:
             break
         await asyncio.sleep(max(0.05, poll_s))
         observed = await _observe(observer, mission)
@@ -229,23 +239,31 @@ async def _observe(observer: Any, mission: Mission) -> Any:
         )
 
 
-def _outcome(observed: Any) -> tuple[RecoveryState, str]:
+def _outcome(observed: Any, *, origin: str = "restart") -> tuple[RecoveryState, str]:
+    """What the fresh observation says about an attempt, in terms of why it was settled.
+
+    ``origin`` is carried into the wording so the record matches what actually happened:
+    an attempt lost to a backend crash and an approved dispatch whose effect is being
+    verified are different events, and a reader must not be told the first when the
+    second occurred.
+    """
+    was = {
+        "restart": "a repair was in flight when the process stopped",
+        "approval": "an approved repair was dispatched and is being verified",
+    }.get(origin, "a repair was dispatched and is being verified")
     if observed.verdict is Verdict.MET:
         return (
             RecoveryState.RECOVERED,
-            "a repair was in flight when the process stopped; the resource is healthy now, "
-            "observed independently",
+            f"{was}; the resource is healthy now, observed independently",
         )
     if observed.verdict is Verdict.VIOLATED:
         return (
             RecoveryState.FAILED,
-            "a repair was in flight when the process stopped and the resource is still "
-            "unhealthy; the attempt was not replayed",
+            f"{was} and the resource is still unhealthy; the attempt was not replayed",
         )
     return (
         RecoveryState.UNKNOWN,
-        "a repair was in flight when the process stopped and the resource could not be "
-        "observed, so its outcome is unknown",
+        f"{was} and the resource could not be observed, so its outcome is unknown",
     )
 
 

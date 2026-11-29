@@ -541,6 +541,26 @@ class TestProcessesAndServers(_Fs):
         data = self.start_server()
         self.assertFalse(data["output_captured"])
 
+    def test_a_started_server_is_written_to_the_ledger_under_its_name(self) -> None:
+        # Reconciliation matches a surviving child to the label it was registered as.
+        # The ledger used to store the pid and the start instant but not the name, so
+        # every re-adoption after a restart was refused for having nothing to match —
+        # a live managed service reported as absent.
+        from actionmesh.core.storage import SQLiteStore
+
+        store = SQLiteStore(os.path.join(self.root, "ledger.db"))
+        self.addCleanup(store.close)
+        self.provider.ledger = store
+        # The registry's journal callback is bound at construction, so wiring a ledger
+        # afterwards would leave it talking to nothing.
+        self.provider.processes.journal = self.provider._journal_child
+        data = self.start_server()
+        self.assertEqual(data["label"], "api")
+        rows = [row for row in store.running_dispatches() if row["kind"] == "server"]
+        self.assertEqual(len(rows), 1, "one live server, one dispatch row")
+        self.assertEqual(rows[0]["label"], "api")
+        self.assertTrue(rows[0]["identity"], "the start instant is what admits it later")
+
     def test_a_listed_process_reports_its_output_posture(self) -> None:
         self.call(
             "device.process.start",
