@@ -387,16 +387,13 @@ class Orchestrator:
     def _context_for(self, context: PolicyContext, step: TaskStep) -> PolicyContext:
         from dataclasses import replace
 
-        from actionmesh.protocol.models import Policy, PolicyDecision, PolicyRule
-
-        # The same bounded rule the control room and the voice page send: the workspace
-        # declares what it is willing to *consider*, for exactly this action type. It
-        # authorises nothing — consent, risk and approval still decide. Preserve
-        # explicit policy rules so a caller can ask for stricter handling.
-        policy = context.policy if context.policy.rules else Policy(
-            rules=[PolicyRule(action=step.action_type, decision=PolicyDecision.ALLOW)]
-        )
-        return replace(context, policy=policy, approvals=list(context.approvals))
+        # The context's policy is the authority, and an empty one means "the operator has
+        # allowed nothing" — a deployment with no policy file, or a file that will not
+        # parse. Substituting a blanket ALLOW for the step's action type turned that into
+        # "allowed subject to approval", which is the opposite of failing closed: a HIGH
+        # risk action parked instead of being refused. Whatever the caller's policy says
+        # is what runs; if it says nothing, nothing runs.
+        return replace(context, approvals=list(context.approvals))
 
     @staticmethod
     def _requires_verified_steps(session: TaskSession) -> bool:

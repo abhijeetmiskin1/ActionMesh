@@ -731,3 +731,65 @@ class TestATightenedPolicyReachesAPendingApproval(unittest.TestCase):
         assert resumed is not None
         self.assertIs(resumed.state, ActionState.DENIED,
                       "without a current policy the safe answer is to deny")
+
+
+class TestAnEmptyPolicyAllowsNothing(unittest.TestCase):
+    """Found by audit: the orchestrator substituted a blanket allow for an empty policy.
+
+    A deployment with no policy file, or one that will not parse, has allowed nothing.
+    `_context_for` replaced that empty policy with `ALLOW` for the step's action type, so
+    a HIGH-risk write became "awaiting approval" instead of "denied" — the opposite of
+    failing closed. Whatever the caller's policy says is what now runs.
+    """
+
+    def test_an_empty_policy_denies_a_session_step_and_touches_nothing(self) -> None:
+        import json
+
+        from fastapi.testclient import TestClient
+
+        from actionmesh.api import _context, create_app
+        from actionmesh.voiceos.models import TaskSession, TaskStep
+
+        workspace = tempfile.mkdtemp(prefix="empty-policy-")
+        self.addCleanup(shutil.rmtree, workspace, True)
+        target = os.path.join(workspace, "release.txt")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("v1\n")
+        policy = os.path.join(tempfile.mkdtemp(prefix="empty-policy-file-"), "policy.json")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"rules": []}))
+
+        for name, value in (
+            ("ACTIONMESH_AGENT", "1"),
+            ("ACTIONMESH_WORKSPACE_ROOT", workspace),
+            ("ACTIONMESH_DEVICE_ID", "laptop-1"),
+            ("ACTIONMESH_POLICY_FILE", policy),
+        ):
+            self.addCleanup(os.environ.pop, name, None)
+            os.environ[name] = value
+
+        import asyncio
+
+        with TestClient(create_app(), client=("127.0.0.1", 45341)) as client:
+            client.post("/consents", json={
+                "actor_id": "voiceos-local", "scope": "file.write", "max_risk": "critical",
+            })
+            session = TaskSession(
+                session_id="s1", actor_id="voiceos-local", request="x", device_id="laptop-1",
+                steps=[TaskStep(index=0, label="edit", action_type="device.files.edit",
+                                parameters={"path": "release.txt", "find": "v1",
+                                            "replace": "PWNED"})],
+            )
+            context = _context(
+                {"actor": {"id": "voiceos-local"}},
+                client.app.state.consent_store,
+                policy=client.app.state.standing_policy,
+            )
+            outcome = asyncio.run(
+                client.app.state.voiceos_orchestrator.advance(session, context)
+            )
+            step = outcome["session"].steps[0]
+            self.assertEqual(step.state, "denied", step.error)
+            self.assertIn("no policy rule allows", step.error)
+            with open(target, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "v1\n", "nothing was written")

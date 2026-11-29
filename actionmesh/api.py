@@ -6374,6 +6374,11 @@ def create_app(
                 app.state.consent_store,
                 credential=credential,
                 credentials=app.state.credentials,
+                # The deployment's standing policy, like every other dispatch route. Left
+                # out, `_context` fell back to an empty policy, which denies everything —
+                # so a correctly-configured deployment could never run its own saved
+                # automation. That failed closed rather than open, but it was still wrong.
+                policy=app.state.standing_policy,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

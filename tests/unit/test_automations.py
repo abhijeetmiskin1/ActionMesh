@@ -468,9 +468,12 @@ class TestScheduledRunsGrantNothing(_Engine):
 
         item = workflow(steps=[step("message.send")])
         item.device_id = self.local_id
+        # A policy that allows the step: an empty one is an operator who allowed nothing,
+        # and the orchestrator no longer substitutes a blanket allow for it.
+        from actionmesh.protocol.models import PolicyRule
         context = PolicyContext(
             actor=Identity(id="owner"),
-            policy=Policy(),
+            policy=Policy(rules=[PolicyRule(action="message.send", decision="allow")]),
             grants=[PermissionGrant(scope="message.send", max_risk=RiskLevel.HIGH)],
         )
 
@@ -507,11 +510,13 @@ class TestADeviceIsAimedAtNeverRedirected(_Engine):
 
     def _context(self):
         from actionmesh.core.permissions import PermissionGrant, PolicyContext
-        from actionmesh.protocol.models import Identity, Policy
+        from actionmesh.protocol.models import Identity, Policy, PolicyRule
 
+        # A policy that allows the step, so a refusal in these tests is about the target
+        # rather than about the operator having allowed nothing.
         return PolicyContext(
             actor=Identity(id="owner"),
-            policy=Policy(),
+            policy=Policy(rules=[PolicyRule(action="message.send", decision="allow")]),
             grants=[PermissionGrant(scope="message.send", max_risk=RiskLevel.HIGH)],
         )
 

@@ -239,3 +239,53 @@ class TestPlanEndpoint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_saved_automation_runs_under_the_standing_policy(tmp_path, monkeypatch) -> None:
+    """Found by audit: the automation route built its context without the standing policy.
+
+    `_context` then fell back to an empty policy, which denies everything — so a
+    correctly-configured deployment could never run its own saved automation, while the
+    same action through `/execute` worked. It failed closed, but it was still wrong.
+    """
+
+    from fastapi.testclient import TestClient
+
+    from tests.support import install_policy
+
+    monkeypatch.setenv("ACTIONMESH_AGENT", "1")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "probe.txt").write_text("hello\n", encoding="utf-8")
+    monkeypatch.setenv("ACTIONMESH_WORKSPACE_ROOT", str(workspace))
+    install_policy(monkeypatch, "device.files.info", "device.files.preview_plan")
+
+    with TestClient(create_app(), client=LOCAL) as client:
+        client.post("/consents", json={
+            "actor_id": "voiceos-local", "scope": "device.file.list", "max_risk": "high",
+        })
+        graph = {"nodes": [
+            {"node_id": "n", "action": {
+                "type": "device.files.info", "parameters": {"path": "probe.txt"}}},
+            {"node_id": "end", "node_type": "end", "depends_on": ["n"]},
+        ]}
+        # The same action through `/execute` works with this policy and consent.
+        direct = client.post("/execute", json={"graph": graph, "actor": {"id": "voiceos-local"}}).json()
+        assert direct["state"] == "success", direct
+
+        # The automation route must reach the same decision, not a blanket denial.
+        created = client.post("/automations", json={
+            "name": "probe info", "intent": "inspect a file",
+            "steps": [{"label": "inspect the file",
+                       "action_type": "device.files.info",
+                       "parameters": {"path": "probe.txt"}}],
+            "schedule": {"kind": "interval", "seconds": 3600},
+        })
+        assert created.status_code in {200, 201}, created.text
+        workflow_id = created.json().get("workflow_id") or created.json().get("automation_id")
+        assert workflow_id
+        run = client.post(f"/automations/{workflow_id}/run", json={})
+        assert run.status_code == 200, run.text
+        body = run.json()
+        states = [step.get("state") for step in body.get("steps", [])]
+        assert "denied" not in states, f"the standing policy must reach the automation: {body}"
