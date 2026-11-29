@@ -76,6 +76,34 @@ def _settle_attempt(
         return
 
 
+def _record_incident_outcome(
+    store: Any, attempt: dict[str, Any], *, state: Any, detail: str, after: dict[str, Any]
+) -> None:
+    """Attach the settled attempt to the incident its proposal cited, when it had one.
+
+    Best-effort: a store that cannot take the update must not turn a completed repair
+    into an error after its effect landed.
+    """
+    incident_id = str(attempt.get("incident") or "")
+    if not incident_id:
+        return
+    recorder = getattr(store, "record_incident_outcome", None)
+    if not callable(recorder):
+        return
+    try:
+        recorder(
+            incident_id,
+            attempt_id=str(attempt.get("attempt_id") or ""),
+            state=state.value,
+            execution_id=str(attempt.get("execution_id") or ""),
+            action_id=str(attempt.get("action_id") or ""),
+            detail=detail,
+            after=after,
+            now=time.time(),
+        )
+    except Exception:
+        return
+
 def restore_parked_approvals(store: Any, engine: Any) -> dict[str, int]:
     """Put back the parked repairs an approval can still answer.
 
@@ -186,6 +214,13 @@ async def reconcile_attempts(
         state, detail = _outcome(observed, origin=origin)
         _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail,
                         after=observed.as_dict())
+        # Tell the incident what became of the repair that answered it. Both settle paths
+        # end here — the runner's own dispatch and an approval-resumed one — so this is
+        # the one place that covers an approval-gated recovery, which the runner's direct
+        # path never sees. A repair that worked does not rewrite the incident's
+        # conclusion; that is the diagnosis's, and it stays as it was.
+        _record_incident_outcome(store, attempt, state=state, detail=detail,
+                                 after=observed.as_dict())
         if state is RecoveryState.RECOVERED:
             summary["recovered"] += 1
         elif state is RecoveryState.FAILED:

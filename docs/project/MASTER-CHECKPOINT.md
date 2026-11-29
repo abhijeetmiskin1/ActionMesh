@@ -80,6 +80,7 @@ acceptance in one app instance — see "Evidence state" below.
 | Adopted-process stop, signal-time identity | `VERIFIED_LIVE` — 10/10, `scripts/acceptance/adopted_process_stop_live.py` |
 | Legacy ledger migration, reused-pid refusal | `VERIFIED_LIVE` — 15/15, `scripts/acceptance/legacy_ledger_live.py` |
 | Cross-mission resource coordination | `VERIFIED_LIVE` — 13/13, `scripts/acceptance/cross_mission_coordination_live.py` |
+| CausalXRay incident lifecycle with recovery outcome | `VERIFIED_LIVE` — 16/16, `scripts/acceptance/incident_lifecycle_live.py` |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
 | Start-up grace | `VERIFIED_UNIT` (simulated clock) plus the live slow-start scenario |
 
@@ -377,11 +378,47 @@ absolute-path-vs-`ps` cleanup bug already fixed in the other scripts.
 Regression: suite 2564 passed, ruff and mypy clean; durable identity 31/31, revision
 23/23, adopted stop 10/10, managed recovery 31/31 unchanged and now leaving no orphans.
 
+## CausalXRay incident lifecycle (2026-11-29)
+
+D-01..D-07. The incident already recorded the failure and the diagnosis — CausalXRay
+builds five hypotheses and concludes `process_exited` from an attributed fault, and a
+continuing failure continues one incident rather than opening sixty. What it did **not**
+record was the other half: that a repair was proposed, what became of it, and whether the
+service came back. A person reading the timeline saw a proposal and then nothing.
+
+`MissionStore.record_incident_outcome` now attaches the settled attempt — id, state,
+execution, action, detail, after-verdict, timestamp — and keeps a bounded history (10) of
+repairs for one incident. It deliberately **does not touch `conclusion`**: a repair that
+worked is not evidence the diagnosis was right, and rewriting it would turn a lucky fix
+into a false certainty.
+
+The hook lives in `reconcile_attempts`, not only in the runner's direct attempt path.
+That distinction mattered: the first attempt put it in the runner, and the acceptance
+failed because an approval-gated repair resumes through the approval route and never
+passes through the runner. Both settle paths end in `reconcile_attempts`, so that is
+where it belongs. `unresolved_attempts` now carries the attempt's `incident` so the
+settle can find what to update.
+
+### Acceptance: `scripts/acceptance/incident_lifecycle_live.py` — 16/16
+
+Healthy mission → no incident. Real stop (approved) → **one** incident naming the
+resource and symptom, carrying five hypotheses and concluding `process_exited`. Six
+seconds of a continuing failure → still one incident. Repair parked, approved, recovered
+→ the incident records `state: recovered`, `after_verdict: met`, and the execution id
+that did it — while the conclusion is unchanged, `process_exited` before and after.
+
+Unit coverage: `tests/unit/test_incident_outcome.py` (8 tests). Control: disabling the
+recorder call fails 3 of them.
+
+Regression: suite 2572 passed, ruff and mypy clean; coordination 13/13, identity 31/31,
+revision 23/23, managed recovery 31/31, and no orphaned children.
+
 ## Next executable requirement
 
-**CausalXRay persistent incidents** (D-01..D-05). The coordinator already records an
-incident id per violation, but the incident lifecycle — dedupe across cycles, hypotheses
-with supporting and contradictory evidence, and resolution on recovery — is still thin.
+**Dependency-aware recovery** (E-01..E-06). `ResourceGraph`, `blocking_dependency` and
+`states_by_service_id` exist and are unit-tested, and the recovery runner already refuses
+a repair blocked by a downed dependency — but no acceptance has ever observed a real
+downstream failure caused by a real upstream one.
 
 The journal work earlier listed here is done: `actionmesh/voiceos/effect_journal.py`
 records intent and captures before dispatch, and the apply route calls it.

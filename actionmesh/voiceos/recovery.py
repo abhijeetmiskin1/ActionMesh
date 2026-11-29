@@ -627,6 +627,11 @@ class RecoveryRunner:
         record.updated_at = self.clock()
         self._persist(record)
         _reflect(mission, record, now=self.clock())
+        # Tell the incident what became of the repair that answered it. Without this the
+        # incident records the failure and the diagnosis and then stops — a reader sees a
+        # proposal was made but not whether it ran, whether it was approved, or whether
+        # the service actually came back. This is the missing half of the lifecycle.
+        _record_outcome_on_incident(self.store, record, now=self.clock())
         return record
 
     async def _verify(self, mission: Mission, record: RecoveryAttempt) -> ObservationResult:
@@ -716,6 +721,33 @@ async def _observe(observer: Observer, mission: Mission) -> ObservationResult:
             Verdict.UNKNOWN, reason=f"the observer failed: {type(exc).__name__}"
         )
 
+
+def _record_outcome_on_incident(store: Any, record: RecoveryAttempt, *, now: float) -> None:
+    """Attach the attempt's outcome to the incident its proposal cited.
+
+    Best-effort and never fatal: an incident that cannot be updated must not turn a
+    completed repair into an error after its effect landed. The fields written are
+    references and settlement facts only — no content, and no new conclusion. A recovery
+    that worked does not retroactively prove the diagnosis was right, so the incident's
+    `conclusion` is left exactly as the diagnosis produced it.
+    """
+    incident_id = str(getattr(record.proposal, "incident", "") or "")
+    if not incident_id:
+        return
+    recorder = getattr(store, "record_incident_outcome", None)
+    if not callable(recorder):
+        return
+    with contextlib.suppress(Exception):
+        recorder(
+            incident_id,
+            attempt_id=record.attempt_id,
+            state=record.state.value,
+            execution_id=record.execution_id,
+            action_id=record.action_id,
+            detail=record.detail,
+            after=record.after,
+            now=now,
+        )
 
 def _reflect(mission: Mission, record: RecoveryAttempt, *, now: float) -> None:
     """Move the mission to the state its attempt implies.

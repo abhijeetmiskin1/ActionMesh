@@ -973,7 +973,7 @@ class MissionStore:
         """
         rows = self.connection.execute(
             "SELECT attempt_id, mission_id, state, action_type, execution_id, action_id, "
-            " detail, created_at FROM mission_attempts WHERE state IN "
+            " detail, created_at, incident FROM mission_attempts WHERE state IN "
             "('reserved', 'dispatching', 'dispatched', 'verifying', 'waiting_approval') "
             "ORDER BY created_at"
         ).fetchall()
@@ -982,6 +982,9 @@ class MissionStore:
                 "attempt_id": row[0], "mission_id": row[1], "state": row[2],
                 "action_type": row[3], "execution_id": row[4], "action_id": row[5],
                 "detail": row[6], "created_at": row[7],
+                # Which incident this repair answers, so settling it can update the
+                # timeline a person reads rather than only the attempt row.
+                "incident": row[8] or "",
             }
             for row in rows
         ]
@@ -1240,6 +1243,61 @@ class MissionStore:
             ),
         )
         self.connection.commit()
+
+    @guarded
+    def record_incident_outcome(
+        self,
+        incident_id: str,
+        *,
+        attempt_id: str,
+        state: str,
+        execution_id: str = "",
+        action_id: str = "",
+        detail: str = "",
+        after: dict[str, Any] | None = None,
+        now: float = 0.0,
+    ) -> bool:
+        """Record what became of the repair that answered this incident.
+
+        The incident already holds the failure and the diagnosis. This adds the other
+        half — proposed, dispatched, approved, verified — so the timeline a person reads
+        is the whole story rather than its first chapter.
+
+        Deliberately does **not** touch ``conclusion``: a repair that worked does not
+        prove the diagnosis was right, and rewriting it would turn a lucky fix into a
+        false certainty. False when the incident is not stored, so the caller can say so.
+        """
+        row = self.connection.execute(
+            "SELECT payload FROM incidents WHERE incident_id = ?", (incident_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            payload = json.loads(row[0])
+        except ValueError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        payload["recovery"] = {
+            "attempt_id": str(attempt_id),
+            "state": str(state),
+            "execution_id": str(execution_id),
+            "action_id": str(action_id),
+            "detail": str(detail),
+            "after_verdict": str((after or {}).get("verdict") or ""),
+            "recorded_at": float(now),
+        }
+        # The resolution is only claimed when the repair's own after-observation said
+        # the condition holds. Anything else leaves the incident open for a person.
+        history = list(payload.get("recovery_history") or [])
+        history.append(payload["recovery"])
+        payload["recovery_history"] = history[-10:]
+        self.connection.execute(
+            "UPDATE incidents SET payload = ? WHERE incident_id = ?",
+            (json.dumps(payload, default=str), incident_id),
+        )
+        self.connection.commit()
+        return True
 
     @guarded
     def incidents_for(self, mission_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
