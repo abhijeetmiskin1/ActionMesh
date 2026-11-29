@@ -171,6 +171,12 @@ Found by reviewing the routes against `/execute`, not by a test failing.
    model-generated `device.files.edit` could rewrite the policy it is judged by and widen
    its authority at the next restart. The workspace now denies the configured policy
    file's basename when that file lives under the root.
+5. **A restored run resumed under its stored policy.** `reconcile_interrupted` rebuilt a
+   parked run's context from the payload saved when it parked, including that moment's
+   rules — so a policy tightened in between did not reach a pending approval. The restored
+   context now takes the policy in force now; an engine that cannot say what that is
+   restores the deny-everything policy. Stored grants are kept, and authorization runs
+   again over them, so a revoked consent still refuses.
 
 ### Authority checks that hold (verified, not assumed)
 
@@ -181,6 +187,9 @@ Found by reviewing the routes against `/execute`, not by a test failing.
   historical data cannot become current authority.
 - Denied basenames (`.env` and the rest) are refused for edit, create and trash, not
   only for reads.
+- A policy tightened after a run parked reaches its approval: the resumed run is denied,
+  and an engine with no current policy denies too (negative control: restoring the
+  pre-fix stored-policy behaviour fails both tests).
 
 ## Durable RealityFork (2026-11-29)
 
