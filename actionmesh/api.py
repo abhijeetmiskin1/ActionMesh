@@ -1115,6 +1115,10 @@ def create_app(
     #: the reason is kept so the runtime route can say which it is.
     standing_policy, app.state.policy_note = _load_standing_policy(app_config)
     app.state.standing_policy = standing_policy
+    # A run this process restores from the store resumes under the policy in force now,
+    # not the one it was parked with. The engine asks here rather than keeping a copy, so
+    # a policy changed between startup and a resume is still current.
+    engine.current_policy = standing_policy
     app.state.engine = engine
     #: The execution store this app created itself, if any. `None` for an injected
     #: engine, whose store belongs to whoever injected it.

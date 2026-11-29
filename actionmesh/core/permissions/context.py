@@ -20,7 +20,6 @@ from actionmesh.protocol.models import (
     MeshModel,
     Policy,
     PolicyDecision,
-    PolicyRule,
     RiskLevel,
 )
 
@@ -122,13 +121,21 @@ class PolicyOutcome(MeshModel):
         )
 
 
-def context_from_payload(raw: dict[str, Any]) -> PolicyContext:
+def context_from_payload(
+    raw: dict[str, Any], *, policy: Policy | None = None
+) -> PolicyContext:
     """Rebuild the context a parked execution stopped with.
 
     Only a restart needs this, and only for a run that is already waiting for a human.
     It is deliberately not a parser for caller input: the payload comes from ActionMesh's
-    own store, and when the run resumes, authorization runs again over it from scratch —
-    a restored context grants nothing by itself.
+    own store.
+
+    **Policy comes from the caller, not from the payload.** A context stored before the
+    standing policy was tightened would otherwise resume the run under the rules it was
+    parked with — a policy the operator has since revoked. An approval says "yes to this
+    operation"; it does not restore the policy that was in force when the question was
+    asked. The grants stored with the run are kept because they are the actor's own, and
+    authorization runs again over them at dispatch, so a revoked consent still refuses.
     """
     actor = raw.get("actor")
     grants = [
@@ -142,14 +149,9 @@ def context_from_payload(raw: dict[str, Any]) -> PolicyContext:
         for item in raw.get("grants") or []
         if isinstance(item, dict)
     ]
-    rules = [
-        PolicyRule(
-            action=str(item.get("action") or ""),
-            decision=PolicyDecision(str(item.get("decision") or PolicyDecision.DENY.value)),
-        )
-        for item in (raw.get("policy") or {}).get("rules") or []
-        if isinstance(item, dict)
-    ]
+    # No current policy supplied means this engine cannot say what the rules are now, and
+    # a caller that cannot say must not be handed the rules from before: deny everything.
+    restored = policy if policy is not None else Policy()
     return PolicyContext(
         actor=(
             Identity(
@@ -161,7 +163,7 @@ def context_from_payload(raw: dict[str, Any]) -> PolicyContext:
             else None
         ),
         grants=grants,
-        policy=Policy(rules=rules),
+        policy=restored,
         allow_high_risk=bool(raw.get("allow_high_risk", False)),
     )
 

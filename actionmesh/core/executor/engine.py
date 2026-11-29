@@ -376,6 +376,13 @@ class ExecutionEngine:
         #: The last reason the periodic sweep failed, if it ever has. Kept as a plain
         #: attribute (not a metric label) so a support log can say *why*.
         self.last_sweep_error: str | None = None
+        #: The policy in force *now*, for an execution this process restores from the
+        #: store after a restart. A restored run must not resume under the rules it was
+        #: parked with: the operator may have tightened them since, and an approval is a
+        #: decision about an operation, not a restoration of the policy behind it. Left
+        #: unset means "this engine cannot say what the rules are now", which restores
+        #: the deny-everything policy rather than the stored one.
+        self.current_policy: Any = None
         # Set by `execute` for the duration of one run.
         self._actor: Identity | None = None
         self._grants: list[PermissionGrant] = []
@@ -767,7 +774,9 @@ class ExecutionEngine:
             stored = self.store.load_body(record.execution_id) if self.store else None
             if stored is not None:
                 graph = self._restored_graph(json.loads(stored[0]))
-                context = context_from_payload(json.loads(stored[1]))
+                context = context_from_payload(
+                    json.loads(stored[1]), policy=self.current_policy
+                )
                 self._pending[record.execution_id] = (graph, context)
                 self._records[record.execution_id] = self._stamp(record)
                 self.store.save_record(self._records[record.execution_id])

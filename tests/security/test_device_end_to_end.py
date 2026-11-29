@@ -645,3 +645,89 @@ class TestThePolicyFileIsNotAModelWritableTarget(unittest.TestCase):
         workspace = tempfile.mkdtemp(prefix="policy-outside-")
         self.addCleanup(shutil.rmtree, workspace, True)
         self.assertEqual(_policy_protected_names(_Config(), workspace), ())
+
+
+class TestATightenedPolicyReachesAPendingApproval(unittest.TestCase):
+    """Found by audit: a run restored after a restart resumed under its stored policy.
+
+    `reconcile_interrupted` rebuilt the context from the payload it had saved when the run
+    was parked — including that moment's rules. An operator who tightened the policy in
+    between would still see the old action run on approval. An approval says yes to an
+    operation; it does not restore the policy that was in force when the question was
+    asked. The restored context now takes the policy in force now, and denies everything
+    if the caller cannot say what that is.
+    """
+
+    def _parked_under_allow(self) -> tuple[str, str]:
+        from actionmesh.core.executor.engine import ExecutionEngine
+        from actionmesh.core.graph.builder import graph_from_actions
+        from actionmesh.core.permissions import PermissionGrant, PolicyContext
+        from actionmesh.core.permissions.engine import PolicyEngine
+        from actionmesh.core.registry.registry import ActionRegistry
+        from actionmesh.protocol.models import Identity, Policy, PolicyRule, RiskLevel
+        from tests.unit.test_durable_execution import MockProvider, run
+
+        store_path = os.path.join(tempfile.mkdtemp(prefix="policy-tighten-"), "e.db")
+        self.addCleanup(shutil.rmtree, os.path.dirname(store_path), True)
+        from actionmesh.core.storage import SQLiteStore
+
+        store = SQLiteStore(store_path)
+        self.addCleanup(store.close)
+        graph = graph_from_actions(
+            [{"type": "payment.prepare", "parameters": {"recipient": "alex", "amount": 5}}]
+        )
+        context = PolicyContext(
+            actor=Identity(id="payer"),
+            grants=[PermissionGrant(scope="payment.prepare", max_risk=RiskLevel.CRITICAL)],
+            policy=Policy(rules=[PolicyRule(action="payment.prepare", decision="ask")]),
+        )
+        first = ExecutionEngine(ActionRegistry.with_seeds(), PolicyEngine(), [MockProvider()], store=store)
+        parked = run(first.execute(graph, context))
+        self.addCleanup(lambda: None)
+        return store_path, parked.execution_id
+
+    def test_a_run_parked_under_ask_does_not_resume_after_the_policy_denies(self) -> None:
+        from actionmesh.core.executor.engine import ExecutionEngine
+        from actionmesh.core.permissions.engine import PolicyEngine
+        from actionmesh.core.registry.registry import ActionRegistry
+        from actionmesh.core.storage import SQLiteStore
+        from actionmesh.protocol.models import Policy, PolicyRule
+        from tests.unit.test_durable_execution import MockProvider, run
+
+        store_path, execution_id = self._parked_under_allow()
+        reopened = SQLiteStore(store_path)
+        self.addCleanup(reopened.close)
+        second = ExecutionEngine(ActionRegistry.with_seeds(), PolicyEngine(), [MockProvider()], store=reopened)
+        # The operator has since denied this action.
+        second.current_policy = Policy(rules=[PolicyRule(action="payment.prepare", decision="deny")])
+        run(second.reconcile_interrupted())
+        waiting = second.awaiting_approval()
+        self.assertEqual([item["execution_id"] for item in waiting], [execution_id])
+        from actionmesh.protocol.models import ActionState, ApprovalRequest
+
+        action_id = waiting[0]["actions"][0]["action_id"]
+        second.submit_approval(ApprovalRequest(action_id=action_id, status="approved"))
+        resumed = run(second.resume(execution_id))
+        assert resumed is not None
+        self.assertIs(resumed.state, ActionState.DENIED,
+                      "the tightened policy must refuse the resumed operation")
+
+    def test_an_engine_that_cannot_say_the_current_policy_denies(self) -> None:
+        from actionmesh.core.executor.engine import ExecutionEngine
+        from actionmesh.core.permissions.engine import PolicyEngine
+        from actionmesh.core.registry.registry import ActionRegistry
+        from actionmesh.core.storage import SQLiteStore
+        from actionmesh.protocol.models import ActionState, ApprovalRequest
+        from tests.unit.test_durable_execution import MockProvider, run
+
+        store_path, execution_id = self._parked_under_allow()
+        reopened = SQLiteStore(store_path)
+        self.addCleanup(reopened.close)
+        second = ExecutionEngine(ActionRegistry.with_seeds(), PolicyEngine(), [MockProvider()], store=reopened)
+        run(second.reconcile_interrupted())
+        action_id = second.awaiting_approval()[0]["actions"][0]["action_id"]
+        second.submit_approval(ApprovalRequest(action_id=action_id, status="approved"))
+        resumed = run(second.resume(execution_id))
+        assert resumed is not None
+        self.assertIs(resumed.state, ActionState.DENIED,
+                      "without a current policy the safe answer is to deny")

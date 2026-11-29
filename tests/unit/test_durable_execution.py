@@ -281,6 +281,9 @@ class TestParkedApprovalSurvivesTheRestart(_DurableCase):
 
         reopened = self.store()
         second = self.engine(MockProvider(), owner="proc-b", store=reopened)
+        # The policy in force now. A restored run resumes under this, not under the
+        # policy it was parked with — tightening the rules must reach a pending approval.
+        second.current_policy = context.policy
         summary = run(second.reconcile_interrupted())
         self.assertEqual(summary["interrupted"], 0, "a parked run was declared lost")
         self.assertEqual(summary["preserved"], 1)
