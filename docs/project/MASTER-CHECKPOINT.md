@@ -177,6 +177,14 @@ Found by reviewing the routes against `/execute`, not by a test failing.
    context now takes the policy in force now; an engine that cannot say what that is
    restores the deny-everything policy. Stored grants are kept, and authorization runs
    again over them, so a revoked consent still refuses.
+6. **The orchestrator substituted an allow for an empty policy.** `_context_for` replaced
+   an empty policy with `ALLOW` for the step's action type, so a deployment with no policy
+   file (allowed nothing) could still run a HIGH-risk write subject to approval. The
+   caller's policy is now what runs. This is on the path every voice session and manual
+   automation uses, found by the independent route audit and confirmed live.
+7. **The automation run route built its context without the standing policy**, so `_context`
+   fell back to an empty policy and every saved automation was denied under a configured
+   deployment. It passes the standing policy now.
 
 ### Authority checks that hold (verified, not assumed)
 
@@ -190,6 +198,8 @@ Found by reviewing the routes against `/execute`, not by a test failing.
 - A policy tightened after a run parked reaches its approval: the resumed run is denied,
   and an engine with no current policy denies too (negative control: restoring the
   pre-fix stored-policy behaviour fails both tests).
+- An empty policy denies a session step and writes nothing (negative control: restoring
+  the blanket-allow substitution fails it).
 
 ## Durable RealityFork (2026-11-29)
 
