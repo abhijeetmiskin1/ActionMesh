@@ -596,3 +596,52 @@ class TestPhoneControlsLaptop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestThePolicyFileIsNotAModelWritableTarget(unittest.TestCase):
+    """A standing policy file inside the workspace must not be editable by a capability.
+
+    Found by audit: `Workspace` confines a path to the root and refuses denied names, but
+    an ordinary filename passed, so a model-generated `device.files.edit` could rewrite
+    the policy it is judged by and widen its own authority at the next restart.
+    """
+
+    def test_a_policy_file_in_the_workspace_is_denied_to_file_capabilities(self) -> None:
+        import json
+
+        from actionmesh.agent.files import FilesEngine
+        from actionmesh.agent.paths import Workspace
+        from actionmesh.api import _policy_protected_names
+        from actionmesh.providers.base import ProviderError
+
+        workspace = tempfile.mkdtemp(prefix="policy-ws-")
+        self.addCleanup(shutil.rmtree, workspace, True)
+        policy_path = os.path.join(workspace, "policy.json")
+        with open(policy_path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"rules": []}))
+
+        class _Config:
+            policy_file = policy_path
+
+        protected = _policy_protected_names(_Config(), workspace)
+        self.assertEqual(protected, ("policy.json",))
+
+        engine = FilesEngine(Workspace(workspace, extra_denied=protected))
+        with self.assertRaises(ProviderError):
+            engine.edit(
+                "policy.json", '"rules":[]',
+                '"rules":[{"action":"*","decision":"allow"}]',
+            )
+        with open(policy_path, encoding="utf-8") as handle:
+            self.assertEqual(json.loads(handle.read()), {"rules": []},
+                             "the policy was not rewritten")
+
+    def test_a_policy_file_outside_the_workspace_adds_no_denial(self) -> None:
+        from actionmesh.api import _policy_protected_names
+
+        class _Config:
+            policy_file = "/etc/actionmesh/policy.json"
+
+        workspace = tempfile.mkdtemp(prefix="policy-outside-")
+        self.addCleanup(shutil.rmtree, workspace, True)
+        self.assertEqual(_policy_protected_names(_Config(), workspace), ())

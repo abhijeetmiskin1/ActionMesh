@@ -629,6 +629,27 @@ def _service_status_now(continuum: Any, device_id: str) -> dict[str, Any]:
     return observed
 
 
+def _policy_protected_names(config: Any, workspace_root: str) -> tuple[str, ...]:
+    """Names inside the workspace that a file capability must never touch.
+
+    Only the configured policy file's own basename, and only when that file actually
+    lives under the workspace root. Denying it by name is enough because the workspace
+    matches on any path component: a file at ``<root>/deploy/policy.json`` is denied
+    whether it is reached as ``deploy/policy.json`` or ``policy.json``. A machine whose
+    policy file lives outside the workspace adds nothing, so its workspace is unchanged.
+    """
+    path = str(getattr(config, "policy_file", "") or "").strip()
+    if not path or not workspace_root:
+        return ()
+    try:
+        policy_path = Path(path).resolve()
+        root = Path(workspace_root).resolve()
+        policy_path.relative_to(root)
+    except (OSError, ValueError):
+        return ()
+    return (policy_path.name,)
+
+
 async def _reconcile_missions(app: FastAPI) -> None:
     """Say what can honestly be said about missions a previous process left behind.
 
@@ -1299,7 +1320,15 @@ def create_app(
         # simulated, in that order.
         if not any(provider.name == PROVIDER for provider in engine.providers):
             workspace = (
-                Workspace(agent.config.workspace_root)
+                Workspace(
+                    agent.config.workspace_root,
+                    # The standing policy file is the deployment's authority. If an
+                    # operator happens to keep it inside the workspace, no file capability
+                    # may rewrite it — a model-generated edit that widened the rules would
+                    # be privilege escalation through an ordinary edit. Denying the
+                    # configured path is precise; it does not depend on the file's name.
+                    extra_denied=_policy_protected_names(app_config, agent.config.workspace_root),
+                )
                 if agent.config.workspace_root
                 else None
             )
