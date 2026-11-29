@@ -81,6 +81,7 @@ acceptance in one app instance — see "Evidence state" below.
 | Legacy ledger migration, reused-pid refusal | `VERIFIED_LIVE` — 15/15, `scripts/acceptance/legacy_ledger_live.py` |
 | Cross-mission resource coordination | `VERIFIED_LIVE` — 13/13, `scripts/acceptance/cross_mission_coordination_live.py` |
 | CausalXRay incident lifecycle with recovery outcome | `VERIFIED_LIVE` — 16/16, `scripts/acceptance/incident_lifecycle_live.py` |
+| Dependency-aware recovery, three-service chain | `VERIFIED_LIVE` — 38/38, `scripts/acceptance/dependency_recovery_live.py` |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
 | Start-up grace | `VERIFIED_UNIT` (simulated clock) plus the live slow-start scenario |
 
@@ -413,12 +414,65 @@ recorder call fails 3 of them.
 Regression: suite 2572 passed, ruff and mypy clean; coordination 13/13, identity 31/31,
 revision 23/23, managed recovery 31/31, and no orphaned children.
 
+## Dependency-aware recovery (2026-11-30)
+
+E-01..E-06. Three genuine services, each whose health really depends on the one below:
+
+    frontend → backend → upstream
+
+Every service probes its dependency's health endpoint on each request, so stopping the
+upstream breaks the backend with a real 503 and the backend breaks the frontend — no
+status is assigned by hand anywhere.
+
+### The claim, proven: `scripts/acceptance/dependency_recovery_live.py` — 38/38
+
+Baseline: three managed processes (`proc_0001/0002/0003`), all three endpoints 200, all
+three missions `met`, two `depends_on` edges persisted. Stop only the upstream (approved,
+through the capability) — no downstream process is killed. The backend then answers
+`503 dependency unreachable` and the frontend `503` through the chain, while their
+**processes stay the originals**. All three missions observe `violated`, incidents open,
+and the graph reads `backend-svc → upstream-svc`, `frontend-svc → backend-svc`.
+
+The dependency gate blocks both downstream repairs (their missions name the down
+dependency and perform **no** effect — a parked approval is not a cascade). One approved
+upstream repair restarts it: `proc_0001 → proc_0004`. Then:
+
+| Process | Before → after |
+|---|---|
+| upstream | `proc_0001 → proc_0004` (replaced, correct) |
+| backend | `proc_0002 → proc_0002` (**unchanged**) |
+| frontend | `proc_0003 → proc_0003` (**unchanged**) |
+
+All three missions return to `met`, and the upstream incident records its recovery.
+
+### Four defects found by building it — three pre-existing
+
+1. **The dependency gate never fired.** `_service_status_now` called `asyncio.run`,
+   which raises `RuntimeError: cannot be called from a running event loop` on the
+   approval-resume path. `_blocked_by_dependency` swallowed the exception into `None`,
+   so the check that refuses to repair a service whose dependency is down was disabled
+   entirely — and indistinguishable from one with nothing to report. It now drives the
+   coroutine on its own loop when one is already running, and records its failure on the
+   runtime view (`recovery.dependency_error`) instead of swallowing it.
+2. **A stale process row could override the live one.** A restart leaves the old stopped
+   row beside the new running one under the same label; `observed_service_states` took
+   the last, so a dead row could report a live service as down. A running row now wins.
+3. **The graph was populated but unreadable.** There was no route at all; the first
+   version of the new one filtered on a flat `source_key` the stored payload does not
+   have, so every project appeared to have no relationships.
+4. **My own acceptance bound all three services to one port.** Each wrote `proj/svc.py`,
+   so two thirds died on "port already occupied" — the chain was testing that collision,
+   not the dependency. Each service now has its own directory and program.
+
+Unit coverage: `TestAStaleRowDoesNotOverrideTheLiveOne` (3 tests); control fails when the
+running-row preference is removed. Regression: suite 2572 passed, ruff and mypy clean.
+
 ## Next executable requirement
 
-**Dependency-aware recovery** (E-01..E-06). `ResourceGraph`, `blocking_dependency` and
-`states_by_service_id` exist and are unit-tested, and the recovery runner already refuses
-a repair blocked by a downed dependency — but no acceptance has ever observed a real
-downstream failure caused by a real upstream one.
+**Complete ProofRoute recovery receipts** (E-01..E-07). The receipt already binds mission,
+incident, proposal, attempt, execution and before/after observations; dependency-aware
+recovery needs to record which resource was repaired and which downstream resources were
+observed unchanged, so a receipt cannot imply a downstream mission repaired itself.
 
 The journal work earlier listed here is done: `actionmesh/voiceos/effect_journal.py`
 records intent and captures before dispatch, and the apply route calls it.

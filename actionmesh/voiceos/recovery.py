@@ -367,6 +367,9 @@ class RecoveryRunner:
         #: the project store and the latest service status, and a runner that read them
         #: itself would be a second place that decides what a dependency is.
         self.dependency_check = dependency_check
+        #: Why the last dependency check could not answer, when it could not. Kept so a
+        #: gate that never fires is distinguishable from one with nothing to say.
+        self.last_dependency_error: str = ""
 
     def _blocked_by_dependency(self, mission: Mission) -> dict[str, Any] | None:
         """A declared dependency that is observed down, or ``None``.
@@ -374,12 +377,18 @@ class RecoveryRunner:
         Best-effort and fail-open *on inability to check*, fail-closed on evidence: a
         check that raises says nothing about the dependency and does not block, while a
         check that answers "this one is stopped" does.
+
+        A failure is recorded rather than swallowed. It used to vanish, which made a
+        dependency gate that never fired indistinguishable from one that had nothing to
+        say — and an unverified status read is exactly the case that silently disabled
+        this protection.
         """
         if not callable(self.dependency_check):
             return None
         try:
             return self.dependency_check(mission)
-        except Exception:
+        except Exception as exc:
+            self.last_dependency_error = f"{type(exc).__name__}: {exc}"
             return None
 
     def _persist(self, record: RecoveryAttempt) -> None:

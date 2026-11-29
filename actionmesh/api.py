@@ -856,13 +856,14 @@ def _mission_fields(payload: dict[str, Any], *, device_id: Callable[[], str]) ->
 def _service_status_now(continuum: Any, device_id: str) -> dict[str, Any]:
     """The process state of every managed server, read now through the real capability.
 
-    The coordinator's cycle runs in a worker thread, so there is no event loop here; the
-    observation is a real ``device.server.status`` execution run through the same
-    continuum path every other read uses, and only its verified observed fields are
-    returned. A run that fails or is not independently verified raises, which the caller
-    treats as "could not check" rather than as evidence.
+    Called from a coordinator worker thread *and*, on the recovery path that resumes
+    through the approval route, from the event loop. ``asyncio.run`` is only legal in
+    the first, so the coroutine is driven on its own loop in a thread when one is
+    already running. That path used to raise, and the dependency gate swallowed it —
+    so the check that refuses to repair a service whose dependency is down never fired.
     """
     import asyncio
+    import concurrent.futures
 
     from actionmesh.voiceos.continuum import GoalContract, GoalState
 
@@ -870,7 +871,18 @@ def _service_status_now(continuum: Any, device_id: str) -> dict[str, Any]:
         contract=GoalContract(description="Read managed service state"),
         device_id=device_id,
     )
-    step = asyncio.run(continuum.run_action(probe, "device.server.status", {}))
+
+    def _run() -> Any:
+        return asyncio.run(continuum.run_action(probe, "device.server.status", {}))
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        step = _run()
+    else:
+        # Already on a loop: run the coroutine where it can own one.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            step = pool.submit(_run).result()
     if step.verified is not True:
         raise RuntimeError("the service status read was not independently verified")
     observed = step.observed or {}
@@ -3432,6 +3444,11 @@ def create_app(
                 # Recovery needs dispatch adapters and at least one repair capability.
                 "ready": getattr(app.state, "mission_recovery", None) is not None,
                 "dispatches": getattr(app.state, "mission_recovery", None) is not None,
+                # Why the last dependency check could not answer. A gate that silently
+                # fails open is indistinguishable from one with nothing to report.
+                "dependency_error": str(
+                    getattr(app.state, "mission_dependency_error", "") or ""),
+                "dependency_last": getattr(app.state, "mission_dependency_last", None),
                 # Resources currently held by a consequential operation. A person looking
                 # at "why is my repair waiting" needs the answer, not a guess.
                 "resources_in_use": _held_resources(store),
@@ -4296,13 +4313,23 @@ def create_app(
                 return None
             try:
                 status = _service_status_now(app.state.continuum, _voiceos_local_device_id())
-            except Exception:
+            except Exception as exc:
+                # Recorded on the runner, not swallowed: a gate that cannot look must
+                # be distinguishable from one that looked and found nothing, or the
+                # protection can be disabled entirely without anyone noticing.
+                app.state.mission_dependency_error = f"{type(exc).__name__}: {exc}"
                 return None
+            app.state.mission_dependency_error = ""
             siblings = project_goal_store.list_services(service["project_id"])
             states = states_by_service_id(observed_service_states(status), siblings)
-            return blocking_dependency(
+            blocked = blocking_dependency(
                 project_goal_store, service=service, observed_states=states,
             )
+            app.state.mission_dependency_last = {
+                "resource": resource, "depends_on": list(service["depends_on"]),
+                "observed": states, "blocked": bool(blocked),
+            }
+            return blocked
 
         recovery_runner = RecoveryRunner(
             store=app.state.mission_store,
@@ -4683,6 +4710,44 @@ def create_app(
             "current_revision": int(service.get("revision") or 1),
             "current_digest": service.get("revision_digest") or "",
             "revisions": project_goal_store.list_service_revisions(service_id),
+        }
+
+    @app.get("/api/v1/projects/{project_id}/resources")
+    def project_resources(request: Request, project_id: str) -> dict[str, Any]:
+        """The resource relationships this project's own registrations establish.
+
+        Scoped by construction: only edges whose source is one of this project's
+        services are returned, so a node key from another project can never be reached
+        by editing the path. Provenance travels with every edge, because "configured"
+        and "inferred" are different claims and a reader must be able to tell them
+        apart — an inferred relationship never authorises a repair.
+
+        Read-only. It reads what the coordinator already populated; it never writes.
+        """
+        _projects_local(request)
+        project = project_goal_store.get_project(project_id)
+        if project is None or project["archived_at"] is not None:
+            raise HTTPException(status_code=404, detail="project not found")
+        allowed = {
+            str(row["service_id"]) for row in project_goal_store.list_services(project_id)
+        }
+        # The stored payload is a nested dict (`source: {kind, identity, …}`), not the
+        # flat `source_key` the SQL columns use. Filtering on the column name returned
+        # nothing at all — every project looked like it had no relationships.
+        edges = [
+            edge for edge in project_goal_store.resource_edges()
+            if str((edge.get("source") or {}).get("identity") or "") in allowed
+        ]
+        return {
+            "project_id": project_id,
+            "edges": edges,
+            "count": len(edges),
+            "services": [
+                {"service_id": row["service_id"], "name": row["name"],
+                 "revision": int(row.get("revision") or 1),
+                 "depends_on": list(row.get("depends_on") or [])}
+                for row in project_goal_store.list_services(project_id)
+            ],
         }
 
     @app.get("/api/v1/projects/{project_id}/status")

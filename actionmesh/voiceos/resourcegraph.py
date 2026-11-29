@@ -215,6 +215,12 @@ def observed_service_states(status_payload: dict[str, Any]) -> dict[str, str]:
     :func:`states_by_service_id` turns it into the id-keyed form
     :func:`blocking_dependency` expects. Rows without a recognisable state are skipped
     rather than guessed at.
+
+    A restart leaves the previous row behind, so one label can appear twice — a stopped
+    historical process and the running one that replaced it. Taking the last row meant
+    whichever happened to be written last decided the answer, and a dead row could
+    report a live service as down. A running row is the current process and wins; among
+    equally-live rows the last one still wins, since they describe the same state.
     """
     states: dict[str, str] = {}
     for row in status_payload.get("servers") or []:
@@ -222,8 +228,14 @@ def observed_service_states(status_payload: dict[str, Any]) -> dict[str, str]:
             continue
         name = str(row.get("label") or row.get("name") or "")
         state = str(row.get("process_state") or row.get("state") or "")
-        if name and state:
-            states[name] = state
+        if not name or not state:
+            continue
+        prior = states.get(name)
+        if prior == "running" and state != "running":
+            # A live row already answered for this label; a stale sibling row must not
+            # overwrite it.
+            continue
+        states[name] = state
     return states
 
 

@@ -141,5 +141,41 @@ class TestSerialization(unittest.TestCase):
         self.assertIsNone(Ref.from_dict({"kind": "file", "identity": ""}))
 
 
+class TestAStaleRowDoesNotOverrideTheLiveOne(unittest.TestCase):
+    """A restart leaves the previous row behind; the running one is the resource.
+
+    Found while building dependency-aware recovery. `device.server.status` returns the
+    old stopped process *and* the new running one under the same label. Taking the last
+    row meant a dead row could report a live service as down — and the dependency gate
+    would then refuse to repair a service whose dependency was actually fine.
+    """
+
+    def test_a_running_row_wins_regardless_of_order(self) -> None:
+        from actionmesh.voiceos.resourcegraph import observed_service_states
+
+        stopped_first = {"servers": [
+            {"label": "api", "state": "stopped"}, {"label": "api", "state": "running"}]}
+        running_first = {"servers": [
+            {"label": "api", "state": "running"}, {"label": "api", "state": "stopped"}]}
+        for payload in (stopped_first, running_first):
+            with self.subTest(payload=payload):
+                self.assertEqual(observed_service_states(payload)["api"], "running")
+
+    def test_two_stopped_rows_both_read_stopped(self) -> None:
+        from actionmesh.voiceos.resourcegraph import observed_service_states
+
+        payload = {"servers": [
+            {"label": "api", "state": "stopped"}, {"label": "api", "state": "exited"}]}
+        self.assertEqual(observed_service_states(payload)["api"], "exited")
+
+    def test_distinct_labels_are_unaffected(self) -> None:
+        from actionmesh.voiceos.resourcegraph import observed_service_states
+
+        payload = {"servers": [
+            {"label": "api", "state": "running"}, {"label": "web", "state": "stopped"}]}
+        states = observed_service_states(payload)
+        self.assertEqual(states, {"api": "running", "web": "stopped"})
+
+
 if __name__ == "__main__":
     unittest.main()
