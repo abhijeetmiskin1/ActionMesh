@@ -157,8 +157,7 @@ Found by reviewing the routes against `/execute`, not by a test failing.
    `file.write` consent — while `/execute` of the same capability was denied. The
    session runner had the same shape through a persisted `run_policy`. Fixed: every
    consequential route passes the standing policy, a payload policy is refused, and
-   `run_policy` is removed from the model. 70 tests depended on the old shape and were
-   repaired to install a policy and a consent, which is what a deployment does.
+   `run_policy` is removed from the model.
 2. **`device.files.create` overwrote existing files.** It opened `O_TRUNC`, so creating
    an existing path destroyed its content and reported "created" — while a preview of the
    same plan refuses exactly that. It now opens `O_EXCL` and refuses with a typed
@@ -167,6 +166,31 @@ Found by reviewing the routes against `/execute`, not by a test failing.
    binding back to `pending` while dropping the parked execution, so the action offered
    an approval that could no longer happen. A refusal now records `refused` and stays
    closed.
+4. **The standing policy file was writable by a file capability.** `Workspace` confines a
+   path to the root and refuses denied names, but an ordinary filename passed, so a
+   model-generated `device.files.edit` could rewrite the policy it is judged by and widen
+   its authority at the next restart. The workspace now denies the configured policy
+   file's basename when that file lives under the root.
+
+### Authority checks that hold (verified, not assumed)
+
+- An explicit `deny` in the standing policy refuses a recovery proposal even for an
+  APPROVAL_REQUIRED mission; a mission's recovery mode does not override policy.
+- `allow` in policy plus no consent still refuses — policy permits, consent authorizes.
+- A stored session written before `run_policy` was removed drops the field on load, so
+  historical data cannot become current authority.
+- Denied basenames (`.env` and the rest) are refused for edit, create and trash, not
+  only for reads.
+
+## Durable RealityFork (2026-11-29)
+
+The apply now records each operation's intent and captures the content an undo would
+restore **before** dispatching, and records the observed result after, in the mission
+store. An operation whose result was never observed settles `uncertain`, never applied,
+so it cannot be compensated from a guess. `compensation_eligibility` refuses on unknown
+effect, newer change, revoked authority or expired capture — each with its own reason —
+and survives a restart because nothing reads memory. A negative control that skips the
+capture write fails four tests, including restart eligibility.
 
 ## Remaining (not started or partial)
 
