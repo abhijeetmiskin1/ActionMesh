@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import secrets
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -70,6 +71,7 @@ from actionmesh.agent.processes import (
     continuum_http_ready,
     is_listening,
     loopback_http_observation,
+    observe_process,
     stop_group,
 )
 from actionmesh.agent.projects import scan as scan_projects
@@ -2463,9 +2465,23 @@ class LaptopProvider(ActionProvider):
                 continue
             if stop_group(record, grace_s=grace_s):
                 stopped.append(handle)
-                self._save_row(row["action_id"], state="stopped", ended_at=datetime.now(UTC).isoformat())
+                self._save_row(row["action_id"], state="stopped",
+                               ended_at=datetime.now(UTC).isoformat())
             else:
-                unconfirmed.append(handle)
+                # `stop_group` returns whether it *observed* the group gone, not a failure
+                # flag. A child that exits during the grace can be collected by its own
+                # parent before the next observation, so "not observed gone" is not the
+                # same as "still running". Ask once more, allowing for that window.
+                for _ in range(10):
+                    if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
+                        break
+                    time.sleep(0.05)
+                if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
+                    stopped.append(handle)
+                    self._save_row(row["action_id"], state="stopped",
+                                   ended_at=datetime.now(UTC).isoformat())
+                else:
+                    unconfirmed.append(handle)
         return {"stopped": stopped, "already_gone": already_gone, "unconfirmed": unconfirmed}
 
     def _observe_gui(

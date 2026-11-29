@@ -76,6 +76,9 @@ acceptance in one app instance — see "Evidence state" below.
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Managed-process adoption across a backend restart | `VERIFIED_LIVE` — 20/20, `scripts/acceptance/managed_process_restart_live.py`, two uvicorn processes |
 | Durable attempt identity, two repair cycles, interrupted attempt across restart | `VERIFIED_LIVE` — 31/31, `scripts/acceptance/durable_attempt_identity_live.py` |
+| Service-definition revisions and stale-approval refusal | `VERIFIED_LIVE` — 23/23, `scripts/acceptance/service_revision_live.py` |
+| Adopted-process stop, signal-time identity | `VERIFIED_LIVE` — 10/10, `scripts/acceptance/adopted_process_stop_live.py` |
+| Legacy ledger migration, reused-pid refusal | `VERIFIED_LIVE` — 15/15, `scripts/acceptance/legacy_ledger_live.py` |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
 | Start-up grace | `VERIFIED_UNIT` (simulated clock) plus the live slow-start scenario |
 
@@ -277,12 +280,60 @@ Defects found by building it:
 
 Unit/integration coverage: `tests/integration/test_service_revisions.py` (6 tests).
 
+## Native identity: PID reuse and signal-time safety (2026-11-29)
+
+NI-03/NI-04. The identity primitive was already sound — the kernel's creation instant,
+microsecond resolution on macOS, boot id + start ticks on Linux — and `observe_process`
+already refused a reused pid. The gaps were at the signalling boundary.
+
+**Two real defects, both on the path that kills things:**
+
+1. **`_kill_group` signalled with no identity check at all.** It took `pgid or pid` and
+   called `os.killpg`. A reused pid, or a reused *group id*, was therefore a way to make
+   this agent kill an entire process group it never started. It now revalidates
+   immediately before signal and refuses a record with no identity to check.
+2. **`stop_group` revalidated only at entry.** During the grace period the process can
+   exit and its group id be reused; the SIGKILL escalation then fired on the earlier
+   reading. Each signal is now revalidated separately.
+
+Also fixed: `stop_execution` reported a child that had already exited during the grace as
+`unconfirmed` even when the kernel said it was gone. **That defect was introduced by my
+own earlier edit in this same session** and is the reason the positive acceptance below
+caught it — the record said "not confirmed stopped" while the process was in fact
+terminated (`returncode=-15`).
+
+### Acceptance: `scripts/acceptance/adopted_process_stop_live.py` — 10/10
+
+A real disposable child, a real ledger row, adoption by a replacement provider with no
+local transport, then the real `stop_execution` path the engine uses for inherited work:
+reports `stopped`, the kernel confirms the child terminated, the endpoint is gone, the
+ledger agrees, and a second stop says `already_gone` rather than signalling again.
+
+### Acceptance: `scripts/acceptance/legacy_ledger_live.py` — 15/15
+
+A hand-built schema-v4 database (exactly the table the previous build wrote) is upgraded
+to v5 by the real migration: the column is added, the historical row is preserved, its
+missing label **stays missing rather than being inferred**, and reconciliation refuses to
+adopt it. The opposite half is covered too: a complete current row is still adopted, and
+a row naming the same live pid with a different start instant is reported `gone` and not
+adopted — while the substitute process is never signalled.
+
+Unit coverage: `tests/unit/test_processes.py::TestASignalIsRevalidatedAtTheBoundary` (5
+tests), all against a real substitute process. Negative controls: removing the
+group-kill revalidation fails 2 of them; removing the per-signal check fails the
+grace-race test. The first attempt at that control *passed*, which showed the test was
+guarding the entry check rather than the window it claims — the test was rewritten to
+substitute a `_revalidate` that turns to GONE part-way through the grace.
+
+Regression: suite 2553 passed, ruff and mypy clean; adoption 20/20, durable identity
+31/31, revision 23/23 unchanged.
+
 ## Next executable requirement
 
-**PID-reuse and signal-time identity acceptance** (NI-03/NI-04): a matching PID with a
-different native start instant must not authorise adoption, stop or a signal. The kernel
-identity check exists and is unit-tested; no acceptance exercises substitution of a
-reused identity end to end.
+**Cross-mission resource coordination** (C-01..C-06). Per-mission leases do not stop two
+missions from targeting one service; the provider refuses a second start of a running
+server, but that is a capability check, not resource-level coordination. Nothing yet
+serialises an autonomous repair against a manual operation or a definition change.
 
 The journal work earlier listed here is done: `actionmesh/voiceos/effect_journal.py`
 records intent and captures before dispatch, and the apply route calls it.

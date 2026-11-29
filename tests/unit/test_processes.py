@@ -12,11 +12,14 @@ import asyncio
 import contextlib
 import os
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from unittest import mock
 from unittest.mock import patch
 
 from actionmesh.agent.commands import CommandPolicy
@@ -28,6 +31,7 @@ from actionmesh.agent.processes import (
     TERMINATED,
     TRIM_MARKER,
     ProcessObservation,
+    ProcessRecord,
     ProcessRegistry,
     is_listening,
     loopback_http_observation,
@@ -620,6 +624,142 @@ class TestAnAdoptedChildIsManagedLikeAnyOther(_Spawn):
             self.fail("the record says stopped but the process is still running")
         self.assertIsNotNone(survivor.returncode)
 
+
+class TestASignalIsRevalidatedAtTheBoundary(unittest.TestCase):
+    """The last moment before a signal is the only moment that matters.
+
+    A record's identity was established when the child was adopted. Between then and
+    the signal the process can exit and its pid — and its *group id* — be reused by an
+    unrelated session. Signalling on the earlier reading is how this agent would kill
+    something it never started. Both stop paths are checked here against a substitute
+    process that really is running under the stale number.
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="signal-boundary-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.victim = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        self.addCleanup(self._reap_victim)
+
+    def _reap_victim(self) -> None:
+        if self.victim.poll() is None:
+            self.victim.kill()
+        with contextlib.suppress(Exception):
+            self.victim.wait(timeout=10)
+
+    def _stale_record(self) -> ProcessRecord:
+        """A record naming the victim's pid with an identity that is not the victim's.
+
+        This is exactly what a reused pid looks like: the number is live, the start
+        instant is not the one recorded.
+        """
+        from actionmesh.agent.processes import process_identity
+
+        real = process_identity(self.victim.pid) or ""
+        # Same numerical pid, a different process instance: the start instant differs.
+        forged = real.rsplit(":", 2)[0] + ":1.000001:1"
+        return ProcessRecord(
+            process_id="proc_stale", kind="server", label="api", command="python3",
+            pid=self.victim.pid, identity=forged, pgid=self.victim.pid,
+        )
+
+    def test_a_reused_pid_is_not_signalled_by_the_group_kill(self) -> None:
+        from actionmesh.agent.processes import _kill_group
+
+        sent = _kill_group(self._stale_record())
+        self.assertFalse(sent, "a signal was sent to a process this agent did not start")
+        # The substitute is still running, which is the evidence that matters.
+        self.assertIsNone(self.victim.poll(), "the unrelated process was killed")
+        try:
+            os.kill(self.victim.pid, 0)
+        except OSError:  # pragma: no cover - the victim died
+            self.fail("the substitute process is gone after a refused signal")
+
+    def test_a_reused_pid_is_not_signalled_by_the_stop_path(self) -> None:
+        from actionmesh.agent.processes import stop_group
+
+        self.assertFalse(stop_group(self._stale_record(), grace_s=0.5))
+        self.assertIsNone(self.victim.poll(), "the unrelated process was killed")
+
+    def test_a_record_with_no_identity_is_never_signalled(self) -> None:
+        # No identity cannot be revalidated. Refusing is the fail-closed answer; the
+        # caller reports the stop as unconfirmed rather than inventing one.
+        from actionmesh.agent.processes import _kill_group, stop_group
+
+        record = ProcessRecord(
+            process_id="proc_noid", kind="server", label="api", command="python3",
+            pid=self.victim.pid, identity=None, pgid=self.victim.pid,
+        )
+        self.assertFalse(_kill_group(record))
+        self.assertFalse(stop_group(record, grace_s=0.5))
+        self.assertIsNone(self.victim.poll())
+
+    def test_the_matching_process_is_still_stopped(self) -> None:
+        # The control's other half: the gate must not block a legitimate stop.
+        from actionmesh.agent.processes import process_identity, stop_group
+
+        record = ProcessRecord(
+            process_id="proc_ours", kind="server", label="api", command="python3",
+            pid=self.victim.pid, identity=process_identity(self.victim.pid),
+            pgid=self.victim.pid,
+        )
+        self.assertTrue(stop_group(record, grace_s=5.0))
+        self.victim.wait(timeout=10)
+        self.assertIsNotNone(self.victim.returncode)
+
+    def test_identity_changing_during_the_grace_stops_the_escalation(self) -> None:
+        """The window the per-signal check exists for.
+
+        The process is ours when the stop begins. It exits during the grace, and by the
+        time the escalation would fire the number can belong to someone else. Revalidating
+        only at entry leaves that window open, so this substitutes a `revalidate` that
+        reports the process gone part-way through and checks that SIGKILL is never sent.
+        """
+        from actionmesh.agent import processes as module
+
+        notes: list[int] = []
+        original = module._revalidate
+
+        class _Refusing:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def killpg(self, target: int, sig: int) -> None:
+                notes.append(sig)
+
+        def fake_revalidate(record: ProcessRecord) -> str:
+            del record
+            fake.calls += 1
+            # First call admits it; every later call says the identity is gone.
+            return module.ProcessObservation.RUNNING if fake.calls == 1 else (
+                module.ProcessObservation.GONE
+            )
+
+        fake = _Refusing()
+        fake.calls = 0
+        record = ProcessRecord(
+            process_id="proc_race", kind="server", label="api", command="python3",
+            pid=self.victim.pid, identity=process_identity_or_none(self.victim.pid),
+            pgid=self.victim.pid,
+        )
+        self.assertTrue(record.identity, "the fixture needs a real identity")
+        with mock.patch.object(module, "_revalidate", fake_revalidate), \
+                mock.patch.object(module.os, "killpg", fake.killpg):
+            module.stop_group(record, grace_s=0.3)
+        try:
+            self.assertNotIn(signal.SIGKILL, notes,
+                             "an escalation was sent after identity changed")
+        finally:
+            module._revalidate = original
+
+
+def process_identity_or_none(pid: int | None) -> str | None:
+    from actionmesh.agent.processes import process_identity
+
+    return process_identity(pid)
 
 
 if __name__ == "__main__":

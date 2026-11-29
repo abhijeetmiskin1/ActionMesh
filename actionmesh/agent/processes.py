@@ -223,21 +223,39 @@ def _close(process: asyncio.subprocess.Process) -> None:
         cast("Any", process).close()
 
 
-def _kill_group(record: ProcessRecord) -> None:
-    """SIGKILL the process group, from any loop.
+def _revalidate(record: ProcessRecord) -> str:
+    """The kernel's answer about ``record`` immediately before it would be signalled.
+
+    This is the signal-time boundary. A record's identity was established when the
+    child was adopted; between then and the signal the process can exit and its pid be
+    reused, and the group id can be handed to an unrelated session. The group is why
+    this matters more than for a single pid: a stale pgid signals an entire group.
+    """
+    return observe_process(record.pid, record.identity)
+
+
+def _kill_group(record: ProcessRecord) -> bool:
+    """SIGKILL the process group, but only when the kernel still confirms it is ours.
 
     Group, not pid: the point of `start_new_session=True` in the runner was that a dev
     server's helpers go down with it. Killing only the parent would leave the real
     server holding the port, which is the failure that looks like it worked.
+
+    Returns whether a signal was sent. It used to signal unconditionally, which made a
+    reused pid — or a reused group id — a way to have this agent kill something it
+    never started. A record with no identity to check cannot be revalidated, so it is
+    refused rather than trusted: the caller reports the stop as unconfirmed, which is
+    the honest answer.
     """
     target = record.pgid or record.pid
-    if target is None:
-        return
+    if target is None or _revalidate(record) != ProcessObservation.RUNNING:
+        return False
     try:
         os.killpg(target, signal.SIGKILL)
+        return True
     except (ProcessLookupError, PermissionError, OSError):
         # Already gone, or not ours to kill. Either way the record is finished.
-        return
+        return False
 
 
 def stop_group(record: ProcessRecord, *, grace_s: float = 2.0) -> bool:
@@ -254,16 +272,29 @@ def stop_group(record: ProcessRecord, *, grace_s: float = 2.0) -> bool:
     target = record.pgid or record.pid
     if target is None or observe_process(record.pid, record.identity) != ProcessObservation.RUNNING:
         return False
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(target, signal.SIGTERM)
+
+    def _signal(sig: int) -> bool:
+        # Revalidated immediately before *each* signal, not once at entry: the process
+        # may exit during the grace period, and its group id could then be reused by the
+        # time the escalation fires. Signalling on the earlier reading is exactly the
+        # window this exists to close.
+        if _revalidate(record) != ProcessObservation.RUNNING:
+            return False
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(target, sig)
+            return True
+        return False
+
+    _signal(signal.SIGTERM)
     deadline = time.monotonic() + max(0.0, grace_s)
     while time.monotonic() < deadline:
         if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
             return True
         time.sleep(0.02)
+    # Only escalate while the kernel still says this is our process; if it is gone, the
+    # group number may already belong to someone else and must not be signalled.
     if observe_process(record.pid, record.identity) == ProcessObservation.RUNNING:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(target, signal.SIGKILL)
+        _signal(signal.SIGKILL)
     return observe_process(record.pid, record.identity) == ProcessObservation.GONE
 
 
