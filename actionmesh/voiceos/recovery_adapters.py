@@ -189,6 +189,21 @@ class ContinuumExecutor:
             action_id=action_id,
         )
 
+    @staticmethod
+    def resource_key(mission: Any, proposal: Any) -> str:
+        """The stable identity two incompatible operations would contend on.
+
+        The registered service when the repair names one, otherwise a device-scoped
+        reference for the resource. Never the display name: two projects may each have
+        an "api", and a claim on the wrong one would serialise unrelated work.
+        """
+        service_id = str(getattr(proposal, "service_id", "") or "")
+        if service_id:
+            return f"server:{service_id}"
+        resource = str(getattr(proposal, "resource", "") or "")
+        device = str(getattr(mission, "device_id", "") or "")
+        return f"resource:{device}:{resource}" if resource else ""
+
     def _waiting_action_id(self, execution_id: str) -> str:
         """The action id the engine is waiting on, read back from its own report."""
         engine = getattr(self.continuum.orchestrator, "engine", None)

@@ -79,6 +79,7 @@ acceptance in one app instance — see "Evidence state" below.
 | Service-definition revisions and stale-approval refusal | `VERIFIED_LIVE` — 23/23, `scripts/acceptance/service_revision_live.py` |
 | Adopted-process stop, signal-time identity | `VERIFIED_LIVE` — 10/10, `scripts/acceptance/adopted_process_stop_live.py` |
 | Legacy ledger migration, reused-pid refusal | `VERIFIED_LIVE` — 15/15, `scripts/acceptance/legacy_ledger_live.py` |
+| Cross-mission resource coordination | `VERIFIED_LIVE` — 13/13, `scripts/acceptance/cross_mission_coordination_live.py` |
 | Concurrency (lease fencing, one repair per resource, two workers) | `VERIFIED_INTEGRATION` |
 | Start-up grace | `VERIFIED_UNIT` (simulated clock) plus the live slow-start scenario |
 
@@ -328,12 +329,59 @@ substitute a `_revalidate` that turns to GONE part-way through the grace.
 Regression: suite 2553 passed, ruff and mypy clean; adoption 20/20, durable identity
 31/31, revision 23/23 unchanged.
 
+## Cross-mission resource coordination (2026-11-29)
+
+C-01..C-06. Two missions may watch one service; only one may change it at a time. A
+per-mission lease keeps two *workers* off the same mission and says nothing about two
+missions naming one service — and a start and a stop are each individually authorized and
+jointly wrong.
+
+| Piece | What it is |
+|---|---|
+| `resource_claims` | One row per resource currently held; `BEGIN IMMEDIATE` claim, expired-takeover, holder-only release |
+| `MissionStore.claim_resource` / `release_resource` / `holds_resource` / `resource_claims` | The primitive, plus what the runtime view reports |
+| `RecoveryRunner` | Takes the claim before dispatch, releases it in a `finally` — the claim covers the dispatch, not a person's approval wait |
+| `MissionStore.refund_repair` | Gives back a reservation whose dispatch never happened, never below zero |
+| `/voiceos/runtime` → `recovery.resources_in_use` | What is held right now, so "why is my repair waiting" has an answer |
+
+### Two product defects found while building it — both real, both pre-existing
+
+1. **The configured observation interval was never used.** `create_app` set
+   `app.state.mission_interval_s` from `ACTIONMESH_MISSION_INTERVAL_S` but never passed it
+   to `Coordinator`, which ran on its class default of **30s**. A mission scheduled every
+   second was polled every thirty, so a stopped service kept its old `met` verdict for
+   half a minute. Measured directly: the stored row showed a 29.96s gap.
+2. **A stale save overwrote a fresher verdict.** `Coordinator._save`'s reconcile branch
+   re-applied schedule and state but never the verdict — and because every settled
+   observation advances `updated_at`, that conflict branch was the *normal* path. A stale
+   `met` overwrote a fresher `violated` on every later cycle. The verdict now only moves
+   forward: it is applied when the writing cycle observed more recently.
+
+Both were found because the acceptance asserted *dispatch counts and process instances*
+rather than the final status label — the missions were reporting `met` for a service that
+was down, and a label-only check would have called that success.
+
+### Acceptance: `scripts/acceptance/cross_mission_coordination_live.py` — 13/13
+
+One service, two real missions, both healthy, one genuine stop, both repairs parked (a
+start is HIGH risk), both approved, then: exactly one managed process running, each
+mission reporting `repairs == dispatches`, at most one repair each, no claim left behind,
+and a later operation not refused as busy.
+
+Unit coverage: `tests/unit/test_resource_coordination.py` (11 tests). Controls: disabling
+the claim check fails 2; removing the release fails 2.
+
+Also fixed: `managed_recovery_live.py` left a child running after every pass — the same
+absolute-path-vs-`ps` cleanup bug already fixed in the other scripts.
+
+Regression: suite 2564 passed, ruff and mypy clean; durable identity 31/31, revision
+23/23, adopted stop 10/10, managed recovery 31/31 unchanged and now leaving no orphans.
+
 ## Next executable requirement
 
-**Cross-mission resource coordination** (C-01..C-06). Per-mission leases do not stop two
-missions from targeting one service; the provider refuses a second start of a running
-server, but that is a capability check, not resource-level coordination. Nothing yet
-serialises an autonomous repair against a manual operation or a definition change.
+**CausalXRay persistent incidents** (D-01..D-05). The coordinator already records an
+incident id per violation, but the incident lifecycle — dedupe across cycles, hypotheses
+with supporting and contradictory evidence, and resolution on recovery — is still thin.
 
 The journal work earlier listed here is done: `actionmesh/voiceos/effect_journal.py`
 records intent and captures before dispatch, and the apply route calls it.

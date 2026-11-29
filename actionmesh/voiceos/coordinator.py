@@ -510,9 +510,17 @@ class Coordinator:
         if loaded is None:
             return
         stored, _ = loaded
-        # Another writer has the newer row. Adopt its counters and state, then re-apply
-        # only what this cycle concluded, which is the schedule and (when allowed) the
-        # transition it already made.
+        # Another writer has a newer row. Re-apply only what this cycle concluded *after*
+        # the row it read — never data that row already supersedes.
+        #
+        # This used to write this cycle's whole object back. Because every settled
+        # observation advances `updated_at`, that conflict was the *normal* path, and a
+        # stale "met" overwrote a fresher "violated" on every later cycle: a stopped
+        # service stayed reported as healthy and the mission never noticed. The verdict
+        # is an observation, so the newer one wins.
+        if (mission.verdict_at or 0.0) > (stored.verdict_at or 0.0):
+            stored.verdict = mission.verdict
+            stored.verdict_at = mission.verdict_at
         stored.repairs = max(stored.repairs, mission.repairs)
         stored.reason = mission.reason or stored.reason
         if mission.state is not stored.state:

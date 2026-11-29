@@ -408,6 +408,23 @@ def _require_permission(request: Request, scope: str, *, project_id: str = "") -
 #: The service fields a caller may supply, and the checks each must pass. One table,
 #: used by registration and by a definition change, so the two paths cannot drift apart
 #: and a field cannot be validated on one and accepted blindly on the other.
+def _held_resources(store: Any) -> list[dict[str, Any]]:
+    """Live resource claims, or an empty list when the store cannot say.
+
+    Never raises: the runtime view is a diagnostic, and a store that cannot answer is
+    reported as "nothing held" rather than taking the whole readiness route down.
+    """
+    if store is None:
+        return []
+    listing = getattr(store, "resource_claims", None)
+    if not callable(listing):
+        return []
+    try:
+        return list(listing(now=time.time()))
+    except Exception:
+        return []
+
+
 def _validated_service_fields(
     payload: dict[str, Any],
     *,
@@ -3415,6 +3432,9 @@ def create_app(
                 # Recovery needs dispatch adapters and at least one repair capability.
                 "ready": getattr(app.state, "mission_recovery", None) is not None,
                 "dispatches": getattr(app.state, "mission_recovery", None) is not None,
+                # Resources currently held by a consequential operation. A person looking
+                # at "why is my repair waiting" needs the answer, not a guess.
+                "resources_in_use": _held_resources(store),
             },
             "model_assistance": {
                 # Deliberately separate: the deterministic runtime never depends on it.
@@ -4305,6 +4325,11 @@ def create_app(
             ),
             readiness_hold_s=mission_readiness_s,
             describe_target=describe_target,
+            # The configured observation interval. Without this the coordinator ran on
+            # its class default (30s) whatever the operator set, so a mission scheduled
+            # every second was in fact polled every thirty — and a mission whose service
+            # had failed kept its old "met" verdict for half a minute.
+            interval_s=float(getattr(app.state, "mission_interval_s", 0.0) or 30.0),
         )
         app.state.mission_coordinator = coordinator
         app.state.mission_observer = observer

@@ -421,7 +421,11 @@ def main() -> int:
             backend.wait(timeout=15)
         except subprocess.TimeoutExpired:
             backend.kill()
-        marker = os.path.join(workspace, "proj", "svc.py")
+        # The child is spawned as `python3 svc.py`, so its command line carries the
+        # relative name and not this profile's absolute path — matching the marker
+        # against `ps` never found it and left a child running after every pass. The
+        # working directory is unique to this run and cannot be shared, so it gates.
+        project_dir = os.path.realpath(os.path.join(workspace, "proj"))
         try:
             listing = subprocess.run(["ps", "-Ao", "pid=,command="], capture_output=True,
                                      text=True, timeout=20).stdout
@@ -429,7 +433,14 @@ def main() -> int:
             listing = ""
         for line in listing.splitlines():
             parts = line.strip().split(None, 1)
-            if len(parts) == 2 and marker in parts[1]:
+            if len(parts) != 2 or "svc.py" not in parts[1]:
+                continue
+            try:
+                cwd = subprocess.run(["lsof", "-a", "-p", parts[0], "-d", "cwd", "-Fn"],
+                                     capture_output=True, text=True, timeout=10).stdout
+            except Exception:
+                continue
+            if project_dir in cwd:
                 with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):
                     os.kill(int(parts[0]), 15)
 

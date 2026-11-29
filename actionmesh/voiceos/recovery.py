@@ -426,6 +426,46 @@ class RecoveryRunner:
             return False
         return True
 
+
+    @staticmethod
+    def _resource_key(mission: Mission, proposal: Proposal) -> str:
+        """The stable identity two incompatible operations would contend on.
+
+        The registered service when the repair names one, otherwise a device-scoped
+        reference. Never the display name: two projects may each have an "api", and a
+        claim on the wrong one would serialise unrelated work.
+        """
+        service_id = str(getattr(proposal, "service_id", "") or "")
+        if service_id:
+            return f"server:{service_id}"
+        resource = str(getattr(proposal, "resource", "") or "")
+        device = str(getattr(mission, "device_id", "") or "")
+        return f"resource:{device}:{resource}" if resource else ""
+
+    def _release_resource(self, resource_key: str, holder: str) -> bool:
+        release = getattr(self.store, "release_resource", None)
+        if not callable(release):
+            return True
+        try:
+            return bool(release(resource_key, holder=holder))
+        except Exception:
+            # A claim that cannot be released expires on its own; a failed release must
+            # not turn a dispatched repair into an error after its effect landed.
+            return False
+
+    def _refund_repair(self, mission: Mission) -> None:
+        """Give back a reservation that was made but whose dispatch never happened.
+
+        Only ever called when no external effect occurred, so the attempt genuinely was
+        not spent. The stored mission is updated inside its transaction, and the caller's
+        copy is brought back in step — the same shape the reservation itself uses.
+        """
+        refund = getattr(self.store, "refund_repair", None)
+        if callable(refund):
+            with contextlib.suppress(Exception):
+                refund(mission.mission_id, now=self.clock())
+        mission.repairs = max(0, mission.repairs - 1)
+
     async def attempt(self, mission: Mission, proposal: Proposal) -> RecoveryAttempt:
         """Propose, authorize, re-observe, dispatch, re-observe, and record what happened."""
         record = RecoveryAttempt(attempt_id=f"rec_{uuid.uuid4().hex[:10]}", proposal=proposal)
@@ -489,6 +529,35 @@ class RecoveryRunner:
         record.state = RecoveryState.DISPATCHING
         record.updated_at = self.clock()
         self._persist(record)
+
+        # Coordination: one resource, one consequential operation at a time. A
+        # per-mission lease keeps two workers off the same mission, but two *different*
+        # missions naming one service can both hold valid, individually-authorized
+        # repairs — and a start and a stop are each correct alone and wrong together.
+        # The claim is taken here rather than in the executor so every dispatch path
+        # (preauthorized, approval-required, retried) goes through it.
+        resource_key = self._resource_key(mission, proposal)
+        claim_holder = f"{mission.mission_id}/{record.attempt_id}"
+        if resource_key:
+            claim = getattr(self.store, "claim_resource", None)
+            if callable(claim):
+                got, why_not = claim(
+                    resource_key, holder=claim_holder,
+                    operation=proposal.action_type, mission_id=mission.mission_id,
+                    now=self.clock(),
+                )
+                if not got:
+                    # Another operation owns the resource. This is not a failed repair —
+                    # nothing was dispatched — so the attempt is settled as cancelled and
+                    # the reservation is handed back: spending it on a stop that never
+                    # ran would bill the mission for another mission's work.
+                    record.state = RecoveryState.CANCELLED
+                    record.detail = why_not or f"{resource_key} is busy"
+                    record.updated_at = self.clock()
+                    self._persist(record)
+                    self._refund_repair(mission)
+                    return record
+
         # Each dispatch gets its own idempotency key, so a second repair of the same
         # condition is a new operation rather than a replay of the first. The proposal
         # digest stays what an approval is bound to.
@@ -503,6 +572,12 @@ class RecoveryRunner:
             record.updated_at = self.clock()
             self._persist(record)
             return record
+        finally:
+            # The claim covers the dispatch, not the approval wait: a repair parked for
+            # a person must not hold the resource for however long the person takes. An
+            # approval-resumed effect is governed by the approval boundary instead.
+            if resource_key:
+                self._release_resource(resource_key, claim_holder)
 
         # The executor parks an action that policy wants a human to approve. That is
         # not a failure and not a recovery: the execution exists, waits on an action id,

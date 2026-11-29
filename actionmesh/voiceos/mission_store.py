@@ -55,6 +55,14 @@ def _migrate_v0_to_v1(connection: sqlite3.Connection) -> None:
         " expires_at REAL NOT NULL, acquired_at REAL NOT NULL)"
     )
     connection.execute(
+        # One row per resource currently being changed. Not a lock table for history:
+        # a released operation deletes its row, and an expired one is taken over.
+        "CREATE TABLE IF NOT EXISTS resource_claims "
+        "(resource_key TEXT PRIMARY KEY, holder TEXT NOT NULL, operation TEXT NOT NULL, "
+        " mission_id TEXT NOT NULL DEFAULT '', expires_at REAL NOT NULL, "
+        " acquired_at REAL NOT NULL)"
+    )
+    connection.execute(
         "CREATE TABLE IF NOT EXISTS resource_edges "
         "(edge_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, target_key TEXT NOT NULL, "
         " kind TEXT NOT NULL, provenance TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', "
@@ -533,6 +541,119 @@ class MissionStore:
         ).fetchall()
         return [row[0] for row in rows]
 
+    # -- resource-level operation coordination ----------------------------
+    @guarded
+    def claim_resource(
+        self,
+        resource_key: str,
+        *,
+        holder: str,
+        operation: str,
+        mission_id: str = "",
+        now: float,
+        lease_s: float = 120.0,
+    ) -> tuple[bool, str]:
+        """Take exclusive hold of one resource for one consequential operation.
+
+        A per-mission lease keeps two workers off the *same* mission. It says nothing
+        about two different missions naming one service, nor about an autonomous repair
+        racing a manual stop or a definition change — and the provider's "refuse a second
+        start of a running server" is a capability check, not coordination: a stop and a
+        start are both individually valid and jointly wrong.
+
+        ``BEGIN IMMEDIATE`` before the read is what makes it atomic — the same shape the
+        mission lease uses, for the same reason. ``resource_key`` must be a stable
+        identity (``server:<service_id>``), never a display name.
+
+        Returns ``(got_it, why_not)``. A held claim that is still live is the only
+        refusal; an expired one is taken over, because the holder that would have
+        released it is gone.
+        """
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                "SELECT holder, operation, mission_id, expires_at "
+                "FROM resource_claims WHERE resource_key = ?",
+                (resource_key,),
+            ).fetchone()
+            if row is not None:
+                other, other_operation, other_mission, expires_at = row
+                if other != holder and float(expires_at) > now:
+                    where = f"mission {other_mission}" if other_mission else other
+                    return False, (
+                        f"{resource_key} is already being changed by {other_operation} "
+                        f"for {where}; that operation must finish first"
+                    )
+            self.connection.execute(
+                "INSERT INTO resource_claims "
+                "(resource_key, holder, operation, mission_id, expires_at, acquired_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(resource_key) DO UPDATE SET holder=excluded.holder, "
+                " operation=excluded.operation, mission_id=excluded.mission_id, "
+                " expires_at=excluded.expires_at, acquired_at=excluded.acquired_at",
+                (resource_key, holder, operation, mission_id, now + max(1.0, lease_s), now),
+            )
+        return True, ""
+
+    @guarded
+    def holds_resource(self, resource_key: str, *, holder: str, now: float) -> bool:
+        """Whether ``holder`` still has the claim — checked before the side effect."""
+        row = self.connection.execute(
+            "SELECT holder, expires_at FROM resource_claims WHERE resource_key = ?",
+            (resource_key,),
+        ).fetchone()
+        if row is None:
+            return False
+        return str(row[0]) == holder and float(row[1]) > now
+
+    @guarded
+    def release_resource(self, resource_key: str, *, holder: str) -> bool:
+        """Give the claim back. Only the holder can, so a stale worker cannot free it."""
+        cursor = self.connection.execute(
+            "DELETE FROM resource_claims WHERE resource_key = ? AND holder = ?",
+            (resource_key, holder),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
+
+    @guarded
+    def resource_claims(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """Every resource currently held, and by whom — for the runtime view.
+
+        An expired claim is not "held": the holder that would have released it is gone,
+        and reporting it would make a person chase a lock nobody is using.
+        """
+        rows = self.connection.execute(
+            "SELECT resource_key, holder, operation, mission_id, expires_at, acquired_at "
+            "FROM resource_claims ORDER BY acquired_at"
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if now is not None and float(row[4]) <= now:
+                continue
+            out.append({
+                "resource_key": str(row[0]), "holder": str(row[1]),
+                "operation": str(row[2]), "mission_id": str(row[3]),
+                "expires_at": float(row[4]), "acquired_at": float(row[5]),
+            })
+        return out
+
+    @guarded
+    def resource_claim(self, resource_key: str) -> dict[str, Any] | None:
+        """Who holds a resource right now, and for what — for a refusal a person reads."""
+        row = self.connection.execute(
+            "SELECT holder, operation, mission_id, expires_at, acquired_at "
+            "FROM resource_claims WHERE resource_key = ?",
+            (resource_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "holder": str(row[0]), "operation": str(row[1]),
+            "mission_id": str(row[2]), "expires_at": float(row[3]),
+            "acquired_at": float(row[4]),
+        }
+
     @guarded
     def reserve_repair(self, mission_id: str, *, now: float) -> bool:
         """Spend one repair attempt, or refuse. Transactional so it cannot double-spend.
@@ -590,6 +711,35 @@ class MissionStore:
                 (json.dumps(mission.as_dict()), mission.updated_at, mission_id),
             )
         return True, ""
+
+    @guarded
+    def refund_repair(self, mission_id: str, *, now: float) -> bool:
+        """Give back a reservation whose dispatch never happened.
+
+        Only correct when no external effect occurred — a repair that lost a resource
+        claim, for instance. It decrements the *stored* count inside its transaction, so
+        a stale caller cannot use it to refund more than was ever spent, and it never
+        goes below zero: an attempt that was not made cannot be un-made twice.
+        """
+        from actionmesh.voiceos.continuum_mission import Mission
+
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                "SELECT payload FROM missions WHERE mission_id = ?", (mission_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            mission = Mission.from_dict(json.loads(row[0]))
+            if mission.repairs <= 0:
+                return False
+            mission.repairs -= 1
+            mission.updated_at = now
+            self.connection.execute(
+                "UPDATE missions SET payload = ?, updated_at = ? WHERE mission_id = ?",
+                (json.dumps(mission.as_dict()), now, mission_id),
+            )
+        return True
 
     # -- mission actions ---------------------------------------------------
     @guarded
