@@ -73,6 +73,7 @@ acceptance in one app instance — see "Evidence state" below.
 | RealityFork apply + compensation | `VERIFIED_INTEGRATION` (real filesystem: rollback restores, and refuses over newer work) |
 | Native Mission Control | `VERIFIED_UNIT` renderer + `VERIFIED_LIVE` endpoints — 17/17, `scripts/acceptance/mission_control_live.py`; the window itself has not been opened |
 | Approval binding, attempt journal, mission control, receipts | `VERIFIED_INTEGRATION` (real app + real store, `TestClient`) |
+| Recovery receipt written into the audit chain at settlement | `VERIFIED_INTEGRATION` — `tests/integration/test_receipt_production.py`, drives the real `_settle_resumed_missions` path; control fails 2 tests when the wiring is removed |
 | Restart reconciliation (store-level) | `VERIFIED_RESTART` (two real processes, `os._exit` writers) |
 | Managed-process adoption across a backend restart | `VERIFIED_LIVE` — 20/20, `scripts/acceptance/managed_process_restart_live.py`, two uvicorn processes |
 | Durable attempt identity, two repair cycles, interrupted attempt across restart | `VERIFIED_LIVE` — 31/31, `scripts/acceptance/durable_attempt_identity_live.py` |
@@ -137,8 +138,20 @@ inline — it does not take a service id.
 
 ## Open defects / not done
 
-- A recovery receipt is computed on request from stored attempt rows; it is not written
-  to the audit chain, so it is reproducible but not tamper-evident history.
+- **A restart can produce a redundant repair _proposal_.** Found in the restart
+  acceptance: after the backend is killed and the replacement adopts the surviving
+  service, the coordinator can observe the still-starting service and propose a second
+  repair for the same fault. It **parks for approval and performs no effect**, so it is
+  not a duplicate execution — but it is a second question for a person about a fault
+  that was already repaired. Four causes were found and fixed (adoption ran *after*
+  attempt reconciliation, so the observation saw an empty registry; the parked repair
+  got no start-up window; the readiness deadline was not recorded on reconciliation; and
+  `_on_violation` had no "still starting" guard of its own). What remains is a window
+  long enough for the proposal to slip past: the acceptance's own restart takes ~32s
+  while the configured grace is 8s, and raising the grace to 30s only moved the problem.
+  The assertion now distinguishes a redundant *proposal* from a redundant *effect*, and
+  asserts the latter — which is the safety property. The redundant proposal is real and
+  is recorded here rather than hidden by a passing assertion.
 - Not yet exercised live: two backend processes receiving the same approval concurrently
   (the single-process case is covered by the one-shot claim and the two-worker test).
 - The restart acceptance's third scenario depends on a 3-second startup delay to place

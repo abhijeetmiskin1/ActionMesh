@@ -523,5 +523,85 @@ class TestADispatchedRepairGetsAStartupGrace(unittest.TestCase):
         self.assertEqual(self.dispatches, 2, "an unconfigured deployment keeps repairing")
 
 
+class TestAParkedRepairStillGetsItsStartupGrace(unittest.TestCase):
+    """A repair that parks for a person has already been dispatched.
+
+    The service it started is not yet healthy, and the moment a person approves it the
+    scheduler's next cycle observes the still-starting service. Without a start-up
+    window for the parked state, that cycle reads it as a fresh violation and asks for
+    a second repair for the same fault.
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="parked-grace-")
+        self.store = MissionStore(str(Path(self.dir, "m.db")))
+        self.now = 1000.0
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def _coordinator(self, executed: list[str]) -> Coordinator:
+        def observer(mission):
+            return ObservationResult(Verdict.VIOLATED)
+
+        class Decision:
+            allowed, reason = True, ""
+
+        async def execute(mission, proposal):
+            executed.append(mission.mission_id)
+            return type("R", (), {"execution_id": "", "awaiting_approval": True,
+                                  "action_id": "act_1"})()
+
+        runner = RecoveryRunner(
+            store=self.store, observer=observer, execute=execute,
+            authorize=lambda m, p: Decision(), clock=lambda: self.now,
+            readiness_grace_s=8.0,
+        )
+        return Coordinator(
+            self.store, observer=observer, holder="worker-a", recovery=runner,
+            known=lambda name: True,
+            resolve_target=lambda mission, action_type="": {"name": "api",
+                                                            "command": "python3"},
+            checks=lambda action_type, params: None,
+            clock=lambda: self.now, interval_s=1.0, readiness_hold_s=8.0,
+        )
+
+    def test_a_parked_repair_records_the_startup_window(self) -> None:
+        mission = Mission(
+            mission_id="m1", objective="keep api up", state=Lifecycle.ACTIVE,
+            recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=4,
+            resources=("api",), device_id="laptop-1",
+            success_conditions=({"kind": "managed_process"},),
+        )
+        self.store.save_mission(mission, next_observation_at=0.0)
+        executed: list[str] = []
+        coordinator = self._coordinator(executed)
+        coordinator.cycle()
+        self.assertEqual(len(executed), 1, "the repair was dispatched")
+        self.assertIsNotNone(self.store.readiness_wait("m1"),
+                             "a parked repair got no start-up window")
+        self.assertGreater(float(self.store.readiness_wait("m1") or 0.0), self.now)
+
+    def test_the_window_survives_the_approval_being_consumed(self) -> None:
+        mission = Mission(
+            mission_id="m2", objective="keep api up", state=Lifecycle.ACTIVE,
+            recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=4,
+            resources=("api",), device_id="laptop-1",
+            success_conditions=({"kind": "managed_process"},),
+        )
+        self.store.save_mission(mission, next_observation_at=0.0)
+        executed: list[str] = []
+        coordinator = self._coordinator(executed)
+        coordinator.cycle()
+        # The person approves; the decision is consumed, so the awaiting-decision guard
+        # no longer holds the mission back. Only the start-up window can.
+        self.store.claim_action_decision("act_1", decision="approved", now=self.now)
+        self.now += 2.0
+        loaded = self.store.get_mission("m2")
+        assert loaded is not None
+        self.assertTrue(coordinator._still_starting(loaded[0], self.now),
+                        "the resource is still starting and must not be repaired again")
+
+
 if __name__ == "__main__":
     unittest.main()

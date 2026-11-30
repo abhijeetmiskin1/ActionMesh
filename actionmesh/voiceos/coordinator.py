@@ -280,14 +280,15 @@ class Coordinator:
             # The violation opens (or continues) an incident, so the attempt it leads to
             # can cite one and a person sees one failure rather than one per cycle.
             self._record_incident(mission, observation)
-            self._on_violation(mission, next_at, result)
+            self._on_violation(mission, next_at, result, now=now)
         else:
             # UNKNOWN, CONFLICTING and PARTIAL are not failures of the resource. They
             # say the evidence does not settle it, so the mission keeps looking rather
             # than repairing something nobody established is broken.
             self._settle(mission, Lifecycle.ACTIVE, next_at, result)
 
-    def _on_violation(self, mission: Mission, next_at: float, result: CycleResult) -> None:
+    def _on_violation(self, mission: Mission, next_at: float, result: CycleResult,
+                      *, now: float) -> None:
         """A violation is observed. Whether it is repaired is the policy's decision.
 
         Three outcomes, and the first two are the common case: a policy that does not
@@ -314,6 +315,18 @@ class Coordinator:
         # a managed-service mission burned its whole budget before anyone approved.
         if self._awaiting_decision(mission):
             self._settle(mission, Lifecycle.WAITING_APPROVAL, next_at, result)
+            return
+        # A repair that was just dispatched has not had time to take effect. This guard
+        # belongs here, not only on the sibling branch above: the moment an approval is
+        # consumed, `_awaiting_decision` becomes false and the resource is *still*
+        # starting, so without this the very next cycle proposed a second repair for the
+        # same fault — two attempts and two process launches for one failure, found live
+        # in the restart acceptance.
+        if self._still_starting(mission, now):
+            mission.reason = (
+                "a repair was dispatched recently and the resource is still starting"
+            )
+            self._settle(mission, Lifecycle.ACTIVE, now + min(self.interval_s, 2.0), result)
             return
         # A repairable deployment proposes an eligible action through the recovery
         # runner, which asks policy, re-observes, reserves and dispatches through the
@@ -375,7 +388,13 @@ class Coordinator:
         # only a crash leaves behind) meant the grace was never granted, and
         # ACTIONMESH_MISSION_READINESS_S did nothing on this path.
         if attempt.state in {RecoveryState.DISPATCHED, RecoveryState.VERIFYING,
-                             RecoveryState.RECOVERED, RecoveryState.FAILED}:
+                             RecoveryState.RECOVERED, RecoveryState.FAILED,
+                             RecoveryState.WAITING_APPROVAL}:
+            # WAITING_APPROVAL belongs here for the same reason. A repair that parks
+            # for a person has already been *dispatched* — the effect happened, or is
+            # about to — and the service it started is not yet healthy. Without the
+            # window for this state, the cycle after the approval was consumed saw the
+            # still-starting service and proposed a second repair for the same fault.
             self._start_readiness_grace(mission)
         if attempt.state.value == "interrupted":
             # The dispatch may have happened. Leaving the mission active would let the

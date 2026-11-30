@@ -946,20 +946,16 @@ async def _reconcile_missions(app: FastAPI) -> None:
         app.state.mission_reconciliation["parked_error"] = (
             f"{type(exc).__name__}: {exc}"
         )
-    observer = getattr(app.state, "mission_observer", None)
-    if observer is not None:
-        try:
-            app.state.mission_reconciliation["attempts"] = await reconcile_attempts(
-                store, observer=observer.observe, clock=time.time,
-                audit=app.state.audit,
-            )
-        except Exception as exc:
-            app.state.mission_reconciliation["attempts_error"] = (
-                f"{type(exc).__name__}: {exc}"
-            )
     # A child the previous process started can outlive it. Re-read the kernel for every
     # server the ledger still calls running; only a matching start-instant identity is
     # adopted, so a reused pid never inherits the authority to stop it.
+    #
+    # This runs BEFORE the attempts are reconciled, and the order is the whole point:
+    # reconciling an attempt observes the resource through the capability, and that
+    # observation reads this process's registry. Adoption has not happened yet if it
+    # runs second, so the observation reports a service that is alive as gone — and the
+    # next coordinator cycle then repairs a service that is already running. That was
+    # the duplicate repair the restart acceptance caught.
     laptop_provider = next(
         (item for item in getattr(app.state.engine, "providers", ())
          if isinstance(item, LaptopProvider)),
@@ -972,6 +968,24 @@ async def _reconcile_missions(app: FastAPI) -> None:
             )
         except Exception as exc:
             app.state.mission_reconciliation["processes_error"] = (
+                f"{type(exc).__name__}: {exc}"
+            )
+    observer = getattr(app.state, "mission_observer", None)
+    if observer is not None:
+        try:
+            app.state.mission_reconciliation["attempts"] = await reconcile_attempts(
+                store, observer=observer.observe, clock=time.time,
+                audit=app.state.audit,
+                # The start-up grace belongs here too. Without it the reconciler had no
+                # window to wait in and no deadline to record, so a resource that was
+                # still coming up after the restart was repaired a second time — two
+                # attempts and two process launches for one failure.
+                readiness_grace_s=float(
+                    getattr(app.state, "mission_readiness_s", 0.0) or 0.0
+                ),
+            )
+        except Exception as exc:
+            app.state.mission_reconciliation["attempts_error"] = (
                 f"{type(exc).__name__}: {exc}"
             )
 
@@ -2855,6 +2869,17 @@ def create_app(
                         action_id, state="verifying", detail="the approved repair was dispatched",
                         now=time.time(),
                     )
+                # The start-up grace starts HERE, at the moment the effect is
+                # dispatched — not when the reconciler later notices. A service that was
+                # just launched is not yet healthy, and without the window the very next
+                # scheduler cycle saw the violation and proposed a second repair for the
+                # same fault: two attempts and two process launches for one failure.
+                if mission_id:
+                    grace = float(getattr(app.state, "mission_readiness_s", 0.0) or 0.0)
+                    marker = getattr(store, "mark_readiness_deadline", None)
+                    if grace > 0 and callable(marker):
+                        with contextlib.suppress(Exception):
+                            marker(mission_id, at=time.time() + grace)
                 if mission_id:
                     app.state.mission_resumes_pending = [
                         *getattr(app.state, "mission_resumes_pending", []),

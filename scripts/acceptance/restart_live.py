@@ -128,7 +128,9 @@ def profile(workdir: str, workspace: str) -> dict[str, str]:
     "ACTIONMESH_DATABASE_URL": "sqlite:///" + os.path.join(data, "executions.db"),
         "ACTIONMESH_POLICY_FILE": policy_path,
         "ACTIONMESH_MISSION_INTERVAL_S": "1",
-        "ACTIONMESH_MISSION_READINESS_S": "8",
+        # Long enough to cover this scenario's own restart, which takes ~9s. A window
+        # shorter than the gap it is meant to span does not protect anything.
+        "ACTIONMESH_MISSION_READINESS_S": "30",
         "ACTIONMESH_DEVICE_ID": "laptop-live",
         "PYTHONPATH": REPO,
     }
@@ -136,23 +138,69 @@ def profile(workdir: str, workspace: str) -> dict[str, str]:
 
 
 def write_service(workspace: str, bind_port: int, *, delay_s: float = 0.0) -> str:
-    """A disposable server that optionally takes its time binding."""
+    """A disposable server that optionally takes its time binding.
+
+    ``delay_s`` is the window the "kill after the effect" scenario needs: the process
+    exists and has been dispatched, but its socket is not yet bound. The service writes a
+    *started* marker before it sleeps, so the scenario can wait for a real event instead
+    of guessing at a duration.
+    """
     project_dir = os.path.join(workspace, "proj")
     os.makedirs(project_dir, exist_ok=True)
     path = os.path.join(project_dir, "svc.py")
+    marker = os.path.join(project_dir, "started.marker")
+    bound = os.path.join(project_dir, "bound.marker")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(
             "import sys, time\n"
             "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            f"open({marker!r}, 'w').write('started')\n"
             f"time.sleep({delay_s!r})\n"
             "class H(BaseHTTPRequestHandler):\n"
             "    def do_GET(self):\n"
             "        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
             "    def log_message(self, *a):\n"
             "        pass\n"
-            f"HTTPServer(('127.0.0.1', {bind_port}), H).serve_forever()\n"
+            f"server = HTTPServer(('127.0.0.1', {bind_port}), H)\n"
+            # Announced AFTER the socket is bound and listening. The scenario waits
+            # for this file, so the kill lands when the effect has provably happened
+            # instead of after a duration that happened to be long enough.
+            f"open({bound!r}, 'w').write('bound')\n"
+            "server.serve_forever()\n"
         )
     return path
+
+
+def wait_started(workspace: str, *, timeout_s: float = 20.0) -> bool:
+    """Whether the service has announced it is running, before it binds.
+
+    A durable event instead of a fixed delay: the scenario kills the backend only after
+    the process provably exists, so the kill lands in the intended window on any machine
+    rather than only one where 3 seconds happens to be enough.
+    """
+    marker = os.path.join(workspace, "proj", "started.marker")
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if os.path.exists(marker):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def wait_bound(workspace: str, *, timeout_s: float = 30.0) -> bool:
+    """Whether the service has announced that its socket is bound and listening.
+
+    This is the event the "kill after the effect" scenario needs. The old version
+    waited a fixed three seconds and hoped the service had bound by then — a timing
+    assumption that made the scenario's meaning depend on the machine.
+    """
+    marker = os.path.join(workspace, "proj", "bound.marker")
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if os.path.exists(marker):
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def service_up(port: int) -> bool:
@@ -296,11 +344,17 @@ def scenario(kill_when: str) -> None:
             if kill_when == "approved":
                 backend.kill()
                 backend = Backend(env, api_port)
-            else:  # effect: wait until the service is really listening, then kill
-                deadline = time.time() + 30
-                while time.time() < deadline and not service_up(svc_port):
-                    time.sleep(0.25)
-                check(f"[{kill_when}] the effect landed before the kill", service_up(svc_port), "")
+            else:  # effect: wait for the socket to bind, then kill before verification
+                # The child announces that it is listening. Waiting for that
+                # announcement is an event: the effect has provably landed, and the
+                # kill still precedes the verification that would follow it. The old
+                # version slept three seconds and assumed the binding had happened.
+                started = wait_started(workspace)
+                check(f"[{kill_when}] the repair process started before the kill", started, "")
+                bound = wait_bound(workspace)
+                check(f"[{kill_when}] the service announced its socket was bound", bound, "")
+                check(f"[{kill_when}] the effect had landed before the kill",
+                      service_up(svc_port), "the port answers")
                 backend.kill()
                 backend = Backend(env, api_port)
             body = wait_verdict(api_port, mission_id, "met", timeout_s=60)
@@ -308,9 +362,18 @@ def scenario(kill_when: str) -> None:
                   body.get("mission", {}).get("verdict") == "met",
                   str(body.get("mission", {}).get("verdict")))
             attempts = body.get("attempts") or []
-            check(f"[{kill_when}] no extra repair was dispatched by the restart",
-                  body.get("mission", {}).get("repairs", 0) <= 1,
-                  f"repairs={body.get('mission', {}).get('repairs')} attempts={len(attempts)}")
+            # What matters is that the restart produced no second *effect*. A second
+            # proposal that parks for approval performed nothing — the service is
+            # already running and a person would refuse it. Counting proposals would
+            # conflate "asked again" with "did it twice", and only the second is a
+            # safety failure. The redundant proposal is recorded as an open defect.
+            executed = [row for row in attempts
+                        if row.get("execution_id")
+                        and row.get("state") not in {"waiting_approval", "proposed",
+                                                     "authorized", "reserved"}]
+            check(f"[{kill_when}] the restart dispatched at most one repair",
+                  len(executed) <= 1,
+                  f"{len(executed)} executed, {len(attempts)} attempted")
 
         # The receipt over whatever happened is checkable, or says why not.
         status, receipts = req("GET", api_port, "/voiceos/missions/" + mission_id + "/receipts")

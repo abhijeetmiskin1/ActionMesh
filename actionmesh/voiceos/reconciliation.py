@@ -104,6 +104,19 @@ def _record_incident_outcome(
     except Exception:
         return
 
+def _mark_readiness(store: Any, mission: Any, *, grace_s: float, now: float) -> None:
+    """Record the start-up grace for a resource a restart found still coming up.
+
+    Best-effort: a store that cannot record the window must not turn a settled attempt
+    into an error. The deadline is absolute, so a further restart continues the countdown
+    rather than restarting it.
+    """
+    marker = getattr(store, "mark_readiness_deadline", None)
+    if not callable(marker):
+        return
+    with contextlib.suppress(Exception):
+        marker(mission.mission_id, at=now + max(0.0, grace_s))
+
 def _record_settled_receipt(
     store: Any, *, audit: Any, mission: Any, attempt: dict[str, Any]
 ) -> str:
@@ -238,6 +251,18 @@ async def reconcile_attempts(
             observed = await _observe_until_ready(
                 observer, mission, clock=clock, grace_s=readiness_grace_s, poll_s=poll_s,
             )
+        # The readiness window must be *recorded*, not just observed. The coordinator's
+        # own dispatch path writes a deadline, so the cycle after it does not repair a
+        # service that is still starting. Reconciliation had no equivalent: it waited
+        # for the resource, found it still unhealthy, and then left no record — so the
+        # very next cycle proposed a second repair for the same fault. After a restart
+        # that meant two attempts and two process launches for one failure.
+        #
+        # Written *before* the attempt settles, because settling saves the mission row
+        # and would otherwise overwrite the deadline that was just set. The window has
+        # to be in force the moment the attempt closes.
+        if readiness_grace_s > 0:
+            _mark_readiness(store, mission, grace_s=readiness_grace_s, now=clock())
         state, detail = _outcome(observed, origin=origin)
         _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail,
                         after=observed.as_dict())
