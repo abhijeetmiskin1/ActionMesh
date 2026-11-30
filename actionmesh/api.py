@@ -697,6 +697,9 @@ async def _settle_resumed_missions(app: FastAPI) -> None:
         # This is a live settlement, not a restart: without this the recorded reason
         # told a reader a backend process had stopped, which never happened.
         origin="approval",
+        # The chain the settled attempt's receipt is written into. Without it a receipt
+        # is only ever rebuilt on request, which is reproducible but not evidence.
+        audit=app.state.audit,
     )
     app.state.mission_resumes_pending = []
     app.state.mission_resume_summary = summary
@@ -948,6 +951,7 @@ async def _reconcile_missions(app: FastAPI) -> None:
         try:
             app.state.mission_reconciliation["attempts"] = await reconcile_attempts(
                 store, observer=observer.observe, clock=time.time,
+                audit=app.state.audit,
             )
         except Exception as exc:
             app.state.mission_reconciliation["attempts_error"] = (

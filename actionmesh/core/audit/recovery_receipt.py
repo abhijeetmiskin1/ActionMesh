@@ -219,6 +219,133 @@ def build(
     return RecoveryReceipt(**{**receipt.as_dict(), "signature": sign(receipt)})
 
 
+def _settled_row(store: Any, mission: Any, attempt: dict[str, Any]) -> dict[str, Any]:
+    """The stored row for a settled attempt, including the after-observation.
+
+    ``reconcile_attempts`` reads its attempts from ``unresolved_attempts``, which selects
+    only the in-flight columns: it carries no proposal digest and no after-observation.
+    A receipt built from that row would be refused, correctly, so the attempt is re-read
+    from the store after it was settled. When the store cannot answer — or has no such
+    finder — the attempt as given is used, and ``build`` refuses it if it is hollow.
+    """
+    attempt_id = str(attempt.get("attempt_id") or "")
+    mission_id = str(getattr(mission, "mission_id", "") or "")
+    finder = getattr(store, "attempts_for", None)
+    if not attempt_id or not mission_id or not callable(finder):
+        return dict(attempt)
+    try:
+        rows = list(finder(mission_id, limit=100))
+    except TypeError:
+        try:
+            rows = list(finder(mission_id))
+        except Exception:
+            return dict(attempt)
+    except Exception:
+        return dict(attempt)
+    for row in rows:
+        if str(row.get("attempt_id") or "") == attempt_id:
+            merged = dict(attempt)
+            merged.update(row)
+            return merged
+    return dict(attempt)
+
+
+def _binding(store: Any, attempt: dict[str, Any]) -> dict[str, Any] | None:
+    """The stored decision that named this attempt's action, when one is reachable."""
+    action_id = str(attempt.get("action_id") or "")
+    look = getattr(store, "action_binding", None)
+    if not action_id or not callable(look):
+        return None
+    try:
+        binding = look(action_id)
+    except Exception:
+        return None
+    return binding if isinstance(binding, dict) else None
+
+
+def _already_recorded(audit: Any, receipt_id: str) -> bool:
+    """Whether the chain already holds an entry for this receipt id.
+
+    Idempotency is by ``subject``: every receipt is appended with the receipt id as its
+    subject, and the receipt id is derived deterministically from the mission, the
+    attempt and its settled timestamp. So two calls for the same settled attempt name
+    the same record. The check scans the chain (newest first) rather than keeping a
+    process-local set, because a restart between calls would empty that set and let a
+    duplicate through — the chain is the only durable memory of what was recorded.
+    """
+    receipts = getattr(audit, "records", None)
+    if receipts is None:
+        return False
+    try:
+        for record in reversed(receipts):
+            if (getattr(record, "kind", "") == "receipt"
+                    and getattr(record, "subject", "") == receipt_id):
+                return True
+    except TypeError:
+        return False
+    return False
+
+
+def record_settled_receipt(
+    store: Any,
+    *,
+    audit: Any,
+    mission: Any,
+    attempt: dict[str, Any],
+    execution: Any = None,
+    approval: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> str:
+    """Append one settled attempt's receipt to the audit chain; return its id.
+
+    A recovery receipt is only evidence if it is durable and append-only. The GET route
+    can rebuild one from stored rows, but a rebuilt receipt is not tamper-evident — it
+    is derived on demand. This writes the receipt into the hash-chained log once, at the
+    moment the attempt becomes settled, so later tampering with the attempt store breaks
+    the binding instead of silently changing what the receipt says.
+
+    It is deliberately forgiving. An attempt that does not establish a receipt (no
+    after-observation, no proposal digest, not settled) yields ``""`` and no entry: a
+    hollow receipt is worse than none. A store or audit failure is swallowed too, because
+    a completed repair must not become an error after its effect already landed.
+
+    The digest in the receipt detects modification after issue; it does not prove who
+    issued it (``sign`` is an unkeyed SHA-256 in this build).
+    """
+    try:
+        full = _settled_row(store, mission, attempt)
+        if approval is None:
+            approval = _binding(store, full)
+        receipt = build(
+            mission=mission,
+            attempt=full,
+            execution=execution,
+            approval=approval,
+            issued_at=str(now) if now is not None else "",
+        )
+    except MissingRecord:
+        return ""
+    except Exception:
+        return ""
+    try:
+        if _already_recorded(audit, receipt.receipt_id):
+            return receipt.receipt_id
+        audit.append(
+            kind="receipt",
+            actor=str(getattr(mission, "actor_id", "") or "system"),
+            subject=receipt.receipt_id,
+            result=receipt.outcome,
+            payload={
+                "event_type": "recovery.receipt",
+                "receipt_schema_version": RECOVERY_RECEIPT_VERSION,
+                "receipt": receipt.as_dict(),
+            },
+        )
+    except Exception:
+        return ""
+    return receipt.receipt_id
+
+
 @dataclass(frozen=True)
 class ReceiptVerdict:
     ok: bool
@@ -252,6 +379,7 @@ __all__ = [
     "ReceiptVerdict",
     "RecoveryReceipt",
     "build",
+    "record_settled_receipt",
     "sign",
     "validate",
 ]

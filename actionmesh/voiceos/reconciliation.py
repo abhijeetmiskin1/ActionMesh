@@ -104,6 +104,26 @@ def _record_incident_outcome(
     except Exception:
         return
 
+def _record_settled_receipt(
+    store: Any, *, audit: Any, mission: Any, attempt: dict[str, Any]
+) -> str:
+    """Write one settled attempt's receipt into the audit chain.
+
+    Best-effort in the same way the incident update is: a receipt that cannot be
+    recorded must not turn a completed repair into an error after its effect landed.
+    The receipt builder itself refuses a hollow attempt — no after-observation, no
+    proposal digest — so an attempt that cannot be attributed simply gets no receipt.
+    """
+    from actionmesh.core.audit.recovery_receipt import record_settled_receipt
+
+    try:
+        return record_settled_receipt(
+            store, audit=audit, mission=mission, attempt=attempt,
+        )
+    except Exception:
+        return ""
+
+
 def restore_parked_approvals(store: Any, engine: Any) -> dict[str, int]:
     """Put back the parked repairs an approval can still answer.
 
@@ -168,6 +188,7 @@ async def reconcile_attempts(
     readiness_grace_s: float = 0.0,
     poll_s: float = 0.5,
     origin: str = "restart",
+    audit: Any = None,
 ) -> dict[str, Any]:
     """Re-observe the resources behind attempts whose outcome a caller lost sight of.
 
@@ -186,6 +207,12 @@ async def reconcile_attempts(
     port yet, and a single look would record a perfectly good repair as unknown. The
     wait is bounded and observes repeatedly, exactly as the recovery runner's own
     verification does — a repair must not be judged by the first instant of startup.
+
+    ``audit`` is the chain the settled attempt's receipt is written into. When it is
+    absent nothing is recorded, which keeps the reconciler usable where there is no
+    chain to write to. When it is present the receipt is written once, at the moment the
+    attempt becomes settled — so the receipt is durable evidence rather than a document
+    rebuilt on demand.
     """
     summary: dict[str, Any] = {"examined": 0, "recovered": 0, "failed": 0, "unknown": 0,
                                "origin": origin}
@@ -214,6 +241,14 @@ async def reconcile_attempts(
         state, detail = _outcome(observed, origin=origin)
         _settle_attempt(store, attempt["attempt_id"], state=state.value, detail=detail,
                         after=observed.as_dict())
+        # The receipt is written here, at the one place both settlement paths converge —
+        # the runner's direct dispatch and the approval-resumed one — so every settled
+        # attempt gets durable evidence rather than only the ones a reader later asks
+        # the GET route to rebuild. Best-effort: an attempt whose evidence is hollow
+        # gets no receipt, and a failure to record one must not turn a completed repair
+        # into an error after its effect landed.
+        if audit is not None:
+            _record_settled_receipt(store, audit=audit, mission=mission, attempt=attempt)
         # Tell the incident what became of the repair that answered it. Both settle paths
         # end here — the runner's own dispatch and an approval-resumed one — so this is
         # the one place that covers an approval-gated recovery, which the runner's direct
