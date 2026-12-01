@@ -39,7 +39,7 @@ claim is checked against its diff before it is reported as done.
 | G10 | SkillForge execution | `NOT_STARTED` | — |
 | G11 | Physical multi-device | `NOT_STARTED` | no second device; `EXTERNAL_PREREQUISITE` |
 | G12 | Vantage bridge | `NOT_STARTED` | separate repo, not accessed |
-| G13 | Independent security review | `NOT_STARTED` | — |
+| G13 | Independent security review | `IN_PROGRESS` | A first reviewer agent returned a FABRICATED report (self-contradictory — the same `_context`/approval/executor invariants listed as both CRITICAL defects and HOLDING; generic fixes; cited `api.py:61-65` which is only import statements; 3 tool calls in 17s). Rejected as invalid. Direct verification: `_context` raises on body `grants`/`policy` (api.py:334-343); Electron uses `contextIsolation/nodeIntegration:false/sandbox/webSecurity` (main.js:318-321); path guard rejects `//`/`..`/NUL (main.js:219-222); `tests/security` 226 passed + 41 subtests incl. model-authority, submit-bypass, graph-invariants, pairing-adversarial, AST dangerous-primitive guard. A proper review (read actual code, cite real lines) is pending |
 | G14 | Performance measurements | `NOT_STARTED` | — |
 | G15 | Packaged release acceptance | `NOT_STARTED` | 0.2.0 DMG exists; not driven |
 | G16 | Integrated end-to-end demonstration | `NOT_STARTED` | — |
