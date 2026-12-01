@@ -92,6 +92,7 @@ from actionmesh.voiceos import (
     VoiceOsStore,
     load_templates,
     model_bridge,
+    vantage_bridge,
 )
 from actionmesh.voiceos.arena import Claim, Proposal, Role, Verdict, arbitrate
 from actionmesh.voiceos.automation_run import Runner, schedule_next
@@ -3477,6 +3478,122 @@ def create_app(
             "receipts": receipts,
             "unavailable": unavailable,
         }
+
+    # -- G12 Vantage interoperability: a versioned, authenticated bridge ---
+    #
+    # This is a DESCRIPTOR surface, not a second engine. The core operations a
+    # Vantage client drives (propose/execute/approve/status/cancel) are the ordinary
+    # routes above, so there is exactly one execution pipeline and one approval path.
+    # These three routes only *read* existing state: the contract the client
+    # negotiates against, and thin projections over the incidents and receipts the
+    # mission store already holds. They add no grants: ``_context`` still refuses a
+    # body that names ``grants`` or ``policy`` on the way to ``/execute``.
+    #
+    # Authorization: the bearer middleware has already run, so a revoked/expired
+    # credential never reaches here. ``_bridge_caller`` additionally refuses a
+    # credentialed caller that is not on loopback unless the request arrived over
+    # https -- a transport rule this bridge enforces on top of the bearer check -- and
+    # scopes every read to the caller's own actor, exactly as ``/executions`` and the
+    # missions routes do.
+
+    def _bridge_caller(request: Request) -> tuple[str, bool]:
+        """The actor this bridge request acts as, or a uniform 401/403.
+
+        Returns ``(actor, local)``. ``actor`` is the paired credential's actor, or
+        ``"voiceos-local"`` for the machine's own operator. A credentialed caller that
+        is not on loopback must have arrived over https; the bridge never widens a
+        bearer token's reach over a plaintext remote connection.
+        """
+        credential = getattr(request.state, "credential", None)
+        if credential is not None:
+            if not _is_local(request) and request.url.scheme != "https":
+                raise HTTPException(
+                    status_code=403,
+                    detail="a paired credential may only use the bridge over https "
+                    "or from the machine itself",
+                )
+            return str(credential.actor_id), False
+        if _is_local(request):
+            return "voiceos-local", True
+        # A remote caller with no credential has no actor; refuse rather than invent one.
+        raise HTTPException(status_code=401, detail="a paired credential is required")
+
+    def _bridge_version(request: Request) -> int:
+        """Negotiate the bridge contract version, or answer 409 on a mismatch."""
+        raw = request.query_params.get("contract_version")
+        try:
+            return vantage_bridge.check_contract_version(raw)
+        except vantage_bridge.UnsupportedContractVersion as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _bridge_mission() -> Any:
+        store = getattr(app.state, "mission_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the mission store is unavailable")
+        return store
+
+    @app.get("/bridge/v1/contract")
+    def bridge_contract(request: Request) -> dict[str, Any]:
+        """The versioned contract a Vantage client negotiates against.
+
+        Reports the bridge contract version, the wire protocol and API contract in
+        force, the registry's implemented capabilities, and — crucially — *where* the
+        ordinary propose/execute/approve/cancel routes are. It authorizes nothing.
+        """
+        _bridge_caller(request)
+        _bridge_version(request)
+        return vantage_bridge.contract_descriptor(
+            engine.registry, api_contract=_API_CONTRACT
+        )
+
+    @app.get("/bridge/v1/incidents/{incident_id}")
+    def bridge_incident(request: Request, incident_id: str) -> dict[str, Any]:
+        """One incident, projected from the mission store, scoped to the caller.
+
+        The incident record is read through the store's own accessors (never a raw
+        query); a caller may only read an incident on a mission its own actor owns. A
+        missing incident and another actor's incident answer identically, so the
+        bridge does not become an oracle for which incident ids are real.
+        """
+        actor, local = _bridge_caller(request)
+        _bridge_version(request)
+        store = _bridge_mission()
+        found = vantage_bridge.find_incident(store, incident_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="incident not found")
+        mission_id, incident = found
+        if not local:
+            loaded = store.get_mission(mission_id)
+            owner = str(getattr(loaded[0], "actor_id", "") or "") if loaded else ""
+            if owner != actor:
+                raise HTTPException(status_code=404, detail="incident not found")
+        return {
+            "contract_version": vantage_bridge.BRIDGE_CONTRACT_VERSION,
+            "mission_id": mission_id,
+            "incident": vantage_bridge.incident_view(incident),
+        }
+
+    @app.get("/bridge/v1/missions/{mission_id}/evidence")
+    def bridge_mission_evidence(request: Request, mission_id: str) -> dict[str, Any]:
+        """A mission's incidents and recovery receipts as one evidence bundle.
+
+        Mirrors the existing incidents and receipts routes, scoped to the caller's
+        actor. An attempt whose outcome cannot be attributed is reported in
+        ``unavailable``, never issued as a hollow receipt, and the bundle never claims
+        the executor verified its own work.
+        """
+        actor, local = _bridge_caller(request)
+        _bridge_version(request)
+        store = _bridge_mission()
+        loaded = store.get_mission(mission_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="mission not found")
+        if not local and str(getattr(loaded[0], "actor_id", "") or "") != actor:
+            raise HTTPException(status_code=404, detail="mission not found")
+        bundle = vantage_bridge.evidence_bundle(store, engine, mission_id)
+        if bundle is None:  # pragma: no cover - store said it existed a moment ago
+            raise HTTPException(status_code=404, detail="mission not found")
+        return bundle
 
     # -- SkillForge: governed reusable workflows (G10) ---------------------
     #
