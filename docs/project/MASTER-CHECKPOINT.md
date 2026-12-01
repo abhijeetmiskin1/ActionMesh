@@ -138,6 +138,19 @@ inline — it does not take a service id.
 
 ## Open defects / not done
 
+- **G05 native UI, verified live (2026-12-01).** The real Electron window
+  (`desktop/ui/index.html`, title "VoiceOS", `ActionMesh/6.8.0` via CDP) was driven
+  end to end: a `keep_service_healthy` mission created, a repair parked for approval,
+  approved through the "Approve this action" button, a real service started
+  (`{"status":"ok"}`, live pid 13293), the mission verdict flipping `violated`→`met`,
+  Cancel working, and a backend restart leaving the service adopted on the same pid
+  with both missions still `cancelled` in the store. Two honest findings from the run:
+  a mission's observation is **denied** with no policy file (a consent grant never
+  authorizes — `Policy().default_decision` is `deny` and a grant only satisfies the
+  permission requirement), so a positive pass needs `ACTIONMESH_POLICY_FILE`; and the
+  Missions form cannot set `project_id`, so a UI-created service mission cannot resolve
+  its service (backend accepts `project_id` on the same route — a missing form control).
+
 - **A restart can produce a redundant repair _proposal_.** Found in the restart
   acceptance: after the backend is killed and the replacement adopts the surviving
   service, the coordinator can observe the still-starting service and propose a second
@@ -152,8 +165,31 @@ inline — it does not take a service id.
   The assertion now distinguishes a redundant *proposal* from a redundant *effect*, and
   asserts the latter — which is the safety property. The redundant proposal is real and
   is recorded here rather than hidden by a passing assertion.
-- Not yet exercised live: two backend processes receiving the same approval concurrently
-  (the single-process case is covered by the one-shot claim and the two-worker test).
+- ~~Not yet exercised live: two backend processes receiving the same approval concurrently~~
+  **Now exercised live** (`approval_race_live.py`, 16/16 over three runs): exactly one 200,
+  one 409, one ledger row, one OS process, one `node.started`. The one-shot claim holds
+  across two real processes.
+- **Two backends on one audit DB collided on `seq`.** `AuditLog.append` computed the
+  position and link from process-local memory, so a second backend taking the same next
+  `seq` raised `UNIQUE constraint failed: audit_records.seq` and the execution it was
+  recording was lost. Fixed by assigning `(seq, prev_hash)` inside
+  `SqliteAuditBackend.append_serialized` from the table under `BEGIN IMMEDIATE`, and by
+  making `AuditLog.verify()` read the durable chain. Same guard (`open_serialized`) now
+  protects `SQLiteStore`/`MissionStore` migrations, which raced `ALTER TABLE` and raised
+  `duplicate column name: state` on a cold two-process start. `audit_multiprocess_live.py`
+  10/10 with a biting control (disabling `append_serialized` fails 2 checks). One profile
+  is still one backend by design (`desktop/app/main.js` single-instance lock); the fix
+  makes the stores safe if that invariant is violated, not a cold multi-process launch
+  supported.
+- ~~**The Missions form cannot target a project service.**~~ **Fixed.** The form now
+  has a Project selector (`#missionsProject`), populated from `GET /api/v1/projects`
+  and defaulting to the active project, and `create()` sends the chosen `project_id`
+  (omitted when unscoped). Verified in the real window: a `keep_service_healthy`
+  mission created **through the form** with a project selected resolved its service,
+  reached `violated`, and parked a repair for approval — none of which the old form
+  could do (it sent no `project_id`, so the observer reported the service "not available
+  to observe"). Two renderer tests in `test/missions.test.js` pin it; removing the
+  `project_id` line fails one. Desktop 246/246.
 - The restart acceptance's third scenario depends on a 3-second startup delay to place
   the kill after the effect; it is timing-dependent rather than synchronised on an event.
 - `tests/unit/test_processes.py::TestChildCap::test_the_cap_refuses_rather_than_queues`

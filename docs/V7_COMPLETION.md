@@ -6,9 +6,15 @@ One authoritative record of what is actually done. `IMPLEMENTED` is never `ACCEP
 backend 0.2.0, API contract 1. Schemas: core v5, mission v4, project-goal v13.
 Backend **2,578 collected = 2,575 passed + 3 skipped**; desktop 244/244.
 
-The 3 skips are one external prerequisite, not untested code: **macOS Accessibility
-permission is not granted on this machine** (`tests/unit/test_agent_provider.py:943,
-954, 973` report "no accessibility tree on this machine").
+**Current (2026-12-01):** backend **2,632 passed + 18 skipped** across `tests`
+(unit + integration + security), after G01–G03, G05 work and the new compensation
+and multi-process acceptance. The skip count rose from 3 to 18 as newly added
+tests carry the same external-prerequisite skips (macOS Accessibility, etc.); the
+original 3 are unchanged.
+
+The 3 original skips are one external prerequisite, not untested code: **macOS
+Accessibility permission is not granted on this machine**
+(`tests/unit/test_agent_provider.py:943, 954, 973` report "no accessibility tree").
 
 ## Execution mode
 
@@ -21,11 +27,11 @@ claim is checked against its diff before it is reported as done.
 
 | Gate | Requirement | Status | Evidence |
 |---|---|---|---|
-| G01 | Durable ProofRoute receipts written to the audit chain | `IN_PROGRESS` | — |
-| G02 | Real RealityFork apply + compensation | `IN_PROGRESS` | investigation complete |
-| G03 | Cross-backend approval race safety | `NOT_STARTED` | single-process case covered by one-shot claim |
-| G04 | Event-driven restart reconciliation | `NOT_STARTED` | `restart_live.py` uses a 3s delay |
-| G05 | Real Electron UI acceptance | `NOT_STARTED` | endpoints 17/17; window never opened |
+| G01 | Durable ProofRoute receipts written to the audit chain | `VERIFIED_INTEGRATION` | one receipt per settled attempt, written at settlement; `tests/integration/test_receipt_production.py` drives the real path; control fails 2 tests without the wiring. Not yet `VERIFIED_LIVE` — no acceptance run has read a receipt back after a backend restart |
+| G02 | Real RealityFork apply + compensation | `VERIFIED_INTEGRATION` | three defects fixed: digest read from the key never emitted, empty scope/device_id, and no compensation route. `tests/integration/test_compensation.py` 5 pass; two new routes documented in `rest-api.md`. Not `VERIFIED_LIVE` — no acceptance has driven apply→approve→compensate against a running backend |
+| G03 | Cross-backend approval race safety | `VERIFIED_LIVE` | `approval_race_live.py` 16/16 over three runs: exactly one 200, one 409, one ledger row, one OS process, one `node.started`. The one-shot claim is on the mission store. The shared-audit `seq` collision it exposed is fixed (see below) and `audit_multiprocess_live.py` 10/10 with a biting control |
+| G04 | Event-driven restart reconciliation | `VERIFIED_LIVE` | 45/45; the kill now waits for the service to announce its socket is bound. A redundant repair *proposal* after restart remains — recorded in `MASTER-CHECKPOINT.md` |
+| G05 | Real Electron UI acceptance | `VERIFIED_NATIVE_UI` | The real window (`desktop/ui/index.html`, title "VoiceOS") driven over CDP: a `keep_service_healthy` mission was created, a repair parked for approval, approved through the "Approve this action" button, the service really started (`{"status":"ok"}`, live pid), the verdict flipped `violated`→`met`, Cancel worked, and a backend restart left the service adopted on the same pid with the missions still `cancelled`. POLICY-DEPENDENT: a positive pass needs `ACTIONMESH_POLICY_FILE` allowing the observation — a grant alone never authorizes (fail-closed default is deny), which the window reported correctly. The Missions form now has a Project selector and sends `project_id`, so a service mission created through the form resolves its service (two renderer tests; verified live) |
 | G06 | Real model inference | `BLOCKED` | `EXTERNAL_PREREQUISITE`: no credential. `AVAILABLE_PROVIDERS` is `{anthropic, desktop}`; `ANTHROPIC_API_KEY` unset, `ACTIONMESH_PROVIDER_BRIDGE_SOCKET` unset (the bridge needs the Electron main process running) |
 | G07 | Independent MissionForge missions | `VERIFIED_INTEGRATION` | template compiles through real route |
 | G08 | Voice acceptance | `NOT_STARTED` | — |
@@ -56,6 +62,8 @@ claim is checked against its diff before it is reported as done.
 | Cross-mission coordination | 13/13 | `cross_mission_coordination_live.py` |
 | Adopted-process stop | 10/10 | `adopted_process_stop_live.py` |
 | Mission control endpoints | 17/17 | `mission_control_live.py` |
+| Cross-backend approval race | 16/16 | `approval_race_live.py` |
+| Shared audit DB across two backends | 10/10 | `audit_multiprocess_live.py` |
 
 ## G01 — Why receipts are not yet evidence
 
@@ -76,6 +84,29 @@ body plus supersession linkage, written durably at settlement rather than on req
 To be completed from the RealityFork investigation. What is already known: preview,
 manifest and digest machinery exist, and a real-filesystem rollback test exists, but no
 live apply-and-compensate acceptance has ever been run.
+
+## G03 — Shared-audit multi-process defect (fixed)
+
+`AuditLog.append` computed `seq = len(self._records)` and `prev_hash = self.head` from
+process-local memory. Two backends on one `ACTIONMESH_AUDIT_DB` therefore chose the same
+next position and the loser's `INSERT` raised `UNIQUE constraint failed: audit_records.seq`
+— a live execution that left no audit record, and every later execution 500ing. Fixed by
+moving `(seq, prev_hash)` assignment into `SqliteAuditBackend.append_serialized`, which
+reads the next position and link from the table under a database-wide `BEGIN IMMEDIATE`.
+`AuditLog.verify()` now reads the durable chain rather than this process's list, so a
+verification is about the file rather than about what one process happened to see.
+
+The same fix pattern (`open_serialized`) guards the schema migration in `SQLiteStore` and
+`MissionStore`: two processes opening a cold profile raced `ALTER TABLE` and the second
+raised `duplicate column name: state`.
+
+**Honest scope.** One profile means one backend by design: `desktop/app/main.js` holds a
+single-instance lock exactly because a second backend on one data directory corrupts the
+shared stores. This fix makes the durable stores safe if that invariant is ever violated
+(two processes pointed at one `ACTIONMESH_AUDIT_DB`), but it does not make a cold-profile
+two-process launch a supported deployment — a device-identity enrolment race remains and
+is out of scope. `audit_multiprocess_live.py` tests the supported shared-file case: A
+opens and writes, then B opens on the same file and both append.
 
 ## Blockers requiring the user
 

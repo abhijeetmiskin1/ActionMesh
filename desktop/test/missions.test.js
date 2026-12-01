@@ -153,3 +153,87 @@ test('state classes distinguish a terminal mission from an active one', () => {
   assert.equal(M.verdictClass('met'), 'ok');
   assert.equal(M.verdictClass('violated'), 'bad');
 });
+test('a new mission carries the selected project so a service can be scoped', async () => {
+  // A service mission resolves its service by name *within its project*; without a
+  // project the lookup finds nothing and the mission reports the service unavailable.
+  // The form must therefore offer the registered projects and send the chosen one.
+  const posts = [];
+  const bridge = {
+    request: async ({ method, path: route, body }) => {
+      if (route === '/voiceos/mission-templates') {
+        return { ok: true, body: { templates: [{
+          template: 'keep_service_healthy', title: 'Keep a managed service answering',
+          summary: 'Observe a service', recovery: 'approval_required', max_repairs: 2,
+          parameters: [{ name: 'service', description: 'service name', required: true }],
+        }] } };
+      }
+      if (route === '/api/v1/projects') {
+        return { ok: true, body: {
+          projects: [{ project_id: 'proj_1', name: 'Demo', kind: 'folder' }],
+          selected: { project_id: 'proj_1' },
+        } };
+      }
+      if (method === 'POST' && route === '/voiceos/missions') {
+        posts.push(body);
+        return { ok: true, body: { mission_id: 'm9' } };
+      }
+      return { ok: false, status: 404, body: { detail: 'not found' } };
+    },
+  };
+  const { ctx, document } = contextWith(bridge);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const controller = ctx.window.ActionMeshMissions.install(bridge);
+
+  await controller.loadTemplates();
+  const projectSelect = document.getElementById('missionsProject');
+  assert.ok(projectSelect, 'the form offers a project selector');
+  assert.equal(projectSelect.value, 'proj_1', 'it defaults to the active project');
+
+  const templateSelect = document.getElementById('missionsTemplate');
+  templateSelect.value = 'keep_service_healthy';
+  // Selecting a template renders its parameter fields.
+  templateSelect.dispatch('change', {});
+  // The service parameter input is rendered from the template's declared parameters.
+  const input = document.querySelector('[data-parameter="service"]');
+  assert.ok(input, 'the template parameter field is rendered');
+  input.value = 'svc-a';
+
+  await controller.create();
+  assert.equal(posts.length, 1, 'one create request');
+  assert.equal(posts[0].project_id, 'proj_1', 'the project id travels with the mission');
+  assert.equal(posts[0].parameters.service, 'svc-a');
+  assert.equal(posts[0].template, 'keep_service_healthy');
+});
+
+test('with no project registered the create request omits project_id', async () => {
+  const posts = [];
+  const bridge = {
+    request: async ({ method, path: route, body }) => {
+      if (route === '/voiceos/mission-templates') {
+        return { ok: true, body: { templates: [{
+          template: 'watch_file_present', title: 'Watch for a file', summary: 'watch',
+          recovery: 'observe_only', max_repairs: 0,
+          parameters: [{ name: 'path', description: 'path', required: true }],
+        }] } };
+      }
+      if (route === '/api/v1/projects') return { ok: true, body: { projects: [], selected: null } };
+      if (method === 'POST' && route === '/voiceos/missions') {
+        posts.push(body);
+        return { ok: true, body: { mission_id: 'm10' } };
+      }
+      return { ok: false, status: 404, body: { detail: 'not found' } };
+    },
+  };
+  const { ctx, document } = contextWith(bridge);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const controller = ctx.window.ActionMeshMissions.install(bridge);
+  await controller.loadTemplates();
+  assert.equal(document.getElementById('missionsProject').value, '');
+  const templateSelect = document.getElementById('missionsTemplate');
+  templateSelect.value = 'watch_file_present';
+  templateSelect.dispatch('change', {});
+  document.querySelector('[data-parameter="path"]').value = 'note.txt';
+  await controller.create();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].project_id, undefined, 'an unscoped mission sends no project_id');
+});

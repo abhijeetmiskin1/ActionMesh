@@ -330,6 +330,40 @@ function note(text) {
       }
     }
 
+    async function loadProjects() {
+      const selectNode = byId('missionsProject');
+      if (!selectNode) return;
+      try {
+        const body = await call('GET', '/api/v1/projects');
+        const projects = Array.isArray(body.projects) ? body.projects : [];
+        const current = selectNode.value;
+        clearInto(selectNode);
+        const none = document.createElement('option');
+        none.value = '';
+        none.textContent = projects.length ? 'No project (unscoped)' : 'No registered projects';
+        selectNode.append(none);
+        for (const project of projects) {
+          const option = document.createElement('option');
+          option.value = project.project_id;
+          option.textContent = project.name || project.project_id;
+          selectNode.append(option);
+        }
+        // Keep a still-valid choice the user already made; otherwise default to the
+        // active project so the common case is one click.
+        const ids = new Set(projects.map((project) => project.project_id));
+        const active = body.selected && body.selected.project_id
+          ? String(body.selected.project_id) : '';
+        selectNode.value = ids.has(current) ? current
+          : (active && ids.has(active) ? active : '');
+      } catch (error) {
+        clearInto(selectNode);
+        const none = document.createElement('option');
+        none.value = '';
+        none.textContent = `Projects unavailable: ${error.message}`;
+        selectNode.append(none);
+      }
+    }
+
     async function loadTemplates() {
       try {
         const body = await call('GET', '/voiceos/mission-templates');
@@ -338,6 +372,7 @@ function note(text) {
         message(`Could not load templates: ${error.message}`);
         state.templates = [];
       }
+      await loadProjects();
       const selectNode = byId('missionsTemplate');
       if (!selectNode) return;
       clearInto(selectNode);
@@ -389,9 +424,16 @@ function note(text) {
       }
       if (result) result.textContent = 'Creating…';
       try {
+        const projectSelect = byId('missionsProject');
+        const projectId = projectSelect ? projectSelect.value.trim() : '';
         const body = await call('POST', '/voiceos/missions', {
           template: selectNode.value,
           parameters,
+          // A service mission is scoped to the project that owns the service; without
+          // this the resource lookup has no project to search and reports the service
+          // as unavailable. An empty value is "unscoped", which is what file/app
+          // templates need and is the honest default when no project is registered.
+          project_id: projectId || undefined,
         });
         if (result) result.textContent = `Created ${body.mission_id}.`;
         const card = byId('missionsNewCard');
