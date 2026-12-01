@@ -153,6 +153,18 @@ class FakeNode extends Node {
 
   appendChild(node) { this.append(node); return node; }
 
+  /**
+   * `Element.replaceChildren(...nodes)` — a real DOM method the renderer uses to clear a
+   * list or select in one call. Without it the screens it drives (Projects, the lab
+   * selects) throw under node and cannot be asserted; the shim was silently missing a
+   * method the page already relies on.
+   */
+  replaceChildren(...nodes) {
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+
   prepend(...nodes) {
     const added = nodes.map((node) => (typeof node === 'string' ? this.ownerDocument.createTextNode(node) : node));
     for (const node of added) { node.parentNode = this; }

@@ -1514,8 +1514,8 @@ function handleStreamEvent(event) {
   // re-read the view, not to patch local state from an event payload.
   // The executions history (history.js) owns its own dedupe + transient rules;
   // delegating here keeps both views consistent without duplicating them.
-  if (typeof ActionMeshHistory !== 'undefined' && ActionMeshHistory.handleStreamEvent) {
-    ActionMeshHistory.handleStreamEvent(event);
+  if (typeof window.ActionMeshHistory !== 'undefined' && window.ActionMeshHistory.handleStreamEvent) {
+    window.ActionMeshHistory.handleStreamEvent(event);
   }
   if (state.view === 'live') {
     if (data.execution_id && state.selectedExecution === data.execution_id) {
@@ -2771,6 +2771,14 @@ function renderSharing() {
     chip.textContent = on ? 'sharing a frame' : 'not sharing';
     chip.dataset.state = on ? 'on' : 'off';
   }
+  // The center panel carried its own chip showing a literal "—" and nothing ever
+  // wrote to it. It is the same fact as the sidebar chip, so it is driven by the
+  // same value rather than left as a static placeholder.
+  const sessionChip = byId('visualSessionChip');
+  if (sessionChip) {
+    sessionChip.textContent = on ? 'frame held' : 'no frame';
+    sessionChip.dataset.state = on ? 'on' : 'off';
+  }
   const stop = byId('visualStop');
   if (stop) stop.disabled = !on;
   // The stop control exists precisely so that holding a frame is always undoable
@@ -3809,6 +3817,46 @@ function renderBrowserObservation(reply) {
   }
 }
 
+/**
+ * Paint the Page panel with the text the drive actually read.
+ *
+ * The panel advertised itself in markup as the place page text appears, but nothing
+ * ever wrote to it: `browserPageText` exists on the bridge and had no caller, so the
+ * view showed a permanent "No page is being driven." Every page string is untrusted,
+ * so it goes in as a text node — never as markup.
+ */
+function renderBrowserPageText(reply) {
+  const box = byId('browserPageText');
+  if (!box) return;
+  const text = reply && typeof reply.text === 'string' ? reply.text : '';
+  if (!reply) {
+    replace(box, [el('div', { class: 'empty-state' }, [
+      el('p', { text: 'No page is being driven.' }),
+      el('p', { class: 'fine', text: 'Open an address above; the page text appears here as text.' }),
+    ])]);
+    return;
+  }
+  if (!text) {
+    replace(box, [el('div', { class: 'empty-state' }, [
+      el('p', { text: 'The page returned no text.' }),
+      el('p', { class: 'fine', text: reply.url || 'Its content may not be readable text.' }),
+    ])]);
+    return;
+  }
+  replace(box, [el('pre', { class: 'mono', text })]);
+}
+
+/** Ask the active page for its text after a successful drive, and show it. */
+async function refreshBrowserPageText() {
+  if (typeof bridge.browserPageText !== 'function') return;
+  try {
+    const reply = await bridge.browserPageText({ limit: 6000 });
+    renderBrowserPageText(reply);
+  } catch (error) {
+    renderBrowserPageText({ text: '', url: '', note: error && error.message ? error.message : '' });
+  }
+}
+
 function renderBrowserElements(reply) {
   const list = byId('browserElements');
   const count = byId('browserElementCount');
@@ -3835,6 +3883,11 @@ async function runBrowserOp(label, makeCall) {
     browserState.lastReply = reply || null;
     renderBrowserObservation(reply);
     if (reply && Array.isArray(reply.elements)) renderBrowserElements(reply);
+    // A page that was opened or navigated now has text to show; read it once here
+    // rather than leaving the Page panel on its placeholder forever.
+    if (reply && reply.status === 'ok' && !['stop', 'state', 'inspect'].includes(label)) {
+      void refreshBrowserPageText();
+    }
   } catch (error) {
     renderBrowserObservation({ status: 'error', note: error && error.message ? error.message : 'the drive refused' });
   } finally {
@@ -3897,6 +3950,9 @@ function wireBrowser() {
     bridge.onBrowserEvent((event) => {
       if (!event) return;
       renderBrowserObservation({ status: 'ok', url: event.url, title: event.title, epoch: event.epoch });
+      // A page that navigated on its own (a link, a redirect) pushes an event with no
+      // drive of ours; the Page panel should follow it rather than keep the old text.
+      if (event.url) void refreshBrowserPageText();
       if (Array.isArray(event.elements)) renderBrowserElements(event);
     });
   }
@@ -5750,7 +5806,15 @@ async function refreshMissions() {
     if (host) host.textContent = 'Mission Control is not available in this build.';
     return;
   }
-  if (!state.backendReady) return;
+  if (!state.backendReady) {
+    // With no backend the mission module never fetches, so the list kept its last
+    // content or sat blank. Say why, the way every other view does.
+    const host = byId('missionsList');
+    if (host) host.textContent = 'Backend offline. Start it in Settings → Backend.';
+    const detail = byId('missionsDetail');
+    if (detail) detail.hidden = true;
+    return;
+  }
   if (!missionsController) missionsController = window.ActionMeshMissions.install(bridge);
   return missionsController.refresh();
 }
@@ -6494,8 +6558,8 @@ function refreshCurrent() {
       // Each owns its own list; the executions list stays silent until its
       // hosts exist (history.js guards), so nothing here can break the panel.
       const primary = refreshHistory();
-      if (typeof ActionMeshHistory !== 'undefined' && ActionMeshHistory.refreshExecHistory) {
-        return Promise.allSettled([primary, ActionMeshHistory.refreshExecHistory()]);
+      if (typeof window.ActionMeshHistory !== 'undefined' && window.ActionMeshHistory.refreshExecHistory) {
+        return Promise.allSettled([primary, window.ActionMeshHistory.refreshExecHistory()]);
       }
       return primary;
     }
@@ -6610,8 +6674,8 @@ function wire() {
   });
   on('historyRefresh', 'click', () => refreshHistory());
   on('execHistoryRefresh', 'click', () => {
-    if (typeof ActionMeshHistory !== 'undefined' && ActionMeshHistory.refreshExecHistory) {
-      ActionMeshHistory.refreshExecHistory();
+    if (typeof window.ActionMeshHistory !== 'undefined' && window.ActionMeshHistory.refreshExecHistory) {
+      window.ActionMeshHistory.refreshExecHistory();
     }
   });
 
@@ -6625,6 +6689,17 @@ function wire() {
 
   // Settings
   on('settingsSave', 'click', (event) => { event.preventDefault(); saveSettings(); });
+  // Reset discards the pending edits in the form and repaints from the app state that
+  // is actually saved. Nothing is written: an unsaved change is abandoned, not applied.
+  on('settingsReset', 'click', (event) => {
+    event.preventDefault();
+    for (const id of SETTINGS_INPUT_IDS) {
+      const input = byId(id);
+      if (input) delete input.dataset.touched;
+    }
+    byId('settingsSaved').textContent = 'Unsaved changes discarded.';
+    refreshSettings().catch((error) => toast(`Could not reload settings: ${error.message}`, 'bad'));
+  });
   on('settingsAbout', 'click', (event) => { event.preventDefault(); bridge.showAbout(); });
   on('backendRestart', 'click', () => backendAction('restart'));
   on('backendStop', 'click', () => backendAction('stop'));
@@ -7021,11 +7096,11 @@ async function boot() {
   // gate is re-checked on every boot and never flips silently. The host
   // is optional — its absence must never become a boot failure.
   const mount = byId('onboardingMount');
-  if (mount && typeof ActionMeshOnboarding !== 'undefined' && ActionMeshOnboarding.renderOnboarding) {
+  if (mount && typeof window.ActionMeshOnboarding !== 'undefined' && window.ActionMeshOnboarding.renderOnboarding) {
     const settings = (state.appState && state.appState.settings) || {};
     if (settings.onboardingCompleted !== true) {
       mount.hidden = false;
-      ActionMeshOnboarding.renderOnboarding(mount, bridge, { initialState: state.appState });
+      window.ActionMeshOnboarding.renderOnboarding(mount, bridge, { initialState: state.appState });
     }
   }
   // The stream is opened by the main process when the backend comes up, which can be
