@@ -44,6 +44,10 @@ from actionmesh.agent.runner import CommandRunner, read_process_facts
 #: Live children this agent will hold. Beyond this, starting another is refused rather
 #: than queued: a queue hides how many processes are already running.
 MAX_CHILDREN = 16
+#: How many reap passes to wait for a live loop's child watcher to deliver an exit code
+#: after the kernel reports the pid gone. A handful of passes is ample; the bound stops a
+#: handle whose loop died from holding its record unresolved for ever.
+_CODE_WAIT_PASSES = 5
 #: Seconds to wait for a loopback probe before calling a port unbound.
 PROBE_TIMEOUT_S = 1.0
 #: How much of a captured log one child may accumulate before it is trimmed from the
@@ -524,6 +528,13 @@ class ProcessRegistry:
         #: what a database is. Set by the provider; ``None`` in tests that have no ledger.
         self.journal: Callable[[ProcessRecord], None] | None = None
         self._live: dict[str, asyncio.subprocess.Process] = {}
+        #: Live handles whose child is gone but whose exit code has not arrived yet.
+        #: The loop's child watcher sets ``returncode`` a beat after the kernel reports
+        #: the pid gone, so a single reap can catch ``None`` with the child already
+        #: finished. We defer finalising for a few passes so the real code lands instead
+        #: of reporting "exited, code unknown"; the counter bounds the wait so a handle
+        #: on a dead loop still finalises rather than leaking.
+        self._pending_code: dict[str, int] = {}
         self._servers: dict[str, str] = {}  # server name -> process_id
         # Killed children whose transport is still owed a close. They are not records:
         # nothing may address them, which is the whole reason they are here.
@@ -762,18 +773,26 @@ class ProcessRegistry:
                 # child into an invented exit.
                 if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
                     # The child is gone, but its code may not have reached this handle
-                    # if the loop that made it is no longer running. Reap the real status
-                    # from the kernel before finalising, so a clean exit is not reported
-                    # with an unknown code. waitpid only succeeds for a child of this
-                    # process; if the kernel cannot give it, the code stays None -- "exited,
-                    # code unknown" -- which is honest, not a guessed zero.
+                    # yet: the loop's watcher sets returncode a beat after the kernel
+                    # reports the pid gone, and that loop may also be dead entirely.
+                    # First try to reap the real status from the kernel.
                     code = _try_reap_status(record.pid)
+                    if code is None:
+                        # No code from the kernel (the live loop owns the reap). Give the
+                        # watcher a few passes to deliver it instead of reporting a clean
+                        # exit as "code unknown". Bounded so a handle on a dead loop still
+                        # finalises rather than leaking.
+                        waits = self._pending_code.get(process_id, 0)
+                        if waits < _CODE_WAIT_PASSES:
+                            self._pending_code[process_id] = waits + 1
+                            continue
                     record.exit_code = code
                     record.state = (
                         TERMINATED if code is not None and code != 0
                         else EXITED
                     )
                     record.ended_at = datetime.now(UTC)
+                    self._pending_code.pop(process_id, None)
                     self._live.pop(process_id, None)
                     _close(process)
                     self._tell(record)

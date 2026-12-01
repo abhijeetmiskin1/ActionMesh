@@ -260,9 +260,12 @@ class TestOwnership(_Spawn):
 
     def test_a_child_that_exited_cleanly_is_reaped_as_exited(self) -> None:
         record = self.start("git", "--version")
+        # The exit code arrives asynchronously from the loop's child watcher, so under
+        # load the state can flip to EXITED a pass or two before the code lands. Wait
+        # for the code (bounded), not just the state -- otherwise this races the watcher.
         for _ in range(50):
             self.registry.reap()
-            if record.state != RUNNING:
+            if record.state != RUNNING and record.exit_code is not None:
                 break
             self.await_(asyncio.sleep(0.02))
         self.assertEqual(record.state, EXITED)
