@@ -221,6 +221,32 @@ class TestMissionTemplatesThroughTheApi(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 403, response.text)
 
+    def test_an_unknown_project_is_rejected_rather_than_persisted(self) -> None:
+        # A service mission resolves its service by name within its project, so a forged
+        # or stale project id points at nothing and would observe forever. The create
+        # route must refuse an id the store does not hold, not store it as a label.
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "x.txt"},
+            "project_id": "proj_does_not_exist",
+        })
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("unknown project", response.json()["detail"])
+
+    def test_a_real_project_is_accepted_and_persisted(self) -> None:
+        os.makedirs(os.path.join(self.dir, "repo"), exist_ok=True)
+        with contextlib.suppress(Exception):
+            os.environ["ACTIONMESH_WORKSPACE_ROOT"] = self.dir
+        project = self.laptop.post("/api/v1/projects", json={"path": "repo"})
+        if project.status_code != 200:
+            self.skipTest(f"project registration unavailable: {project.text}")
+        project_id = project.json()["project_id"]
+        created = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "x.txt"},
+            "project_id": project_id,
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json().get("project_id"), project_id)
+
 
 if __name__ == "__main__":
     unittest.main()

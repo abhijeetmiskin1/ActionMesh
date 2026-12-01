@@ -795,7 +795,10 @@ def _mission_request_refusal(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _mission_fields(payload: dict[str, Any], *, device_id: Callable[[], str]) -> dict[str, Any]:
+def _mission_fields(
+    payload: dict[str, Any], *, device_id: Callable[[], str],
+    project_exists: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
     """Validate a mission body and return the fields a ``Mission`` is built from.
 
     One function for both the direct path and a compiled template, so a template cannot
@@ -843,10 +846,18 @@ def _mission_fields(payload: dict[str, Any], *, device_id: Callable[[], str]) ->
             status_code=409,
             detail="enable the local laptop agent before creating a repairing mission",
         )
+    # A mission that names a project must name one that exists. An unknown project is
+    # not a harmless label: a service mission resolves its service by name *within* its
+    # project, so a stale or forged id would make the mission point at nothing and fail
+    # its observation forever. Bytes there are not authorization, so this checks the
+    # store, not the request. An empty id is "unscoped" and needs no project.
+    claimed_project = str(payload.get("project_id") or "")
+    if claimed_project and project_exists is not None and not project_exists(claimed_project):
+        raise HTTPException(status_code=422, detail=f"unknown project {claimed_project!r}")
     return {
         "objective": objective,
         "actor_id": str(payload.get("actor_id") or "voiceos-local"),
-        "project_id": str(payload.get("project_id") or ""),
+        "project_id": claimed_project,
         "device_id": resolved_device or "",
         "resources": tuple(str(item) for item in resources),
         "success_conditions": tuple(dict(item) for item in conditions),
@@ -3157,6 +3168,22 @@ def create_app(
             )
         return out
 
+    def _mission_project_exists() -> Callable[[str], bool]:
+        """Whether a project id names a project this process actually holds.
+
+        A closed-over lookup reads the store at call time, so it sees a project created
+        while the app is running and forgets one that was removed -- the question is
+        "does this project exist now", answered from the source of truth.
+        """
+        store = getattr(app.state, "project_goal_store", None)
+
+        def exists(project_id: str) -> bool:
+            if store is None:
+                return False
+            return store.get_project(project_id) is not None
+
+        return exists
+
     @app.post("/voiceos/missions")
     def missions_create(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
         """Create a persistent mission, directly or from a typed template. Local only.
@@ -3220,7 +3247,8 @@ def create_app(
                 "device_id": payload.get("device_id"),
                 "expires_at": payload.get("expires_at"),
             }
-        built = _mission_fields(fields, device_id=_voiceos_local_device_id)
+        built = _mission_fields(fields, device_id=_voiceos_local_device_id,
+                                project_exists=_mission_project_exists())
         mission = Mission(
             mission_id=str(payload.get("mission_id") or f"mission_{uuid.uuid4().hex[:10]}"),
             state=Lifecycle.READY,
