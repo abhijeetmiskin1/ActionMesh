@@ -190,8 +190,11 @@ inline — it does not take a service id.
   could do (it sent no `project_id`, so the observer reported the service "not available
   to observe"). Two renderer tests in `test/missions.test.js` pin it; removing the
   `project_id` line fails one. Desktop 246/246.
-- The restart acceptance's third scenario depends on a 3-second startup delay to place
-  the kill after the effect; it is timing-dependent rather than synchronised on an event.
+- ~~The restart acceptance's third scenario depends on a 3-second startup delay…~~
+  **Resolved/verified:** the kill now waits on real events — `wait_started` (the
+  service announces it is running), `wait_bound` (it announces its socket is listening),
+  and `service_up` (the port answers) — so the effect provably landed and the kill still
+  precedes verification. No fixed-duration sleep places the kill.
 - `tests/unit/test_processes.py::TestChildCap::test_the_cap_refuses_rather_than_queues`
   flakes under full-suite load (passes in isolation and on a clean re-run); the cap is
   enforced, but the assertion about a freed slot is timing-sensitive.
