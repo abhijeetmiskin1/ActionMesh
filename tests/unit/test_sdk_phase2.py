@@ -75,7 +75,12 @@ def _action(**parameters: Any) -> Action:
 
 class TestPythonProviderNameParity(unittest.TestCase):
     def test_available_providers_match_the_real_python_transports(self) -> None:
-        self.assertEqual(AVAILABLE_PROVIDERS, frozenset({"anthropic", "desktop"}))
+        # openai_compatible gained a direct transport, but only behind an opt-in
+        # allowlist (ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_BASE_URL). The set is the
+        # names build_provider accepts; the endpoint gate is tested below.
+        self.assertEqual(
+            AVAILABLE_PROVIDERS, frozenset({"anthropic", "desktop", "openai_compatible"})
+        )
 
     def test_anthropic_is_the_only_direct_python_provider(self) -> None:
         # No key, no bridge: anthropic must name the missing credential, not
@@ -95,10 +100,10 @@ class TestPythonProviderNameParity(unittest.TestCase):
         self.assertIsNone(provider)
         self.assertIn("ACTIONMESH_PROVIDER_BRIDGE_SOCKET", reason)
 
-    def test_openai_gemini_and_compatible_are_not_direct_python_providers(self) -> None:
+    def test_openai_and_gemini_are_not_direct_python_providers(self) -> None:
         # They are implemented in providers.js behind the bridge; naming them
         # here would claim a direct API that the closed transport does not carry.
-        for name in ("openai", "gemini", "openai_compatible"):
+        for name in ("openai", "gemini"):
             provider, reason = build_provider(
                 LlmConfig(provider=name),
                 environ={CRED_ENV: "test"},
@@ -106,6 +111,17 @@ class TestPythonProviderNameParity(unittest.TestCase):
             )
             self.assertIsNone(provider, name)
             self.assertIn("no approved outbound transport", reason, name)
+
+    def test_openai_compatible_fails_closed_without_an_approved_endpoint(self) -> None:
+        # The direct transport dials only an operator-named endpoint. Unset, it must
+        # resolve to None and name the variable to set -- never a silent dial, never a
+        # live claim. The endpoint itself must be local, or https:443 (tested in
+        # test_llm_openai_compatible).
+        provider, reason = build_provider(
+            LlmConfig(provider="openai_compatible"), environ={CRED_ENV: "test"},
+        )
+        self.assertIsNone(provider)
+        self.assertIn("ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_BASE_URL", reason)
 
     def test_a_model_answer_is_still_not_an_authority(self) -> None:
         # build_provider never lets a provider name become a grant; the

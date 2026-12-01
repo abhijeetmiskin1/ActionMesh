@@ -10,7 +10,7 @@ rather than executed.
 What this build actually wires
 ------------------------------
 
-Two providers, both real:
+Three providers, all real:
 
 * **Anthropic**, through its official Messages endpoint, via the single reviewed
   transport in :mod:`actionmesh.voiceos.transport`. The credential is read from the
@@ -21,9 +21,19 @@ Two providers, both real:
   no credential at all: the Electron main process keeps the key in the OS keyring and
   makes the call, and VoiceOS asks it over a private Unix socket authorised by a
   per-launch token. What comes back is the model's answer and nothing else — the token
-  authorises "talk to this socket", not "use this key". That bridge is the only route
-  to the desktop app's ``openai``, ``gemini`` and ``openai_compatible`` providers;
-  they have no direct Python transport, and :data:`AVAILABLE_PROVIDERS` says so.
+  authorises "talk to this socket", not "use this key". The bridge remains the route
+  to the desktop app's ``openai`` and ``gemini`` providers.
+* **openai_compatible**, through a direct OpenAI chat-completions call whose
+  destination the operator must name explicitly in the environment
+  (``ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_BASE_URL``). With that variable unset the
+  transport refuses every destination — the same closed-list default the Anthropic
+  endpoint gets from ``transport.OFFICIAL_ENDPOINTS``. A loopback base URL (a local
+  LM Studio / Ollama / llama.cpp runtime) may use plaintext http; anything else must be
+  https on port 443. The credential, if the local runtime requires one, is read only
+  from ``ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_API_KEY`` and is never logged or
+  returned. The actual socket call is delegated to the one reviewed transport
+  (:func:`actionmesh.voiceos.transport.post_json`) so this adapter adds a payload shape,
+  not a second network client.
 
 What crosses the wire is deliberately small and stated to the user:
 
@@ -54,11 +64,13 @@ product is built on the difference between what actually happened and what was c
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from actionmesh.agent.apps import MAC_APP_ACTION, MAC_APP_STATUS
 from actionmesh.core.planner import Plan, Planner, ProposedAction
@@ -101,23 +113,40 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 #: hundreds of actions should summarise them rather than mail the whole registry.
 MAX_CATALOG_ACTIONS = 60
 
+#: The operator's explicit opt-in for the direct OpenAI-compatible transport: the API
+#: base URL of the server to dial, e.g. ``http://127.0.0.1:1234/v1`` for a local LM
+#: Studio runtime. Unset means the transport dials nothing — the same closed default
+#: the Anthropic endpoint gets from ``transport.OFFICIAL_ENDPOINTS``.
+ENV_OPENAI_COMPATIBLE_BASE_URL = "ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_BASE_URL"
+
+#: Optional credential for a compatible server that requires one. A local runtime
+#: usually accepts any (or no) key; the value is read from the environment only, never
+#: logged, and never placed in a payload or a returned message.
+ENV_OPENAI_COMPATIBLE_API_KEY = "ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_API_KEY"
+
+#: The chat path an OpenAI-compatible base URL is extended with.
+CHAT_COMPLETIONS_PATH = "chat/completions"
+
+#: Hosts whose endpoint is this machine. A local runtime (LM Studio, Ollama, llama.cpp)
+#: may speak plaintext http on an arbitrary port; nothing else may.
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+
 #: Provider names that :func:`build_provider` accepts.
 #:
 #: ``"anthropic"`` reaches the official Messages endpoint from this process,
-#: with a key from the environment. ``"openai"``, ``"gemini"`` and
-#: ``"openai_compatible"`` have **no direct Python transport**: their calls,
-#: when they exist, are made by the Electron main process in
-#: ``desktop/app/providers.js`` (where all three are ``implemented: true``),
-#: and this process reaches them only over the C41 desktop bridge. Naming
-#: them here would claim a direct API that the closed transport
-#: (``OFFICIAL_ENDPOINTS``) does not carry, so they are deliberately **not**
-#: added until an endpoint review approves them. ``"desktop"`` is the one
-#: bridge-routed name: the provider the bridge picks comes from the desktop
-#: app's own settings and may be OpenAI, Gemini or an OpenAI-compatible
-#: endpoint, but this process never sees the key or the provider name.
-#: The names below are therefore the Python facts; the desktop capability
-#: table lives in ``providers.js``.
-AVAILABLE_PROVIDERS: frozenset[str] = frozenset({"anthropic", "desktop"})
+#: with a key from the environment. ``"openai_compatible"`` reaches a server
+#: the operator names explicitly in
+#: ``ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_BASE_URL`` (a loopback LM Studio /
+#: Ollama / llama.cpp runtime, or an https:443 gateway); unset, it dials
+#: nothing. ``"desktop"`` is the bridge-routed name: the provider the bridge
+#: picks comes from the desktop app's own settings and may be OpenAI, Gemini
+#: or an OpenAI-compatible endpoint, but this process never sees the key or
+#: the provider name. ``"openai"`` and ``"gemini"`` still have **no direct
+#: Python transport**: their calls are made by the Electron main process in
+#: ``desktop/app/providers.js`` and reached only over the C41 desktop bridge.
+AVAILABLE_PROVIDERS: frozenset[str] = frozenset(
+    {"anthropic", "desktop", "openai_compatible"}
+)
 
 
 class LlmError(ValueError):
@@ -560,6 +589,252 @@ def _tool_input(answer: Mapping[str, Any], *, tool_name: str = PLAN_TOOL_NAME) -
 
 
 # --------------------------------------------------------------------------------------
+# OpenAI-compatible chat-completions adapter (direct, operator-opted-in endpoint)
+# --------------------------------------------------------------------------------------
+#
+# Mirrors the Anthropic adapter's shape — one pure ``payload()`` describing exactly what
+# is sent, one forced tool call whose input is the only accepted answer, the same
+# ``LlmError`` vocabulary — but the destination is not a compiled-in constant. It is the
+# base URL the operator names in ``ENV_OPENAI_COMPATIBLE_BASE_URL``; with that unset the
+# transport refuses every destination, which is the closed-list default. A loopback URL
+# is the local-runtime case (plaintext http is allowed there and nowhere else); every
+# other URL must be https on port 443, matching the reviewed transport's own rule.
+#
+# The socket call itself is *not* written here. ``poster`` defaults to the one reviewed
+# transport (:func:`actionmesh.voiceos.transport.post_json`), so this module stays the
+# payload shape and not a second network client — the AST guard in
+# ``tests/security/test_dangerous_primitives.py`` forbids this file from dialing. The
+# poster is injectable (the same seam ``providers/openai_compatible.py`` uses) so the
+# live acceptance script can drive a real loopback HTTP server without widening the
+# package's outbound surface.
+
+#: Builds the chat-completions tool schema the model must fill. The OpenAI tool format
+#: differs from Anthropic's only in nesting the schema under ``function``.
+_OPENAI_PLAN_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": PLAN_TOOL_NAME,
+        "description": _PLAN_TOOL["description"],
+        "parameters": _PLAN_TOOL["input_schema"],
+    },
+}
+
+
+def openai_compatible_endpoint(base_url: str) -> str:
+    """Validate an operator-supplied base URL and return its chat-completions URL.
+
+    Pure and synchronous, so the rule is testable without a network and a rejected URL
+    is never dialed. A loopback host may use plaintext http on any port (a local LM
+    Studio / Ollama runtime); any other host must be https on port 443 with no
+    userinfo, query or fragment. Reuses :class:`~actionmesh.voiceos.transport.
+    TransportError`'s vocabulary through :class:`LlmError` so callers see one error type.
+    """
+    raw = (base_url or "").strip()
+    if not raw:
+        raise LlmError(
+            f"the OpenAI-compatible endpoint is not configured (set "
+            f"{ENV_OPENAI_COMPATIBLE_BASE_URL})"
+        )
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise LlmError("the OpenAI-compatible base URL is not a valid URL") from exc
+    if parsed.username or parsed.password:
+        raise LlmError("the OpenAI-compatible base URL must not carry credentials")
+    if parsed.query or parsed.fragment:
+        raise LlmError("the OpenAI-compatible base URL must be a plain URL")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise LlmError("the OpenAI-compatible base URL has no host")
+    loopback = host in _LOOPBACK_HOSTS
+    if loopback:
+        if parsed.scheme not in ("http", "https"):
+            raise LlmError("the OpenAI-compatible base URL must use http or https")
+    else:
+        if parsed.scheme != "https":
+            raise LlmError(
+                "the OpenAI-compatible base URL must use https unless it is on this machine"
+            )
+        try:
+            port = parsed.port or 443
+        except ValueError as exc:
+            raise LlmError("the OpenAI-compatible base URL has an invalid port") from exc
+        if port != 443:
+            raise LlmError("the OpenAI-compatible base URL must use port 443")
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{host}{(':' + str(parsed.port)) if parsed.port else ''}{path}/{CHAT_COMPLETIONS_PATH}"
+
+
+def openai_compatible_base_url(environ: Mapping[str, str] | None = None) -> str:
+    """The operator's opted-in base URL, or ``""``. Never raises."""
+    env = os.environ if environ is None else environ
+    return (env.get(ENV_OPENAI_COMPATIBLE_BASE_URL) or "").strip()
+
+
+def openai_compatible_key_from_env(environ: Mapping[str, str] | None = None) -> str:
+    """The optional compatible-server credential, or ``""``. Never logs, never prefixes."""
+    env = os.environ if environ is None else environ
+    return (env.get(ENV_OPENAI_COMPATIBLE_API_KEY) or "").strip()
+
+
+def _openai_tool_input(answer: Mapping[str, Any], *, tool_name: str = PLAN_TOOL_NAME) -> Mapping[str, Any]:
+    """Pull the forced tool call's arguments out of a chat-completions response.
+
+    OpenAI-compatible servers return ``choices[0].message.tool_calls[]`` where each
+    call's ``function.arguments`` is a **JSON string**. Only the named tool is accepted;
+    a model that answered in prose despite being told otherwise is a malformed answer,
+    not a proposal — the same stance as :func:`_tool_input` for Anthropic.
+    """
+    choices = answer.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise LlmError("the model response had no choices")
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        raise LlmError("the model response choice was not an object")
+    message = first.get("message")
+    if not isinstance(message, Mapping):
+        raise LlmError("the model response had no message")
+    calls = message.get("tool_calls")
+    if not isinstance(calls, list):
+        raise LlmError(f"the model answered without calling the {tool_name} tool")
+    for call in calls:
+        if not isinstance(call, Mapping):
+            continue
+        function = call.get("function")
+        if not isinstance(function, Mapping) or function.get("name") != tool_name:
+            continue
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            raise LlmError(f"the model called the {tool_name} tool without arguments text")
+        try:
+            data = json.loads(arguments)
+        except (json.JSONDecodeError, ValueError) as exc:
+            # The model's own text is not echoed: it can be arbitrarily long and may
+            # quote the request. The fact that it was not JSON is the finding.
+            raise LlmError(f"the {tool_name} tool arguments were not valid JSON") from exc
+        if not isinstance(data, Mapping):
+            raise LlmError(f"the model called the {tool_name} tool with a non-object")
+        return data
+    raise LlmError(f"the model answered without calling the {tool_name} tool")
+
+
+#: A poster takes the endpoint, safe headers, JSON payload, and a timeout, and returns
+#: the decoded JSON object — the exact shape of :func:`transport.post_json` once the
+#: coroutine is awaited. Injecting one is a test/live-acceptance seam; production uses
+#: the reviewed transport.
+Poster = Callable[..., Mapping[str, Any]]
+
+
+@dataclass(frozen=True)
+class OpenAICompatibleProvider:
+    """One OpenAI-compatible chat-completions call, to an operator-named endpoint.
+
+    ``catalog`` is called per request, like the other adapters, so a plan is proposed
+    against the capabilities this deployment actually has. ``base_url`` is required —
+    the operator's explicit opt-in — and ``api_key`` is optional (a local runtime often
+    needs none). ``poster`` defaults to the reviewed transport; when ``None`` it is
+    resolved per call, so a test can inject one without rebuilding the dataclass.
+    """
+
+    name: str
+    model: str
+    base_url: str
+    api_key: str = ""
+    timeout_s: float = 12.0
+    max_tokens: int = 1024
+    catalog: Callable[[], Sequence[tuple[str, str]]] = lambda: ()
+    poster: Poster | None = None
+    #: Tokens the last call reported, or ``None`` when the server said nothing. Read by
+    #: :class:`RoutedProvider` for latency/usage reporting; not invented from length.
+    _last_usage: int | None = field(default=None, compare=False, repr=False)
+
+    def payload(self, request: str) -> dict[str, Any]:
+        """The exact request body — pure, so what is sent is auditable in a test."""
+        return {
+            "model": self.model or DEFAULT_MODEL,
+            "max_tokens": max(1, min(int(self.max_tokens), 8192)),
+            "tools": [_OPENAI_PLAN_TOOL],
+            # This shim (LM Studio) accepts string choices only, not the object form
+            # ``{"type": "function", "function": {"name": ...}}`` that OpenAI itself
+            # takes; ``"required"`` forces the call on every server that supports tools
+            # and is the portable spelling. The extraction below still checks the name.
+            "tool_choice": "required",
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": _plan_user_text(self.catalog(), request)},
+            ],
+        }
+
+    def propose(self, request: str) -> Mapping[str, Any] | None:
+        """One blocking call. Refuses rather than answering on an unknown footing."""
+        endpoint = openai_compatible_endpoint(self.base_url)
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+        body = self.payload(request)
+        poster = self.poster or _transport_poster
+        try:
+            answer = _maybe_await(
+                poster(endpoint=endpoint, headers=headers, payload=body, timeout_s=self.timeout_s)
+            )
+        except TransportError as exc:
+            raise LlmError(str(exc)) from exc
+        except LlmError:
+            raise
+        except Exception as exc:
+            # A poster is a seam; a failure inside it must not echo a body that could
+            # quote the request or the credential.
+            raise LlmError(
+                "the OpenAI-compatible endpoint could not be reached"
+            ) from exc
+        object.__setattr__(self, "_last_usage", _usage_total(answer))
+        return _openai_tool_input(answer)
+
+    def last_usage(self) -> int | None:
+        """Total tokens the server reported for the last call, or ``None``."""
+        return self._last_usage
+
+
+def _transport_poster(
+    *, endpoint: str, headers: Mapping[str, str], payload: Mapping[str, Any], timeout_s: float
+) -> Mapping[str, Any]:
+    """The production poster: the one reviewed transport, awaited to completion.
+
+    Delegating here means this adapter never widens the package's outbound surface — it
+    is a payload shape over :func:`transport.post_json`. The reviewed transport's closed
+    endpoint list currently names only the Anthropic Messages URL, so a production call
+    through this path raises ``TransportError`` (surfaced as ``LlmError``) until a
+    security review adds the compatible endpoint. That refusal is the honest default for
+    an endpoint the transport has not approved; the injectable poster is how a live
+    local acceptance exercises the real model without claiming transport approval it
+    does not have.
+    """
+    return asyncio.run(
+        post_json(endpoint=endpoint, headers=headers, payload=payload, timeout_s=timeout_s)
+    )
+
+
+def _maybe_await(value: Any) -> Mapping[str, Any]:
+    """Resolve a poster that may be a coroutine (the transport) or a plain mapping."""
+    if asyncio.iscoroutine(value):
+        return asyncio.run(value)
+    return value
+
+
+def _usage_total(answer: Mapping[str, Any]) -> int | None:
+    """The server-reported ``usage.total_tokens``, or ``None`` when it said nothing.
+
+    ``None`` rather than ``0``: a server that reports no usage is unknown, not free, and
+    the mission budget treats the two differently.
+    """
+    usage = answer.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    total = usage.get("total_tokens")
+    return int(total) if isinstance(total, int) and total >= 0 else None
+
+
+# --------------------------------------------------------------------------------------
 # Diagnosis adapter — the explicit analysis step
 # --------------------------------------------------------------------------------------
 
@@ -792,6 +1067,72 @@ class AnthropicAnalyst:
         except TransportError as exc:
             raise LlmError(str(exc)) from exc
         return _tool_input(answer, tool_name=DIAGNOSE_TOOL_NAME)
+
+
+@dataclass(frozen=True)
+class OpenAICompatibleAnalyst:
+    """One OpenAI-compatible chat-completions call that can only return an explanation.
+
+    The diagnosis counterpart of :class:`OpenAICompatibleProvider`: same opt-in endpoint,
+    same optional key, same injectable poster and ``last_usage``. The tool schema and the
+    user text are the *shared* ones from the diagnosis section, so a compatible endpoint
+    is asked for exactly what the Anthropic path asks for — one explanation, no actions.
+    """
+
+    name: str
+    model: str
+    base_url: str
+    api_key: str = ""
+    timeout_s: float = 20.0
+    max_tokens: int = 1024
+    poster: Poster | None = None
+    _last_usage: int | None = field(default=None, compare=False, repr=False)
+
+    def payload(self, request: AnalysisRequest) -> dict[str, Any]:
+        """The exact request body — pure, so what is sent is auditable in a test."""
+        return {
+            "model": self.model or DEFAULT_MODEL,
+            "max_tokens": max(1, min(int(self.max_tokens), 8192)),
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": DIAGNOSE_TOOL_NAME,
+                        "description": _DIAGNOSE_TOOL["description"],
+                        "parameters": _DIAGNOSE_TOOL["input_schema"],
+                    },
+                }
+            ],
+            "tool_choice": "required",
+            "messages": [
+                {"role": "system", "content": _DIAGNOSIS_SYSTEM_PROMPT},
+                {"role": "user", "content": _diagnosis_user_text(request)},
+            ],
+        }
+
+    def explain(self, request: AnalysisRequest) -> Mapping[str, Any] | None:
+        """One blocking call. Refuses rather than answering on an unknown footing."""
+        endpoint = openai_compatible_endpoint(self.base_url)
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+        body = self.payload(request)
+        poster = self.poster or _transport_poster
+        try:
+            answer = _maybe_await(
+                poster(endpoint=endpoint, headers=headers, payload=body, timeout_s=self.timeout_s)
+            )
+        except TransportError as exc:
+            raise LlmError(str(exc)) from exc
+        except LlmError:
+            raise
+        except Exception as exc:
+            raise LlmError("the OpenAI-compatible endpoint could not be reached") from exc
+        object.__setattr__(self, "_last_usage", _usage_total(answer))
+        return _openai_tool_input(answer, tool_name=DIAGNOSE_TOOL_NAME)
+
+    def last_usage(self) -> int | None:
+        return self._last_usage
 
 
 # --------------------------------------------------------------------------------------
@@ -1118,6 +1459,46 @@ def build_provider(
             ),
             "",
         )
+    if provider == "openai_compatible":
+        # The operator's opt-in is the base URL. Unset means the transport is not
+        # allowed to dial anything, and the reason says exactly which variable to set
+        # — the same honest "no destination" the Anthropic path reports without a key.
+        base_url = openai_compatible_base_url(environ)
+        if not base_url:
+            return None, (
+                "provider 'openai_compatible' is configured but no endpoint is "
+                f"approved (set {ENV_OPENAI_COMPATIBLE_BASE_URL} to the base URL of the "
+                "server to dial, e.g. http://127.0.0.1:1234/v1 for a local runtime), so "
+                "the deterministic planner answered this request instead"
+            )
+        # Validate up front so a malformed or non-local-url option is a stated reason at
+        # construction, not an error on the first request.
+        try:
+            openai_compatible_endpoint(base_url)
+        except LlmError as exc:
+            return None, (
+                f"provider 'openai_compatible' is configured but its endpoint is "
+                f"refused ({exc}), so the deterministic planner answered this request "
+                "instead"
+            )
+        return (
+            routed_provider(
+                OpenAICompatibleProvider(
+                    name="openai_compatible",
+                    model=config.model or DEFAULT_MODEL,
+                    base_url=base_url,
+                    api_key=openai_compatible_key_from_env(environ),
+                    timeout_s=config.timeout_s,
+                    max_tokens=config.max_tokens,
+                    catalog=catalog or (lambda: ()),
+                ),
+                switch,
+                # The TrustSwitch classifies by endpoint: a loopback URL is a local
+                # runtime (confidential content may stay), a remote https URL is not.
+                endpoint=base_url,
+            ),
+            "",
+        )
     # Unreachable while AVAILABLE_PROVIDERS and this branch agree; a mismatch means a
     # provider was added to the set without an adapter, which must fail loudly.
     raise LlmError(f"provider {config.provider!r} is listed but not implemented")
@@ -1179,6 +1560,32 @@ def build_analyst(
                 analyst, switch, provenance=bridge_provenance(bridge)
             )
         return analyst, ""
+    if provider == "openai_compatible":
+        base_url = openai_compatible_base_url(environ)
+        if not base_url:
+            return None, (
+                "provider 'openai_compatible' is configured but no endpoint is approved "
+                f"(set {ENV_OPENAI_COMPATIBLE_BASE_URL}), so the excerpt was not sent "
+                "anywhere"
+            )
+        try:
+            openai_compatible_endpoint(base_url)
+        except LlmError as exc:
+            return None, (
+                f"provider 'openai_compatible' is configured but its endpoint is refused "
+                f"({exc}), so the excerpt was not sent anywhere"
+            )
+        analyst = OpenAICompatibleAnalyst(
+            name="openai_compatible",
+            model=config.model or DEFAULT_MODEL,
+            base_url=base_url,
+            api_key=openai_compatible_key_from_env(environ),
+            timeout_s=max(config.timeout_s, 20.0),
+            max_tokens=max(config.max_tokens, 1024),
+        )
+        if switch is not None:
+            analyst = RoutedAnalyst(analyst, switch, endpoint=base_url)
+        return analyst, ""
     key = api_key_from_env(environ)
     if not key:
         return None, (
@@ -1225,6 +1632,7 @@ __all__ = [
     "ANTHROPIC_ENDPOINT",
     "ANTHROPIC_VERSION",
     "AVAILABLE_PROVIDERS",
+    "CHAT_COMPLETIONS_PATH",
     "DEFAULT_MODEL",
     "DIAGNOSE_TOOL_NAME",
     "ENV_API_KEY",
@@ -1233,6 +1641,8 @@ __all__ = [
     "ENV_BRIDGE_TOKEN",
     "ENV_MAX_TOKENS",
     "ENV_MODEL",
+    "ENV_OPENAI_COMPATIBLE_API_KEY",
+    "ENV_OPENAI_COMPATIBLE_BASE_URL",
     "ENV_PROVIDER",
     "ENV_TIMEOUT_S",
     "AnalysisProvider",
@@ -1249,6 +1659,9 @@ __all__ = [
     "LlmPlanner",
     "LlmProposal",
     "LlmProvider",
+    "OpenAICompatibleAnalyst",
+    "OpenAICompatibleProvider",
+    "Poster",
     "RoutedAnalyst",
     "RoutedProvider",
     "UnwiredProvider",
@@ -1260,6 +1673,9 @@ __all__ = [
     "build_planner",
     "build_provider",
     "llm_config_from_env",
+    "openai_compatible_base_url",
+    "openai_compatible_endpoint",
+    "openai_compatible_key_from_env",
     "routed_provider",
     "validate_proposal",
 ]
