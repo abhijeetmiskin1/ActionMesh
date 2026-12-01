@@ -114,7 +114,6 @@ opens and writes, then B opens on the same file and both append.
 
 | Blocker | Why it cannot be completed here |
 |---|---|
-| G06 real model inference | No credential: `ANTHROPIC_API_KEY` unset and the desktop bridge socket is only present while the Electron main process runs with a key in the OS keyring |
 | G11 physical multi-device | Needs a second physical device paired on the network |
 | G08 physical microphone | Needs OS microphone authorization |
 | G05 accessibility-dependent UI paths | Needs macOS Accessibility permission |
