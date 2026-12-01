@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import UTC, datetime
 from unittest import mock
@@ -33,6 +34,7 @@ from actionmesh.agent.processes import (
     ProcessObservation,
     ProcessRecord,
     ProcessRegistry,
+    _try_reap_status,
     is_listening,
     loopback_http_observation,
     observe_process,
@@ -265,6 +267,38 @@ class TestOwnership(_Spawn):
             self.await_(asyncio.sleep(0.02))
         self.assertEqual(record.state, EXITED)
         self.assertEqual(record.exit_code, 0)
+
+    def test_try_reap_status_reads_a_real_exit_code_or_none(self) -> None:
+        # The GONE-but-no-code path (a transport from a dead loop) used to finalise a
+        # clean child as EXITED with exit_code None. The recoverer must read the true
+        # status when the kernel still has it, and never invent one it cannot read.
+        child = subprocess.Popen(["git", "--version"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child.wait()
+        code = _try_reap_status(child.pid)
+        # After wait() the status is already consumed, so this is the unrecoverable
+        # branch: it must return None, not a guessed zero.
+        self.assertIsNone(code, f"a consumed status must not be guessed, got {code!r}")
+        # A clearly-not-a-child / invalid pid yields None rather than raising.
+        self.assertIsNone(_try_reap_status(None))
+        self.assertIsNone(_try_reap_status(0))
+        self.assertIsNone(_try_reap_status(-1))
+
+    def test_a_reapable_child_status_is_recovered_from_the_kernel(self) -> None:
+        # A child this process has NOT yet waited on: _try_reap_status must return
+        # its real code (0 for a clean exit) and consume the zombie.
+        child = subprocess.Popen(["git", "--version"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Give the kernel a moment to make the zombie; poll without reaping via wait().
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(child.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        code = _try_reap_status(child.pid)
+        self.assertEqual(code, 0, f"a clean child's code should be recovered, got {code!r}")
 
     def test_a_child_that_failed_is_reaped_as_terminated_not_exited(self) -> None:
         record = self.start("git", "not-a-command")

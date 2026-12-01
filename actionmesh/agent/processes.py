@@ -223,6 +223,30 @@ def _close(process: asyncio.subprocess.Process) -> None:
         cast("Any", process).close()
 
 
+def _try_reap_status(pid: int | None) -> int | None:
+    """The child's exit code from the kernel, or None if it cannot be read here.
+
+    Used only when a live transport's ``returncode`` never arrived (its creating loop
+    is gone). ``waitpid`` with ``WNOHANG`` succeeds exactly once for a child of this
+    process and returns ``(pid, status)``; we return ``os.waitstatus_to_exitcode`` of
+    that status. Any failure — not our child, already reaped, negative/garbage pid —
+    yields None rather than a guessed zero, so the record reads "exited, code unknown"
+    instead of silently claiming a clean exit it cannot prove.
+    """
+    if pid is None or pid <= 0:
+        return None
+    try:
+        reaped, status = os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        return None
+    if reaped != pid:
+        return None
+    try:
+        return os.waitstatus_to_exitcode(status)
+    except (ValueError, OSError):
+        return None
+
+
 def _revalidate(record: ProcessRecord) -> str:
     """The kernel's answer about ``record`` immediately before it would be signalled.
 
@@ -737,7 +761,18 @@ class ProcessRegistry:
                 # we captured a stable identity; missing evidence must not turn a live
                 # child into an invented exit.
                 if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
-                    record.state = EXITED
+                    # The child is gone, but its code may not have reached this handle
+                    # if the loop that made it is no longer running. Reap the real status
+                    # from the kernel before finalising, so a clean exit is not reported
+                    # with an unknown code. waitpid only succeeds for a child of this
+                    # process; if the kernel cannot give it, the code stays None -- "exited,
+                    # code unknown" -- which is honest, not a guessed zero.
+                    code = _try_reap_status(record.pid)
+                    record.exit_code = code
+                    record.state = (
+                        TERMINATED if code is not None and code != 0
+                        else EXITED
+                    )
                     record.ended_at = datetime.now(UTC)
                     self._live.pop(process_id, None)
                     _close(process)
