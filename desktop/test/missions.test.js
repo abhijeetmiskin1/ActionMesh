@@ -164,6 +164,7 @@ test('a new mission carries the selected project so a service can be scoped', as
         return { ok: true, body: { templates: [{
           template: 'keep_service_healthy', title: 'Keep a managed service answering',
           summary: 'Observe a service', recovery: 'approval_required', max_repairs: 2,
+          contract: 'http_service',
           parameters: [{ name: 'service', description: 'service name', required: true }],
         }] } };
       }
@@ -212,7 +213,7 @@ test('with no project registered the create request omits project_id', async () 
       if (route === '/voiceos/mission-templates') {
         return { ok: true, body: { templates: [{
           template: 'watch_file_present', title: 'Watch for a file', summary: 'watch',
-          recovery: 'observe_only', max_repairs: 0,
+          recovery: 'observe_only', max_repairs: 0, contract: 'file_exists',
           parameters: [{ name: 'path', description: 'path', required: true }],
         }] } };
       }
@@ -236,4 +237,34 @@ test('with no project registered the create request omits project_id', async () 
   await controller.create();
   assert.equal(posts.length, 1);
   assert.equal(posts[0].project_id, undefined, 'an unscoped mission sends no project_id');
+});
+
+test('a service template cannot be submitted with no project', async () => {
+  const posts = [];
+  const bridge = {
+    request: async ({ method, path: route, body }) => {
+      if (route === '/voiceos/mission-templates') {
+        return { ok: true, body: { templates: [{
+          template: 'keep_service_healthy', title: 'Keep a managed service answering',
+          summary: 'Observe a service', recovery: 'approval_required', max_repairs: 2,
+          contract: 'http_service',
+          parameters: [{ name: 'service', description: 'service name', required: true }],
+        }] } };
+      }
+      if (route === '/api/v1/projects') return { ok: true, body: { projects: [], selected: null } };
+      if (method === 'POST' && route === '/voiceos/missions') { posts.push(body); return { ok: true, body: { mission_id: 'x' } }; }
+      return { ok: false, status: 404, body: { detail: 'not found' } };
+    },
+  };
+  const { ctx, document } = contextWith(bridge);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const controller = ctx.window.ActionMeshMissions.install(bridge);
+  await controller.loadTemplates();
+  document.getElementById('missionsTemplate').value = 'keep_service_healthy';
+  const tsel = document.getElementById('missionsTemplate');
+  tsel.dispatch('change', {});
+  document.querySelector('[data-parameter="service"]').value = 'svc';
+  await controller.create();
+  assert.equal(posts.length, 0, 'no create request is sent without a project');
+  assert.match(document.getElementById('missionsCreateMessage').textContent, /project/i);
 });

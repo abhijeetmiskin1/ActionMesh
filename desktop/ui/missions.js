@@ -422,10 +422,21 @@ function note(text) {
         const value = input.value.trim();
         if (value) parameters[input.dataset.parameter] = value;
       }
+      const chosen = state.templates.find((item) => item.template === selectNode.value);
+      const projectSelect = byId('missionsProject');
+      const projectId = projectSelect ? projectSelect.value.trim() : '';
+      // A service or managed-process mission names a resource the project owns; without
+      // a project the backend has nothing to resolve and the mission would observe a
+      // resource that never exists. Refuse before sending, and say which field to set,
+      // rather than creating a mission that silently cannot work.
+      if (chosen && (chosen.contract === 'http_service' || chosen.contract === 'managed_process')
+          && !projectId) {
+        if (result) result.textContent = 'Choose the project that owns this service first.';
+        if (projectSelect) projectSelect.focus();
+        return;
+      }
       if (result) result.textContent = 'Creating…';
       try {
-        const projectSelect = byId('missionsProject');
-        const projectId = projectSelect ? projectSelect.value.trim() : '';
         const body = await call('POST', '/voiceos/missions', {
           template: selectNode.value,
           parameters,
