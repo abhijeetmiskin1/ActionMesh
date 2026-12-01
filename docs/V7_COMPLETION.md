@@ -66,6 +66,7 @@ claim is checked against its diff before it is reported as done.
 | Shared audit DB across two backends | 10/10 | `audit_multiprocess_live.py` |
 | RealityFork apply→compensate | 29/29 | `realityfork_live.py` |
 | Real local model inference | 12/12 | `ai_inference_live.py` |
+| MissionForge, two independent missions | 33/33 | `missionforge_live.py` |
 
 ## G01 — Why receipts are not yet evidence
 
