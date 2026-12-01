@@ -418,6 +418,35 @@ def main() -> int:
         check("5", "a body carrying authority is refused (403)", status == 403,
               f"{status} {json.dumps(body)[:80]}")
 
+        # -- 6. G16: the whole thing survives a real backend restart ----------------
+        # Kill the backend under the repaired mission, start a fresh process on the
+        # SAME profile, and read it back: the mission must still be met, its receipt
+        # must still be retrievable, and the repaired service must still answer. This
+        # is the integrated demonstration's persistence half -- the executor's report is
+        # already spent, so the verdict here is what the restarted observer re-derived.
+        receipt_before = req("GET", api_port, f"/voiceos/missions/{a_id}/receipts")[1]
+        receipts_before = (receipt_before or {}).get("receipts") or []
+        check("6", "a receipt exists before the restart", len(receipts_before) >= 1,
+              f"{len(receipts_before)} receipt(s)")
+        stop(backend)
+        time.sleep(1.0)
+        backend = launch(env, api_port, os.path.join(work, "backend-restarted.log"))
+        check("6", "the backend restarted on the same profile", wait_ready(api_port),
+              f":{api_port}")
+        after = wait_for(api_port, a_id,
+                         lambda b: (b.get("mission") or {}).get("verdict") == "met",
+                         timeout_s=45)
+        check("6", "the mission is still met after the restart",
+              (after.get("mission") or {}).get("verdict") == "met",
+              str((after.get("mission") or {}).get("verdict")))
+        receipts_after = (req("GET", api_port, f"/voiceos/missions/{a_id}/receipts")[1]
+                          or {}).get("receipts") or []
+        check("6", "the receipt is retrievable after the restart", len(receipts_after) >= 1,
+              f"{len(receipts_after)} receipt(s)")
+        check("6", "the repaired service still answers after the restart", probe(svc_port),
+              f"port {svc_port}")
+        EVIDENCE["receipts_after_restart"] = len(receipts_after)
+
         passed = sum(1 for _, ok, _ in RESULTS if ok)
         print("\nEVIDENCE " + json.dumps(EVIDENCE, indent=2, sort_keys=True, default=str))
         print(f"\n{passed}/{len(RESULTS)} checks passed")
