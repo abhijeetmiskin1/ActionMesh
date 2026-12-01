@@ -33,6 +33,14 @@ simulated providers. Deployments and tests may inject an `ExecutionEngine`.
 | POST | `/voiceos/missions/{mission_id}/resume` | Let a paused mission act again. A cancelled mission cannot be resumed; that is `409` |
 | GET | `/voiceos/missions/{mission_id}/receipts` | Recovery receipts binding proposal, approval, attempt, execution and the independent observations. Attempts that cannot establish a receipt are listed under `unavailable` with a reason |
 | GET | `/voiceos/missions/{mission_id}/incidents` | The incidents a mission opened, one per failure, with the hypotheses CausalXRay could build and its conclusion |
+| POST | `/voiceos/skills` | Validate and store a **skill** (G10) — a versioned wrapper over an `ActionGraph` workflow. Refused (`422`) if any action type is not a registered capability, the graph is unsound, or the body carries `grants`, `permissions` or `policy`; stored **inert** (`stored`) until activated. A skill carries no authority: the declared risk can never lower `max(action, definition)`, and the policy engine still decides every action |
+| GET | `/voiceos/skills` | Each skill's newest version as a manifest, with the authoritative `effective_risk` beside the author's `declared_risk`. Local operator only |
+| GET | `/voiceos/skills/{skill_id}` | One skill version (default newest) as a manifest; `404` when unknown |
+| POST | `/voiceos/skills/{skill_id}/activate` | Activate one version (`409` if revoked). An activation is keyed to that version only |
+| POST | `/voiceos/skills/{skill_id}/disable` | Disable the newest version: it stops being runnable, reversibly |
+| POST | `/voiceos/skills/{skill_id}/revoke` | Revoke **every** version, terminally. A revoked skill cannot be activated or executed |
+| POST | `/voiceos/skills/{skill_id}/versions` | Store a new version, validated as a create is. It is inert, so an old activation/approval does not authorize its changed behaviour |
+| POST | `/voiceos/skills/{skill_id}/execute` | Run an **active** skill's workflow through the one pipeline — the same `_validated_graph` + `engine.execute` path `/execute` uses, under the caller's own consents and the standing policy. `409` if not active/current; a CRITICAL action still parks for approval |
 | POST | `/voiceos/sessions/{session_id}/diagnose` | Explain the log this session's `device.process.logs` step actually read. Redacts and bounds the excerpt before anything leaves the machine, and answers `unavailable` — with the evidence, not a guess — when no analyst is configured |
 | POST | `/automations/draft` | Read a sentence into a **draft** for review (C39). Nothing is stored and nothing runs: `created` is always `false`, the steps can only come from an operator template, and an unmatched sentence gets a trigger plus the reason it has no steps |
 | GET | `/automations` | The library — **only the caller's own**, with the local ticker's status and a note when automations are in memory only and will not survive a restart |

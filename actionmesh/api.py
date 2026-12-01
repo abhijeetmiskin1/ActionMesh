@@ -51,6 +51,7 @@ from actionmesh.core.output import (
 )
 from actionmesh.core.pairing import PairingError, PairingService, format_code
 from actionmesh.core.permissions import Consent, ConsentStore, PolicyContext, PolicyEngine
+from actionmesh.core.permissions.risk import max_risk
 from actionmesh.core.planner import Planner, RuleBasedPlanner
 from actionmesh.core.ratelimit import RateLimiter
 from actionmesh.core.registry import ActionRegistry, check_params
@@ -124,6 +125,12 @@ from actionmesh.voiceos.reasoning import describe_session
 from actionmesh.voiceos.recovery import RecoveryRunner
 from actionmesh.voiceos.recovery_adapters import ContinuumExecutor, PolicyAuthorizer
 from actionmesh.voiceos.runtime_observer import RuntimeObserver
+from actionmesh.voiceos.skillforge import (
+    Skill,
+    SkillError,
+    SkillStore,
+    validate_skill_request,
+)
 from actionmesh.voiceos.targeting import TargetChoice, default_target
 from actionmesh.voiceos.targeting import current as targeting_current
 from actionmesh.voiceos.targeting import resolve as resolve_target
@@ -1140,6 +1147,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         automation_store = getattr(app.state, "automation_store_instance", None)
         if automation_store is not None:
             automation_store.close()
+        skill_store = getattr(app.state, "skill_store", None)
+        if skill_store is not None:
+            skill_store.close()
         execution_store = getattr(app.state, "execution_store", None)
         if execution_store is not None:
             execution_store.close()
@@ -1792,6 +1802,22 @@ def create_app(
         app.state.mission_store_error = f"{type(exc).__name__}: {exc}"
     else:
         app.state.mission_store_error = ""
+    #: SkillForge — governed, versioned wrappers over a workflow graph. Its own small
+    #: store beside the mission one, opened the same way: a skill is a durable plan a
+    #: person saved, and a deployment that persists missions persists skills too. The
+    #: store holds descriptions only; running a skill still goes through `/execute`.
+    skill_db = (
+        Path(str(app_config.execution_db_path)).with_name("skills.db")
+        if app_config.execution_db_path
+        else ":memory:"
+    )
+    try:
+        app.state.skill_store = SkillStore(skill_db)
+    except Exception as exc:
+        app.state.skill_store = None
+        app.state.skill_store_error = f"{type(exc).__name__}: {exc}"
+    else:
+        app.state.skill_store_error = ""
     app.state.mission_coordinator = None
     app.state.mission_coordinator_error = ""
     app.state.mission_interval_s = float(
@@ -3451,6 +3477,226 @@ def create_app(
             "receipts": receipts,
             "unavailable": unavailable,
         }
+
+    # -- SkillForge: governed reusable workflows (G10) ---------------------
+    #
+    # A skill *describes* a workflow graph in the existing ActionGraph shape and is
+    # run through the *same* ``_validated_graph`` + ``engine.execute`` path every
+    # other action uses. These routes store and switch a description; they never
+    # authorize, approve or dispatch. A skill carries no authority: a body with
+    # ``grants``/``permissions``/``policy`` is refused, the declared risk can never
+    # lower the pipeline's ``max(action, definition)``, and execution still needs the
+    # actor's real consents (and approval) exactly as a bare ``/execute`` would.
+
+    def _skill_store() -> SkillStore:
+        store = getattr(app.state, "skill_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="the skill store is unavailable")
+        return store
+
+    def _skill_manifest(skill: Skill) -> dict[str, Any]:
+        """A skill as a manifest, paired with the risk the graph *actually* carries.
+
+        ``declared_risk`` is what the author claimed; ``effective_risk`` is the
+        highest ``max(action, definition)`` over the graph, computed from the
+        registry, so a skill that claims "low" over a critical action reads honestly.
+        """
+        effective = RiskLevel.LOW
+        with contextlib.suppress(Exception):
+            graph = skill.forge_graph()
+            for node in graph.nodes:
+                for action in (node.action, node.compensation):
+                    if action is None:
+                        continue
+                    try:
+                        resolved = engine.registry.resolve(action)
+                    except Exception:
+                        continue
+                    effective = max_risk(effective, resolved.effective_risk)
+        manifest = skill.as_dict()
+        manifest["effective_risk"] = effective.value
+        manifest["declared_risk_can_lower"] = False
+        return manifest
+
+    @app.post("/voiceos/skills")
+    def skills_create(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate and store a skill. It is inert (``stored``) until activated.
+
+        Every action type in the graph must be a registered capability, the graph must
+        be structurally sound, and any field that would let the skill define its own
+        authority is refused. Validation happens *before* storage, so an imported or
+        generated skill that names an invented capability is never written.
+        """
+        _continuum_local(request)
+        store = _skill_store()
+        try:
+            skill = validate_skill_request(payload, engine.registry)
+        except SkillError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        store.save_new_version(skill)
+        app.state.audit.append(
+            kind="skill",
+            actor=_actor_for(request),
+            subject=skill.skill_id,
+            decision="created",
+            result=f"v{skill.version} stored (inert)",
+            payload={"version": skill.version, "source": skill.source},
+        )
+        return {"skill": _skill_manifest(skill)}
+
+    @app.get("/voiceos/skills")
+    def skills_list(request: Request, limit: int = 100) -> dict[str, Any]:
+        """Each skill's newest version. Local operator only, like the rest."""
+        _continuum_local(request)
+        if not 1 <= limit <= 200:
+            raise HTTPException(status_code=422, detail="limit must be 1..200")
+        return {"skills": [_skill_manifest(skill) for skill in _skill_store().list(limit=limit)]}
+
+    @app.get("/voiceos/skills/{skill_id}")
+    def skills_get(request: Request, skill_id: str, version: int | None = None) -> dict[str, Any]:
+        """One skill version (default: newest) as a manifest."""
+        _continuum_local(request)
+        skill = _skill_store().get(skill_id, version)
+        if skill is None:
+            raise HTTPException(status_code=404, detail="skill not found")
+        return {"skill": _skill_manifest(skill)}
+
+    @app.post("/voiceos/skills/{skill_id}/activate")
+    def skills_activate(
+        request: Request, skill_id: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Activate one version. An old activation does not carry to a newer one."""
+        _continuum_local(request)
+        body = payload or {}
+        store = _skill_store()
+        version = body.get("version")
+        target = int(version) if isinstance(version, int) else store.latest_version(skill_id)
+        if target == 0:
+            raise HTTPException(status_code=404, detail="skill not found")
+        try:
+            skill = store.activate(skill_id, target, now=time.time())
+        except SkillError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if skill is None:
+            raise HTTPException(status_code=404, detail="skill version not found")
+        app.state.audit.append(
+            kind="skill",
+            actor=_actor_for(request),
+            subject=skill_id,
+            decision="activated",
+            result=f"v{skill.version} active",
+            payload={"version": skill.version},
+        )
+        return {"skill": _skill_manifest(skill)}
+
+    @app.post("/voiceos/skills/{skill_id}/disable")
+    def skills_disable(request: Request, skill_id: str) -> dict[str, Any]:
+        """Disable the newest version: it stops being runnable, reversibly."""
+        _continuum_local(request)
+        store = _skill_store()
+        if store.get(skill_id) is None:
+            raise HTTPException(status_code=404, detail="skill not found")
+        skill = store.disable(skill_id, now=time.time())
+        return {"skill": _skill_manifest(skill) if skill is not None else None}
+
+    @app.post("/voiceos/skills/{skill_id}/revoke")
+    def skills_revoke(request: Request, skill_id: str) -> dict[str, Any]:
+        """Revoke every version, terminally. A revoked skill can never run again."""
+        _continuum_local(request)
+        store = _skill_store()
+        changed = store.revoke(skill_id, now=time.time())
+        if changed == 0:
+            raise HTTPException(status_code=404, detail="skill not found")
+        app.state.audit.append(
+            kind="skill",
+            actor=_actor_for(request),
+            subject=skill_id,
+            decision="revoked",
+            result="terminal",
+            payload={"versions": changed},
+        )
+        return {"skill_id": skill_id, "revoked_versions": changed}
+
+    @app.post("/voiceos/skills/{skill_id}/versions")
+    def skills_bump(request: Request, skill_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Store a new version, validated as a create is. The new version is inert.
+
+        A version bump supersedes the old one: the new row is ``stored`` (not active)
+        and gets its own ``activated_version``, so any approval or activation given for
+        the old version cannot authorize this one's changed behaviour.
+        """
+        _continuum_local(request)
+        store = _skill_store()
+        base = store.latest_version(skill_id)
+        if base == 0:
+            raise HTTPException(status_code=404, detail="skill not found")
+        fields = {**payload, "skill_id": skill_id}
+        try:
+            skill = validate_skill_request(fields, engine.registry, base_version=base + 1)
+        except SkillError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        store.save_new_version(skill)
+        app.state.audit.append(
+            kind="skill",
+            actor=_actor_for(request),
+            subject=skill_id,
+            decision="versioned",
+            result=f"v{skill.version} stored (inert)",
+            payload={"version": skill.version},
+        )
+        return {"skill": _skill_manifest(skill)}
+
+    @app.post("/voiceos/skills/{skill_id}/execute")
+    async def skills_execute(
+        request: Request, skill_id: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Run an active skill's workflow through the one execution pipeline.
+
+        The stored graph is rebuilt and handed to ``_validated_graph`` + ``engine.execute``
+        with the *caller's own* context and the deployment's standing policy — the exact
+        path ``/execute`` uses. This route adds no authority: eligibility (active,
+        current version) is the only thing it checks beyond what ``/execute`` checks,
+        and a CRITICAL action still parks for approval exactly as it would directly.
+        """
+        _continuum_local(request)
+        body = payload or {}
+        store = _skill_store()
+        version = body.get("version")
+        target = int(version) if isinstance(version, int) else None
+        try:
+            skill = store.runnable(skill_id, version=target)
+        except SkillError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        try:
+            graph = skill.forge_graph()
+            graph.intent = graph.intent or f"skill {skill.name} v{skill.version}"
+            graph = _validated_graph(graph.model_dump())
+        except (SkillError, GraphError, TypeError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # Build the *caller's own* context exactly as `/execute` does, defaulting to
+        # the local operator when no credential names the actor. The pipeline then
+        # judges the actor named here against the deployment's standing policy; a
+        # skill cannot name a different actor than the credential it was called with.
+        context_payload: dict[str, Any] = {}
+        if getattr(request.state, "credential", None) is None:
+            context_payload["actor"] = body.get("actor") or {"id": _actor_for(request)}
+        elif body.get("actor") is not None:
+            context_payload["actor"] = body["actor"]
+        try:
+            context = _context(
+                context_payload,
+                app.state.consent_store,
+                credential=getattr(request.state, "credential", None),
+                credentials=app.state.credentials,
+                policy=app.state.standing_policy,
+            )
+        except (TypeError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = await engine.execute(graph, context)
+        out = result.to_dict()
+        out["skill_id"] = skill.skill_id
+        out["skill_version"] = skill.version
+        return out
 
     @app.get("/voiceos/runtime")
     def voiceos_runtime(request: Request) -> dict[str, Any]:
