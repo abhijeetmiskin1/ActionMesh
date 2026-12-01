@@ -263,6 +263,137 @@ def record_applied(
     return settled
 
 
+def record_applied_from_nodes(
+    store: Any,
+    manifest_id: str,
+    nodes: dict[str, dict[str, Any]],
+    count: int,
+    *,
+    now: float | None = None,
+) -> int:
+    """Settle operations from the engine's own per-node report.
+
+    ``nodes`` is the executor's safe per-node view, keyed by node id (``apply_0``,
+    ``apply_1``, ...), exactly as an {@link ExecutionResult} serializes it. The digest a
+    write produced lives under ``result.sha256`` — the executor emits ``result`` and never
+    ``observed``, and an apply that read the wrong key recorded every success as
+    ``uncertain``. Reading it here keeps the settlement in one place so the synchronous
+    path and the post-approval path cannot disagree.
+
+    An operation the report does not cover is left out rather than guessed at: it stays
+    ``dispatching`` for reconciliation.
+    """
+    outcomes: dict[str, dict[str, Any]] = {}
+    for index in range(count):
+        node = nodes.get(f"apply_{index}")
+        if not isinstance(node, dict):
+            continue
+        result = node.get("result")
+        digest = ""
+        if isinstance(result, dict):
+            # The safe projection carries the top-level digest. The nested walk is a
+            # fallback for a result shape that ever moves it; the projection drops
+            # nested dicts, so in practice this is only ever ``result.sha256``.
+            digest = str(result.get("sha256") or "")
+            if not digest:
+                for value in result.values():
+                    if isinstance(value, dict) and value.get("sha256"):
+                        digest = str(value["sha256"])
+                        break
+        outcomes[f"op_{index}"] = {
+            "state": str(node.get("state") or ""),
+            "sha256": digest,
+        }
+    return record_applied(store, manifest_id, outcomes=outcomes, now=now)
+
+
+def operation_for(store: Any, manifest_id: str, path: str) -> dict[str, Any] | None:
+    """The journalled operation for one path, or ``None``.
+
+    Exposed so a route can refuse an operation that is not ``verified`` before it asks
+    whether compensation is eligible, instead of only learning the state from the
+    eligibility reason.
+    """
+    return _load_operation(store, manifest_id, path)
+
+
+def settle_for_path(
+    store: Any,
+    manifest_id: str,
+    path: str,
+    *,
+    state: str,
+    after_digest: str,
+    now: float | None = None,
+) -> bool:
+    """Settle the operation for ``path`` from a fresh observation of the resource."""
+    entry = _load_operation(store, manifest_id, path)
+    if entry is None:
+        return False
+    operation_id = str(entry.get("operation_id") or "")
+    if not operation_id:
+        return False
+    updater = getattr(store, "settle_operation", None)
+    if not callable(updater):
+        return False
+    try:
+        return bool(updater(
+            _edge_id(manifest_id, operation_id),
+            state=state, after_digest=after_digest,
+            now=now if now is not None else time.time(),
+        ))
+    except Exception:
+        return False
+
+
+def attach_execution(
+    store: Any, manifest_id: str, path: str, *, execution_id: str
+) -> bool:
+    """Record which execution is performing (or performed) one operation.
+
+    A compensation that parks for approval runs on a later request; the caller that
+    settles it needs the execution id to tell "still waiting for a person" from "ran".
+    The store's ``settle_operation`` cannot carry it, so the row is rewritten through
+    ``save_operation`` with the field added and the operation's own data preserved.
+    """
+    if not execution_id:
+        return False
+    entry = _load_operation(store, manifest_id, path)
+    if entry is None:
+        return False
+    operation_id = str(entry.get("operation_id") or "")
+    if not operation_id:
+        return False
+    saver = getattr(store, "save_operation", None)
+    if not callable(saver):
+        return False
+    # The row's operation payload, without the row-level columns `_load_operation`
+    # merged in (state, compensable, ...), so re-saving does not fold them back in.
+    operation = {
+        "operation_id": operation_id,
+        "path": str(entry.get("path") or path),
+        "capability": str(entry.get("capability") or ""),
+        "manifest_id": manifest_id,
+    }
+    row = _JournalRow(
+        manifest_id=manifest_id,
+        operation=operation,
+        state=str(entry.get("state") or "dispatching"),
+        compensable=bool(entry.get("compensable")),
+        execution_id=execution_id,
+    )
+    try:
+        saver(
+            row,
+            scope=str(entry.get("project_id") or ""),
+            device_id=str(entry.get("device_id") or ""),
+            expires_at=entry.get("expires_at"),
+        )
+        return True
+    except Exception:
+        return False
+
+
 @dataclass
 class _JournalRow:
     """The shape ``MissionStore.save_operation`` reads."""
@@ -411,9 +542,13 @@ def reconcile(store: Any, *, now: float | None = None) -> dict[str, Any]:
 __all__ = [
     "DEFAULT_CAPTURE_RETENTION_S",
     "PreparedEffect",
+    "attach_execution",
     "capture_digests",
     "compensation_eligibility",
+    "operation_for",
     "reconcile",
     "record_applied",
+    "record_applied_from_nodes",
     "record_prepared",
+    "settle_for_path",
 ]

@@ -6406,6 +6406,134 @@ def create_app(
             result["source_current"] = parallelworld.check_fresh(workspace, record)
         return result
 
+    # -- ParallelWorld settlement -----------------------------------------
+    # The apply route records what each operation wrote and settles its journal entry.
+    # A HIGH-risk file write parks for approval, so both the synchronous run and the
+    # run resumed by an approval must settle the same way. They share one function so
+    # the two paths cannot disagree about what "settled" means.
+    def _parallelworld_device_id() -> str:
+        """The device the apply actually ran against, or ``""`` if none could be proven.
+
+        The preview record carries no device id, and inventing one would attribute a
+        journalled operation to a machine that may not have performed it. The engine's
+        own declared id is the honest source; an unattributed deployment records the
+        empty string, which is what "unknown device" should look like.
+        """
+        return _voiceos_local_device_id()
+
+    def _settle_parallelworld_apply(
+        preview_id: str, execution_id: str, nodes: dict[str, Any], state: str
+    ) -> None:
+        """Persist the apply's per-operation outcome and settle its journal.
+
+        Called once, wherever a run reaches a terminal state — the synchronous request
+        that returned success, or the approval that resumed a parked one. The digest
+        each write produced is read from the executor's own node view (``result.sha256``),
+        never from a key it does not emit: an apply that read the wrong field recorded
+        every success as ``uncertain``, and so no apply was ever compensation-eligible.
+
+        ``nodes`` is the executor's safe per-node view keyed ``apply_<index>`` and ``state``
+        its terminal state string, so the synchronous ``ExecutionResult`` and a stored
+        ``ExecutionRecord`` (whose views live under ``.results``) settle identically.
+        """
+        from actionmesh.voiceos.effect_journal import record_applied_from_nodes
+
+        metadata = project_goal_store.get_parallelworld_preview(preview_id)
+        if not isinstance(metadata, dict):
+            return
+        operations = metadata.get("operation_status") or []
+        operation_status: list[dict[str, Any]] = []
+        errors: list[str] = []
+        # Nodes are keyed ``apply_<index>``; the operation list preserves the preview's
+        # order, so the two line up by index.
+        action_nodes = [
+            nodes.get(f"apply_{index}") for index in range(len(operations))
+        ]
+        for index, operation in enumerate(operations):
+            entry = action_nodes[index]
+            node: dict[str, Any] = entry if isinstance(entry, dict) else {}
+            node_error = str(node.get("error") or "")[:240]
+            if node_error:
+                errors.append(node_error)
+            operation_status.append({
+                "index": index, "op": operation.get("op"), "path": operation.get("path"),
+                "to": operation.get("to"), "state": node.get("state", "not_started"),
+                "verified": node.get("verified"), "error": node_error,
+            })
+        pending = state in {"waiting_permission", "awaiting_approval"}
+        if pending:
+            final_outcome = "AWAITING_APPROVAL"
+        elif state == "success":
+            all_verified = all(
+                item.get("verified") is True for item in operation_status
+            ) if operation_status else False
+            final_outcome = "VERIFIED" if all_verified else "UNVERIFIED"
+        elif any(item["state"] in {"success", "succeeded"} for item in operation_status):
+            final_outcome = "PARTIAL"
+        else:
+            final_outcome = "FAILED"
+        verification = {
+            "checks": sum(1 for node in nodes.values() if isinstance(node, dict)
+                          and node.get("verification") is not None),
+            "verified": sum(1 for node in nodes.values() if isinstance(node, dict)
+                            and node.get("verified") is True),
+            "all_verified": state == "success" and bool(nodes)
+            and all(item.get("verified") is True for item in operation_status),
+            "state": state,
+        }
+        if not pending:
+            journal_store = getattr(app.state, "mission_store", None)
+            if journal_store is not None:
+                record_applied_from_nodes(
+                    journal_store, preview_id, nodes, len(operations),
+                )
+        project_goal_store.update_parallelworld_preview(
+            preview_id, review_state="AWAITING_APPROVAL" if pending else state.upper(),
+            execution_id=execution_id, operation_status=operation_status,
+            verification=verification, errors=errors, final_outcome=final_outcome,
+            occurred_at=datetime.now(UTC).isoformat(),
+            approval_reference=f"execution:{execution_id}" if pending else "",
+        )
+
+    def _parallelworld_listener(event: Any) -> None:
+        """Settle a parked apply's journal the moment an approval resumes it to a finish.
+
+        An apply that parks for approval returns before any operation runs, so the route
+        that requested it has nothing to settle. The resumed run finishes on the
+        ``/approvals`` request, which has no knowledge of ParallelWorld. This listener is
+        the in-process wiring that closes that gap, keyed on the execution id the preview
+        recorded. ``_settle_parallelworld_apply`` is idempotent, so a terminal event the
+        request also settled simply settles again to the same values.
+        """
+        event_type = str(getattr(event, "event_type", "") or "")
+        if event_type != "execution.completed":
+            return
+        payload = getattr(event, "payload", None) or {}
+        state = str(payload.get("state", "")) if isinstance(payload, dict) else ""
+        execution_id = str(getattr(event, "execution_id", "") or "")
+        if not execution_id or state in {"waiting_permission", "awaiting_approval"}:
+            return
+        with contextlib.suppress(Exception):
+            record = engine.record(execution_id)
+            if record is None:
+                return
+            # The preview is scoped to the actor that created it, which is the actor the
+            # resumed execution carries; querying by that actor keeps the scan bounded.
+            for row in project_goal_store.list_parallelworld_previews(
+                actor_id=record.actor_id, limit=100, offset=0,
+            ):
+                if row.get("execution_id") != execution_id:
+                    continue
+                _settle_parallelworld_apply(
+                    row["preview_id"], execution_id, record.results, record.state.value,
+                )
+                return
+
+    _parallelworld_hub = getattr(engine, "events", None)
+    _parallelworld_add = getattr(_parallelworld_hub, "add_listener", None)
+    if callable(_parallelworld_add):
+        _parallelworld_add(_parallelworld_listener)
+
     @app.post("/parallelworld/previews/{preview_id}/apply")
     async def parallelworld_apply(request: Request, preview_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         _parallel_local(request)
@@ -6468,18 +6596,21 @@ def create_app(
         # reconciler can answer; a crash before it leaves nothing to reconcile, which is
         # correct because nothing happened. The captured originals live in the store's own
         # table with their own retention, so they are not lost with the process.
-        from actionmesh.voiceos.effect_journal import record_applied, record_prepared
+        from actionmesh.voiceos.effect_journal import record_prepared
 
         # The operation journal lives on the mission store, which owns those tables:
         # the project store keeps registrations, not execution evidence.
-        manifest_id = str(getattr(record, "preview_id", "") or "")
         journal_store = getattr(app.state, "mission_store", None)
         if journal_store is not None:
+            # Scope and device come from what the route actually holds. `PreviewRecord`
+            # has neither field — reading `record.project_id`/`record.device_id` with a
+            # `getattr` default recorded every apply against the empty project and the
+            # empty device, so a journalled operation could never be found by either.
             record_prepared(
                 journal_store, record, planned,
                 actor_id=str((payload.get("actor") or {}).get("id") or ""),
-                device_id=str(getattr(record, "device_id", "") or ""),
-                project_id=str(getattr(record, "project_id", "") or ""),
+                device_id=_parallelworld_device_id(),
+                project_id=str(metadata.get("project_id") or ""),
             )
         result = await engine.execute(graph, context)
         record.apply_execution_id = result.execution_id
@@ -6495,57 +6626,299 @@ def create_app(
             "required": result.compensation_required,
             "outcomes": [item.to_dict() for item in result.compensations],
         }
+        # Persist the per-operation outcome and settle the journal in one place, shared
+        # with the approval-resumed path. Reading the digest from `observed` here recorded
+        # every success as `uncertain`: the executor emits `result`, never `observed`.
+        _settle_parallelworld_apply(
+            preview_id, result.execution_id, body.get("nodes", {}), result.state.value,
+        )
         body["independent_verification"] = {
             "checks": sum(1 for node in result.nodes.values() if node.verification is not None),
             "verified": sum(1 for node in result.nodes.values() if node.verified is True),
             "all_verified": result.state.value == "success" and bool(result.nodes) and result.all_verified,
             "state": result.state.value,
         }
-        nodes = list(body.get("nodes", {}).values())
-        operation_status = []
-        errors: list[str] = []
-        for index, operation in enumerate(record.operations):
-            node = nodes[index] if index < len(nodes) and isinstance(nodes[index], dict) else {}
-            node_error = str(node.get("error") or "")[:240]
-            if node_error:
-                errors.append(node_error)
-            operation_status.append({"index": index, "op": operation["op"], "path": operation.get("path"),
-                "to": operation.get("to"), "state": node.get("state", "not_started"),
-                "verified": node.get("verified"), "error": node_error})
-        pending = result.state.value in {"waiting_permission", "awaiting_approval"}
-        if pending:
-            final_outcome = "AWAITING_APPROVAL"
-        elif result.state.value == "success":
-            final_outcome = "VERIFIED" if result.all_verified else "UNVERIFIED"
-        elif any(item["state"] in {"success", "succeeded"} for item in operation_status):
-            final_outcome = "PARTIAL"
-        else:
-            final_outcome = "FAILED"
-        # Record what each operation actually produced, once the run has settled. An
-        # operation whose result was never observed is settled as uncertain by the
-        # journal, never as applied — the effect may have landed and the record must not
-        # choose the convenient answer. A parked apply has no outcome yet, so its
-        # operations stay `dispatching`, which is exactly what reconciliation looks for.
-        if not pending:
-            outcomes = {}
-            for index, status in enumerate(operation_status):
-                node = nodes[index] if index < len(nodes) and isinstance(nodes[index], dict) else {}
-                raw = node.get("observed") if node else None
-                observed = raw if isinstance(raw, dict) else {}
-                outcomes[f"op_{index}"] = {
-                    "state": str(status.get("state") or ""),
-                    "sha256": str(observed.get("sha256") or ""),
-                }
-            if journal_store is not None:
-                record_applied(journal_store, manifest_id, outcomes=outcomes)
-        project_goal_store.update_parallelworld_preview(
-            preview_id,review_state="AWAITING_APPROVAL" if pending else result.state.value.upper(),
-            execution_id=result.execution_id,operation_status=operation_status,
-            verification=body["independent_verification"],errors=errors,final_outcome=final_outcome,
-            occurred_at=datetime.now(UTC).isoformat(),
-            approval_reference=f"execution:{result.execution_id}" if pending else "",
+        return body
+
+    @app.post("/parallelworld/compensations")
+    async def parallelworld_compensation(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Undo one settled, still-applicable file operation on a person's request.
+
+        Rollback already runs automatically inside an apply that fails. This is the other
+        half — a person asking, after a *successful* apply, to put one file back — and it
+        is a consequential operation in its own right: it goes through the same
+        ``PolicyEngine`` and approval path as every other write. The route decides nothing
+        about safety itself. Whether the undo may proceed is the journal's answer
+        (``compensation_eligibility``); what runs is the existing ``undo_for`` capability,
+        dispatched through ``engine.execute``.
+
+        The one deliberate front-gate is the after-state: an operation that never settled
+        ``verified`` is refused before eligibility is asked, because "restore over an
+        unknown" is exactly the guess compensation exists to prevent.
+        """
+        _parallel_local(request)
+        if "grants" in payload:
+            raise HTTPException(status_code=400, detail="permission grants are server-side; use /consents")
+        preview_id = payload.get("preview_id")
+        path_value = payload.get("path")
+        if not isinstance(preview_id, str) or not preview_id.strip():
+            raise HTTPException(status_code=422, detail="preview_id is required")
+        if not isinstance(path_value, str) or not path_value.strip():
+            raise HTTPException(status_code=422, detail="path must name the file to restore")
+        workspace = _parallel_workspace()
+        metadata = project_goal_store.get_parallelworld_preview(preview_id)
+        scope = _record_scope(request)
+        if metadata is None or (scope is not None and metadata["actor_id"] != scope):
+            raise HTTPException(status_code=404, detail="preview not found")
+        journal_store = getattr(app.state, "mission_store", None)
+        if journal_store is None:
+            raise HTTPException(status_code=409, detail="the operation journal is unavailable")
+
+        from actionmesh.agent.files import FilesEngine
+        from actionmesh.voiceos.effect_journal import (
+            compensation_eligibility,
+            operation_for,
+            record_prepared,
+        )
+        from actionmesh.voiceos.realityfork_apply import undo_for
+
+        # The operation's path is the one the journal recorded. The request names it so a
+        # person can point at one file; a path the manifest did not write has no journal
+        # row and is refused below rather than matching some other operation.
+        entry = operation_for(journal_store, preview_id, path_value)
+        if entry is None:
+            raise HTTPException(
+                status_code=404,
+                detail="no recorded operation for that path in this preview",
+            )
+        if str(entry.get("state") or "") != "verified":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "this operation is not settled as verified, so what it wrote cannot "
+                    "be established; it cannot be compensated"
+                ),
+            )
+        after_digest = str(entry.get("after_digest") or "")
+        try:
+            resolved = workspace.resolve(path_value, must_exist=True)
+            current = FilesEngine(workspace).hash(resolved.relative)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=409, detail=f"the file to restore is unavailable: {exc}"
+            ) from exc
+        current_digest = str(current.get("sha256") or "")
+        # Every condition, from the one function that owns them, against the *forward*
+        # manifest — the operation whose effect is being reversed. No reimplementation:
+        # a second copy of these rules is a second answer that can drift from the first.
+        eligibility = compensation_eligibility(
+            journal_store, manifest_id=preview_id, path=path_value,
+            current_digest=current_digest,
+        )
+        if not eligibility.get("eligible"):
+            raise HTTPException(status_code=409, detail=str(eligibility.get("reason") or "not eligible"))
+        restore_text = eligibility.get("restore")
+        if not isinstance(restore_text, str):
+            raise HTTPException(status_code=409, detail="the captured original is unavailable")
+
+        # The undo capability, built by the existing helper from the recorded operation.
+        # It is the same shape the automatic rollback uses, so there is one definition of
+        # "how this operation is undone" and not two.
+        operation = {"op": _operation_kind_for_undo(entry), "path": path_value}
+        before_capture = {path_value: {"content": restore_text}}
+        undo = undo_for(operation, before_capture)
+        if undo is None:
+            raise HTTPException(
+                status_code=409,
+                detail="this operation has no compensating action this build can perform",
+            )
+        # Precondition the restore on the exact bytes this apply wrote, so a file someone
+        # changed since is refused at the resource even if the journal check above raced.
+        undo_parameters = dict(undo["parameters"])
+        if after_digest:
+            undo_parameters["expected_sha256"] = after_digest
+        action = validate_action({
+            "type": undo["type"], "provider": PROVIDER, "parameters": undo_parameters,
+        })
+        graph = graph_from_actions(
+            [action], intent=f"Compensate {path_value} from preview {preview_id}",
+        )
+        # The deployment's standing policy and the actor's own consents, exactly as the
+        # apply routes build it. The graph builder labelling nothing here: a compensation
+        # is authorized by the same rules as the write it reverses.
+        context = _context(
+            {"actor": payload.get("actor")}, app.state.consent_store,
+            credential=getattr(request.state, "credential", None),
+            credentials=app.state.credentials,
+            policy=app.state.standing_policy,
+        )
+        # Journal the compensation as its own operation before it dispatches, so a crash
+        # leaves a reconcilable row like any other write. It is keyed under its own
+        # manifest id so it cannot collide with the forward operation of the same path.
+        # Its original content is not re-captured: the forward capture (retention-managed)
+        # already holds what this undo restores, and copying it would be a second copy the
+        # retention rules do not cover.
+        from types import SimpleNamespace
+
+        manifest_id = _compensation_manifest_id(preview_id)
+        record_prepared(
+            journal_store,
+            SimpleNamespace(preview_id=manifest_id, scope="", before={}),
+            [{"index": 0, "path": path_value, "apply": undo["type"], "reversible": False}],
+            actor_id=str((payload.get("actor") or {}).get("id") or ""),
+            device_id=_parallelworld_device_id(),
+            project_id=str(metadata.get("project_id") or ""),
+        )
+        result = await engine.execute(graph, context)
+        body = result.to_dict()
+        body["preview_id"] = preview_id
+        body["compensates"] = path_value
+        body["expected_digest"] = after_digest
+        # Tie the journalled compensation to the execution that carries it, so the verify
+        # route can tell "parked for a person" from "ran" without guessing.
+        from actionmesh.voiceos.effect_journal import attach_execution
+
+        attach_execution(journal_store, manifest_id, path_value, execution_id=result.execution_id)
+        if result.state.value in {"waiting_permission", "awaiting_approval"}:
+            # Parked for approval: the compensation did not run. Leave its journal row
+            # in-flight so reconciliation sees it, and do not claim a restore.
+            body["independent_verification"] = {
+                "restored_sha256": "", "expected_sha256": _digest_of_text(restore_text),
+                "verified": False, "state": result.state.value,
+            }
+            body["compensated"] = False
+            return body
+        _verify_compensation(
+            preview_id, manifest_id, path_value, restore_text, result.state.value, body,
         )
         return body
+
+    @app.post("/parallelworld/compensations/{preview_id}/verify")
+    async def parallelworld_compensation_verify(
+        request: Request, preview_id: str, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Independently confirm a compensation that parked for approval, then settle it.
+
+        A compensation is a HIGH-risk write, so it parks exactly as the apply did. When a
+        person approves it, the write runs on the ``/approvals`` request — which does not
+        know this route existed. This endpoint is the re-check: it re-reads the file and
+        settles the compensation's journal row from what is actually there, refusing to
+        report a restore the filesystem does not show.
+        """
+        _parallel_local(request)
+        if "grants" in payload:
+            raise HTTPException(status_code=400, detail="permission grants are server-side; use /consents")
+        path_value = payload.get("path")
+        if not isinstance(path_value, str) or not path_value.strip():
+            raise HTTPException(status_code=422, detail="path must name the restored file")
+        metadata = project_goal_store.get_parallelworld_preview(preview_id)
+        scope = _record_scope(request)
+        if metadata is None or (scope is not None and metadata["actor_id"] != scope):
+            raise HTTPException(status_code=404, detail="preview not found")
+        journal_store = getattr(app.state, "mission_store", None)
+        if journal_store is None:
+            raise HTTPException(status_code=409, detail="the operation journal is unavailable")
+        manifest_id = _compensation_manifest_id(preview_id)
+        from actionmesh.voiceos.effect_journal import operation_for
+
+        entry = operation_for(journal_store, manifest_id, path_value)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="no recorded compensation for that path")
+        # A compensation is a HIGH-risk write and parks for approval exactly as the apply
+        # did; approving it runs the write on the /approvals request, which does not know
+        # this route. Until a person has approved it the execution is still waiting, and
+        # reading the file now would report a restore that has not happened.
+        execution_id = str(entry.get("execution_id") or "")
+        execution = engine.record(execution_id) if execution_id else None
+        state = execution.state.value if execution is not None else str(entry.get("state") or "")
+        if state in {"waiting_permission", "awaiting_approval"}:
+            raise HTTPException(
+                status_code=409,
+                detail="the compensation is still awaiting approval; approve it, then verify",
+            )
+        body: dict[str, Any] = {"preview_id": preview_id, "compensates": path_value}
+        # The compensation did not capture an original of its own — the forward apply's
+        # capture is what the undo restores — so the expected digest is that capture's.
+        expected = _compensation_restore_digest(preview_id, entry)
+        _verify_compensation(
+            preview_id, manifest_id, path_value, None, state, body, expected_digest=expected,
+        )
+        return body
+
+    def _verify_compensation(
+        preview_id: str, manifest_id: str, path_value: str, restore_text: str | None,
+        state: str, body: dict[str, Any], *, expected_digest: str | None = None,
+    ) -> None:
+        """Re-read the file and settle the compensation row from the observation.
+
+        ``restore_text`` is the captured original the synchronous route holds; the verify
+        route passes ``None`` and supplies ``expected_digest`` from the recorded forward
+        capture instead, so neither path trusts the executor's own success claim.
+        """
+        from actionmesh.voiceos.effect_journal import settle_for_path
+
+        workspace = _parallel_workspace()
+        observed_digest = ""
+        with contextlib.suppress(Exception):
+            from actionmesh.agent.files import FilesEngine
+
+            observed = FilesEngine(workspace).hash(
+                workspace.resolve(path_value, must_exist=True).relative
+            )
+            observed_digest = str(observed.get("sha256") or "")
+        if expected_digest is None:
+            expected_digest = _digest_of_text(restore_text) if restore_text is not None else ""
+        verified = bool(
+            state == "success" and observed_digest and observed_digest == expected_digest
+        )
+        body["independent_verification"] = {
+            "restored_sha256": observed_digest,
+            "expected_sha256": expected_digest,
+            "verified": verified,
+            "state": state,
+        }
+        settle_for_path(
+            getattr(app.state, "mission_store", None), manifest_id, path_value,
+            state="verified" if verified else ("failed" if state != "success" else "uncertain"),
+            after_digest=observed_digest if verified else "",
+        )
+        body["compensated"] = verified
+
+    def _compensation_restore_digest(preview_id: str, entry: dict[str, Any]) -> str:
+        """The digest the restored content should hash to, from the forward capture.
+
+        The compensation did not capture an original of its own — the forward apply's
+        capture is what the undo restores — so the expected digest is that capture's.
+        """
+        journal_store = getattr(app.state, "mission_store", None)
+        if journal_store is None:
+            return ""
+        capture = journal_store.get_capture(preview_id, str(entry.get("path") or ""))
+        if not isinstance(capture, dict):
+            return ""
+        return _digest_of_text(str(capture.get("content") or ""))
+
+    def _compensation_manifest_id(preview_id: str) -> str:
+        """The journal manifest the compensation operations are written under.
+
+        A distinct id so a compensation never collides with the forward operation of the
+        same path in the same preview.
+        """
+        return f"{preview_id}:compensation"
+
+    def _operation_kind_for_undo(entry: dict[str, Any]) -> str:
+        """The preview verb an undo dispatches on, from the journalled capability.
+
+        ``undo_for`` dispatches on ``op``: ``create`` is undone by trashing the file it
+        made, ``edit``/``copy`` by restoring captured content. The journal records the
+        applied capability, not the verb, so the mapping is read back here rather than
+        stored a second time.
+        """
+        capability = str(entry.get("capability") or "")
+        return "create" if capability == "device.files.create" else "edit"
+
+    def _digest_of_text(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     # -- automations (C39) -------------------------------------------------
     #

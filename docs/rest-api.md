@@ -611,3 +611,13 @@ operation is authorized separately. Application is sequential, so earlier comple
 operations may remain if a later operation fails. A stale preview is refused and must
 be generated again. See [the ParallelWorld guide](parallelworld/README.md) for
 supported operations and limits.
+
+`POST `/parallelworld/compensations`` undoes one settled operation from a preview at a
+person's request, after the apply already succeeded. It loads the operation from the
+durable journal and refuses unless the operation settled `verified` and the eligibility
+check confirms the file still holds what the apply wrote and the captured original is
+still available; a file changed since is a conflict, never an overwrite. The undo is a
+new HIGH-risk write, so it runs through the same policy and approval path as the apply
+and must be approved. `POST `/parallelworld/compensations/{preview_id}/verify`` re-reads
+the file after a compensation is approved, settles its journal entry from the observed
+content, and refuses to report a restore the filesystem does not show.
