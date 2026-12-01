@@ -23,7 +23,6 @@ import json
 import os
 import socket
 import subprocess
-import sys
 import tempfile
 import textwrap
 import time
@@ -74,14 +73,24 @@ def main() -> int:
     work = tempfile.mkdtemp(prefix="am-meshlink-")
     workspace = os.path.join(work, "workspace")
     os.makedirs(os.path.join(workspace, "demo"), exist_ok=True)
-    open(os.path.join(workspace, "demo", "inspected.txt"), "w").write("meshlink live\n")
+    with open(os.path.join(workspace, "demo", "inspected.txt"), "w", encoding="utf-8") as _f:
+        _f.write("meshlink live\n")
     data = os.path.join(work, "data")
     os.makedirs(data, exist_ok=True)
 
     port = free_port()
+    # A deployment's authority comes from a policy file, never a request body: the
+    # `/execute` routes refuse a body-supplied `policy` (that was self-authorization).
+    policy_path = os.path.join(work, "policy.json")
+    import json as _json
+    with open(policy_path, "w", encoding="utf-8") as handle:
+        _json.dump({"default_decision": "deny",
+                    "rules": [{"action": "device.files.read", "decision": "allow"},
+                              {"action": "device.file.list", "decision": "allow"}]}, handle)
     env = {
         **os.environ,
         "ACTIONMESH_AGENT": "1",
+        "ACTIONMESH_POLICY_FILE": policy_path,
         "ACTIONMESH_DEVICE_ID": LAPTOP,
         "ACTIONMESH_DEVICE_NAME": "Live laptop",
         "ACTIONMESH_WORKSPACE_ROOT": workspace,
@@ -125,7 +134,6 @@ def main() -> int:
                 ],
             },
             "actor": {"id": "voiceos-local"},
-            "policy": {"rules": [{"action": "device.files.read", "decision": "allow"}]},
         })
         check("a device below the action's risk is refused, not queued",
               low_run.get("state") == "denied", str(low_run.get("state")))
@@ -194,7 +202,6 @@ def main() -> int:
                 ],
             },
             "actor": {"id": "voiceos-local"},
-            "policy": {"rules": [{"action": "device.files.read", "decision": "allow"}]},
         })
         check("without a grant the routed action is denied, never run",
               ungranted.get("state") == "denied", str(ungranted.get("state")))
@@ -227,7 +234,6 @@ def main() -> int:
             # server holds the grants. A rule allows *consideration* of the action;
             # the consent above is what makes the permission present, and both are
             # required -- the ungranted run was denied for exactly that reason.
-            "policy": {"rules": [{"action": "device.files.read", "decision": "allow"}]},
         })
         check("the control plane did not report the remote action as done",
               executed.get("state") not in (None, "success"),
