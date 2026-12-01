@@ -77,6 +77,17 @@ class RecoveryReceipt:
     after: dict[str, Any] = field(default_factory=dict)
     verdict: str = ""
     outcome: str = ""
+    #: Provenance: what this attempt *directly* repaired versus what merely came back
+    #: because a dependency did. A receipt must never imply a downstream resource
+    #: repaired itself when it was only restored indirectly, so these are distinct and
+    #: default to "unknown" (empty) rather than being filled in optimistically.
+    #: ``directly_repaired`` is the resource this attempt's action named, when the
+    #: after-observation shows it healthy. ``restored_indirectly`` names resources the
+    #: observer saw become healthy that this attempt did not act on.
+    directly_repaired: tuple[str, ...] = ()
+    restored_indirectly: tuple[str, ...] = ()
+    observed_unchanged: tuple[str, ...] = ()
+    not_observed: tuple[str, ...] = ()
     issued_at: str = ""
     signature: str = ""
 
@@ -105,6 +116,10 @@ class RecoveryReceipt:
             "after": dict(self.after),
             "verdict": self.verdict,
             "outcome": self.outcome,
+            "directly_repaired": list(self.directly_repaired),
+            "restored_indirectly": list(self.restored_indirectly),
+            "observed_unchanged": list(self.observed_unchanged),
+            "not_observed": list(self.not_observed),
             "issued_at": self.issued_at,
             "signature": self.signature,
         }
@@ -115,6 +130,9 @@ class RecoveryReceipt:
         values = {key: raw[key] for key in raw if key in known}
         values["before"] = dict(values.get("before") or {})
         values["after"] = dict(values.get("after") or {})
+        for name in ("directly_repaired", "restored_indirectly",
+                     "observed_unchanged", "not_observed"):
+            values[name] = tuple(str(item) for item in (values.get(name) or ()))
         values["version"] = int(values.get("version") or RECOVERY_RECEIPT_VERSION)
         values["repairs_spent"] = int(values.get("repairs_spent") or 0)
         values["repairs_ceiling"] = int(values.get("repairs_ceiling") or 0)
@@ -145,6 +163,37 @@ def _settled_states() -> frozenset[str]:
     return frozenset({
         "recovered", "failed", "unknown", "interrupted", "escalated", "cancelled",
     })
+
+
+def _direct_resources(
+    mission: Any, attempt: dict[str, Any], after: dict[str, Any]
+) -> tuple[str, ...]:
+    """The resource(s) this attempt's action acted on, when the outcome shows them well.
+
+    Direct repair is only claimed when the independent after-observation says the
+    condition holds. A failed attempt repaired nothing directly, and a receipt that
+    named its resource anyway would assert a repair the observation contradicts.
+    """
+    resource = str(attempt.get("resource") or "")
+    if not resource:
+        resources = getattr(mission, "resources", ()) or ()
+        resource = str(resources[0]) if resources else ""
+    if not resource:
+        return ()
+    verdict = str(after.get("verdict") or "") if isinstance(after, dict) else ""
+    return (resource,) if verdict == "met" else ()
+
+
+def _not_observed_resources(mission: Any, attempt: dict[str, Any]) -> tuple[str, ...]:
+    """Mission resources this attempt did not act on, so its receipt makes no claim.
+
+    Listing them as "not observed" rather than omitting them is the point: a reader can
+    see the mission covers resources this receipt says nothing about, instead of assuming
+    the receipt's single resource was the whole story.
+    """
+    acted = str(attempt.get("resource") or "")
+    resources = [str(item) for item in (getattr(mission, "resources", ()) or ())]
+    return tuple(item for item in resources if item and item != acted)
 
 
 def build(
@@ -210,13 +259,18 @@ def build(
         "after": dict(after) if isinstance(after, dict) else {},
         "verdict": str(after.get("verdict") or "") if isinstance(after, dict) else "",
         "outcome": state,
+        "directly_repaired": _direct_resources(mission, attempt, after),
+        "restored_indirectly": (),
+        "observed_unchanged": (),
+        "not_observed": _not_observed_resources(mission, attempt),
         "issued_at": moment,
         "signature": "",
     }
     if execution is not None:
         fields["execution_id"] = str(getattr(execution, "execution_id", "") or execution_id)
     receipt = RecoveryReceipt(**fields)
-    return RecoveryReceipt(**{**receipt.as_dict(), "signature": sign(receipt)})
+    signed = RecoveryReceipt.from_dict({**receipt.as_dict(), "signature": sign(receipt)})
+    return signed
 
 
 def _settled_row(store: Any, mission: Any, attempt: dict[str, Any]) -> dict[str, Any]:

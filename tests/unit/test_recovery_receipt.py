@@ -87,6 +87,27 @@ class TestAReceiptBindsWhatHappened(unittest.TestCase):
         self.assertEqual(receipt.after.get("verdict"), "met")
         self.assertNotIn("success", str(receipt.as_dict().get("outcome")))
 
+    def test_a_met_repair_names_its_resource_and_never_claims_the_others(self) -> None:
+        # Direct repair is claimed only for the resource the action touched and only
+        # when the after-observation says it holds. The mission's other resources are
+        # listed as NOT OBSERVED -- the receipt must not imply they repaired themselves.
+        mission = _mission(resources=("svc-api", "svc-web", "svc-db"))
+        receipt = build(mission=mission, attempt=_attempt(resource="svc-api"),
+                        approval=_approval(resource="svc-api"))
+        self.assertEqual(receipt.directly_repaired, ("svc-api",))
+        self.assertEqual(receipt.restored_indirectly, ())
+        self.assertEqual(set(receipt.not_observed), {"svc-web", "svc-db"})
+
+    def test_a_failed_repair_claims_no_direct_repair(self) -> None:
+        # The after-observation contradicts success, so nothing is claimed as repaired.
+        receipt = build(
+            mission=_mission(),
+            attempt=_attempt(state="failed", after={"verdict": "violated"}),
+            approval=_approval(),
+        )
+        self.assertEqual(receipt.directly_repaired, ())
+        self.assertEqual(receipt.restored_indirectly, ())
+
     def test_editing_a_receipt_breaks_it(self) -> None:
         receipt = build(mission=_mission(), attempt=_attempt(), approval=_approval())
         tampered = RecoveryReceipt(**{**receipt.as_dict(), "verdict": "met", "outcome": "recovered",
