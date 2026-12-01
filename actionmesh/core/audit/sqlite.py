@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from actionmesh.core.sqlite_guard import guarded, make_lock
-from actionmesh.protocol.models import AuditRecord
+from actionmesh.core.sqlite_guard import guarded, make_lock, open_serialized
+from actionmesh.protocol.models import GENESIS_HASH, AuditRecord
 
 _COLUMNS = (
     "seq, record_id, timestamp, kind, actor, subject, decision, result, "
@@ -30,24 +31,65 @@ class SqliteAuditBackend:
 
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.path = str(path)
-        self.connection = sqlite3.connect(self.path, check_same_thread=False)
+        self.connection = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
         self._lock = make_lock()
-        self.connection.execute(
-            "CREATE TABLE IF NOT EXISTS audit_records ("
-            "seq INTEGER PRIMARY KEY, "
-            "record_id TEXT NOT NULL UNIQUE, "
-            "timestamp TEXT NOT NULL, "
-            "kind TEXT NOT NULL, "
-            "actor TEXT NOT NULL, "
-            "subject TEXT NOT NULL, "
-            "decision TEXT NOT NULL, "
-            "result TEXT NOT NULL, "
-            "reason TEXT NOT NULL, "
-            "payload TEXT NOT NULL, "
-            "prev_hash TEXT NOT NULL, "
-            "record_hash TEXT NOT NULL)"
-        )
-        self.connection.commit()
+        with open_serialized(self.connection):
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS audit_records ("
+                "seq INTEGER PRIMARY KEY, "
+                "record_id TEXT NOT NULL UNIQUE, "
+                "timestamp TEXT NOT NULL, "
+                "kind TEXT NOT NULL, "
+                "actor TEXT NOT NULL, "
+                "subject TEXT NOT NULL, "
+                "decision TEXT NOT NULL, "
+                "result TEXT NOT NULL, "
+                "reason TEXT NOT NULL, "
+                "payload TEXT NOT NULL, "
+                "prev_hash TEXT NOT NULL, "
+                "record_hash TEXT NOT NULL)"
+            )
+            self.connection.commit()
+
+    @guarded
+    def append_serialized(self, build: Callable[[int, str], AuditRecord]) -> AuditRecord:
+        """Assign ``(seq, prev_hash)`` from the durable chain and insert, atomically.
+
+        Only the backend sees the durable chain, because it is the object every process
+        shares. Computing the position from a process-local record list put two backends
+        on the same ``seq`` the moment both had appended, and the loser's ``INSERT``
+        raised ``IntegrityError`` — a live execution that left no audit record. Here
+        ``BEGIN IMMEDIATE`` serialises appenders across processes, and the next position
+        and link are read from the table itself rather than from memory.
+        """
+        with open_serialized(self.connection):
+            row = self.connection.execute(
+                "SELECT seq, record_hash FROM audit_records ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            next_seq = (row[0] + 1) if row else 0
+            prev_hash = row[1] if row else GENESIS_HASH
+            record = build(next_seq, prev_hash)
+            dumped = record.model_dump()
+            self.connection.execute(
+                f"INSERT INTO audit_records ({_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record.seq,
+                    record.record_id,
+                    dumped["timestamp"],
+                    record.kind,
+                    record.actor,
+                    record.subject,
+                    record.decision,
+                    record.result,
+                    record.reason,
+                    json.dumps(dumped["payload"], sort_keys=True),
+                    record.prev_hash,
+                    record.record_hash,
+                ),
+            )
+            self.connection.commit()
+            return record
 
     @guarded
     def write(self, record: AuditRecord) -> None:

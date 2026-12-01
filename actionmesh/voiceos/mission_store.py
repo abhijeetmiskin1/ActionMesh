@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from actionmesh.core.sqlite_guard import guarded, make_lock
+from actionmesh.core.sqlite_guard import guarded, make_lock, open_serialized
 
 #: Bump by one with each migration appended below.
 SCHEMA_VERSION = 4
@@ -298,16 +298,20 @@ class MissionStore:
         self._open_schema()
 
     def _open_schema(self) -> None:
-        version = self._user_version()
-        if version > len(MIGRATIONS):
-            self.connection.close()
-            raise SchemaError(
-                f"mission store is schema {version}; this program knows {len(MIGRATIONS)}"
-            )
-        for step in range(version, len(MIGRATIONS)):
-            MIGRATIONS[step](self.connection)
-            self._set_user_version(step + 1)
-        self.connection.commit()
+        # One unit under a database-wide write lock: a second backend process opening
+        # the same file waits for the first to finish migrating rather than racing it
+        # and raising ``duplicate column name``.
+        with open_serialized(self.connection):
+            version = self._user_version()
+            if version > len(MIGRATIONS):
+                self.connection.close()
+                raise SchemaError(
+                    f"mission store is schema {version}; this program knows {len(MIGRATIONS)}"
+                )
+            for step in range(version, len(MIGRATIONS)):
+                MIGRATIONS[step](self.connection)
+                self._set_user_version(step + 1)
+            self.connection.commit()
 
     def _user_version(self) -> int:
         row = self.connection.execute("PRAGMA user_version").fetchone()

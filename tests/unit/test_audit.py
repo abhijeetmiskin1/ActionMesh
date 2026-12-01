@@ -386,3 +386,71 @@ class TestPersistence(unittest.TestCase):
             self.assertEqual(reopened.records[0].payload, payload)
             self.assertTrue(reopened.verify())
             reopened_backend.close()
+
+
+class TestTwoBackendsShareOneFile(unittest.TestCase):
+    """Two AuditLog objects on one file — the shape two backends share.
+
+    These pin the *behavior* the fix provides: a second writer appends at the next
+    durable position with the correct predecessor, and verification reads the table
+    rather than a stale in-memory copy. They pass sequentially even without the fix,
+    because a second log opened after the first resumes correctly from ``read_all``;
+    the collision the fix removes needs genuine concurrency, and the biting control for
+    that is ``scripts/acceptance/audit_multiprocess_live.py`` (it fails 2 checks when
+    ``append_serialized`` is disabled).
+    """
+
+    def test_a_second_writer_appends_after_the_first_without_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.db"
+            first_backend = SqliteAuditBackend(path)
+            first = AuditLog.open(first_backend)
+            first.append(kind="event", subject="a1")
+            first.append(kind="event", subject="a2")
+
+            # The second log opens the file *after* the first has written, exactly as a
+            # restarted or second backend does. Its in-memory list starts empty.
+            second_backend = SqliteAuditBackend(path)
+            second = AuditLog.open(second_backend)
+            second.append(kind="event", subject="b1")  # must land at seq 3, not 0
+
+            first_backend.close()
+            second_backend.close()
+
+            reopened_backend = SqliteAuditBackend(path)
+            reopened = AuditLog.open(reopened_backend)
+            try:
+                seqs = [record.seq for record in reopened.records]
+                self.assertEqual(seqs, [0, 1, 2], seqs)
+                # The link is continuous: each record points at the one before it, so
+                # the interleaved writers produced one chain rather than a fork.
+                self.assertTrue(reopened.verify())
+                # The winner's write survives at the next position; nothing was
+                # overwritten and the earlier chain is intact.
+                subjects = [r.subject for r in reopened.records]
+                self.assertEqual(subjects, ["a1", "a2", "b1"])
+            finally:
+                reopened_backend.close()
+
+    def test_verify_reads_the_chain_not_a_stale_in_memory_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.db"
+            early_backend = SqliteAuditBackend(path)
+            early = AuditLog.open(early_backend)
+            early.append(kind="event", subject="from-early")
+
+            # A second writer appends records the first process never saw in memory.
+            late_backend = SqliteAuditBackend(path)
+            late = AuditLog.open(late_backend)
+            late.append(kind="event", subject="from-late")
+
+            # Verifying from an object that would report the whole chain only if it had
+            # the full set; a stale in-memory view would claim a sequence gap.
+            verifier_backend = SqliteAuditBackend(path)
+            verifier = AuditLog.open(verifier_backend)
+            try:
+                status = verifier.verify()
+                self.assertTrue(status.ok, status.problem)
+                self.assertEqual(status.records, 2)
+            finally:
+                verifier_backend.close()

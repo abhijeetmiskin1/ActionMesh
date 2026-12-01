@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from actionmesh.core.sqlite_guard import guarded, make_lock
+from actionmesh.core.sqlite_guard import guarded, make_lock, open_serialized
 from actionmesh.protocol.models import ActionState, ExecutionRecord, MeshEvent
 
 #: States a stored run may still be in. Kept here as the mirror of
@@ -170,20 +170,25 @@ class SQLiteStore:
         self._open_schema()
 
     def _open_schema(self) -> None:
-        version = self._user_version()
-        if version > len(MIGRATIONS):
-            # A file from a newer ActionMesh. Migrating "down" would mean guessing
-            # which columns to drop and losing data, so refuse and say why -- but
-            # close first, so a refused open does not leak the handle we just made.
-            self.connection.close()
-            raise SchemaError(
-                f"database schema version {version} is newer than this program's "
-                f"{len(MIGRATIONS)}; upgrade ActionMesh rather than opening it here"
-            )
-        for step in range(version, len(MIGRATIONS)):
-            MIGRATIONS[step](self.connection)
-            self._set_user_version(step + 1)
-        self.connection.commit()
+        # The migration decision (read ``user_version``, run the steps it implies) is
+        # one unit under a database-wide write lock, so a second backend process
+        # opening the same file waits for this one to finish rather than racing it and
+        # raising ``duplicate column name``. ``self._lock`` only covers threads.
+        with open_serialized(self.connection):
+            version = self._user_version()
+            if version > len(MIGRATIONS):
+                # A file from a newer ActionMesh. Migrating "down" would mean guessing
+                # which columns to drop and losing data, so refuse and say why -- but
+                # close first, so a refused open does not leak the handle we just made.
+                self.connection.close()
+                raise SchemaError(
+                    f"database schema version {version} is newer than this program's "
+                    f"{len(MIGRATIONS)}; upgrade ActionMesh rather than opening it here"
+                )
+            for step in range(version, len(MIGRATIONS)):
+                MIGRATIONS[step](self.connection)
+                self._set_user_version(step + 1)
+            self.connection.commit()
 
     def _user_version(self) -> int:
         row = self.connection.execute("PRAGMA user_version").fetchone()

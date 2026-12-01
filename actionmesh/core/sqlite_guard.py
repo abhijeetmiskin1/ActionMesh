@@ -17,12 +17,62 @@ releases, ``release_leases`` saves), and a plain ``Lock`` would deadlock.
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import sqlite3
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+#: How long a process waits for another process to finish opening (and migrating)
+#: the same database before giving up. Migration is fast; the wait is only ever long
+#: when a second process is mid-migrate, so a few seconds is generous and bounded.
+_OPEN_LOCK_TIMEOUT_S = 30.0
+
+
+@contextlib.contextmanager
+def open_serialized(connection: sqlite3.Connection) -> Iterator[None]:
+    """Hold a database-wide write lock while a process opens (and migrates) a store.
+
+    ``_lock`` only serialises threads in *one* process. Two backend processes
+    opening the same file both read ``user_version``, both decide which migrations
+    to run, and both ``ALTER TABLE`` — the second raises ``duplicate column name``
+    and that process fails to start. ``BEGIN IMMEDIATE`` takes SQLite's file write
+    lock before the version is read, so the second opener blocks until the first
+    commits its migration and version bump, then re-reads a schema that is already
+    current and runs nothing.
+
+    A ``:memory:`` store is private to one connection and needs no cross-process
+    lock; the branch makes that explicit rather than paying for a lock nobody can
+    contend for.
+    """
+    if connection.execute("PRAGMA database_list").fetchone()[2] == "":
+        yield  # in-memory: no other process can open this file
+        return
+    deadline = time.monotonic() + _OPEN_LOCK_TIMEOUT_S
+    connection.commit()
+    acquired = False
+    while True:
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            acquired = True
+            break
+        except sqlite3.OperationalError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if acquired:
+            # The body may have closed the connection to refuse it (a database from a
+            # newer program). Nothing is left to roll back, and the refusal has already
+            # been decided; the lock dies with the connection.
+            with contextlib.suppress(sqlite3.ProgrammingError):
+                connection.rollback()
 
 
 def guarded(method: F) -> F:

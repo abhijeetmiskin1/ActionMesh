@@ -203,22 +203,38 @@ class AuditLog:
             )
         if not kind:
             raise ValueError("kind is required for an audit record")
-        record = AuditRecord(
-            seq=len(self._records),
-            kind=kind,
-            actor=actor,
-            subject=subject,
-            decision=decision,
-            result=result,
-            reason=reason,
-            payload=dict(payload or {}),
-            prev_hash=self.head,
-        )
-        record.record_hash = compute_hash(record)
+
+        def build(seq: int, prev_hash: str) -> AuditRecord:
+            record = AuditRecord(
+                seq=seq,
+                kind=kind,
+                actor=actor,
+                subject=subject,
+                decision=decision,
+                result=result,
+                reason=reason,
+                payload=dict(payload or {}),
+                prev_hash=prev_hash,
+            )
+            record.record_hash = compute_hash(record)
+            return record
+
         if self._backend is not None:
-            # Persist first: if the durable write fails, nothing is recorded
-            # anywhere, rather than memory and disk quietly disagreeing.
-            self._backend.write(record)
+            # The durable store assigns the position and link from the chain it holds,
+            # under a database-wide lock. Deriving them here from ``len(self._records)``
+            # and ``self.head`` counted only *this* process's appends, so two backends
+            # sharing a file collided on ``seq`` and the loser's write failed after the
+            # execution it was recording had already run. Persist first, as before: if
+            # the write fails, nothing is recorded anywhere rather than memory and disk
+            # disagreeing.
+            serializer = getattr(self._backend, "append_serialized", None)
+            if serializer is not None:
+                record = serializer(build)
+            else:
+                record = build(len(self._records), self.head)
+                self._backend.write(record)
+        else:
+            record = build(len(self._records), self.head)
         self._records.append(record)
         return record
 
@@ -260,8 +276,13 @@ class AuditLog:
         Checks run per record in order: sequence, predecessor link, then
         content. Editing an entry and re-sealing its own hash still fails,
         because the *next* record still points at the old hash.
+
+        When durable, the chain is the table, not this process's memory: another
+        backend may have appended before or after this one opened, and verifying the
+        local list would report "sequence mismatch" for a link this process simply
+        never saw. The stored chain is read fresh so the verdict is about the file.
         """
-        records = self._records
+        records = list(self._backend.read_all()) if self._backend is not None else self._records
         total = len(records)
         for index, record in enumerate(records):
             if record.seq != index:
