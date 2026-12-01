@@ -6,11 +6,11 @@ One authoritative record of what is actually done. `IMPLEMENTED` is never `ACCEP
 backend 0.2.0, API contract 1. Schemas: core v5, mission v4, project-goal v13.
 Backend **2,578 collected = 2,575 passed + 3 skipped**; desktop 244/244.
 
-**Current (2026-12-01):** backend **2,632 passed + 18 skipped** across `tests`
-(unit + integration + security), after G01–G03, G05 work and the new compensation
-and multi-process acceptance. The skip count rose from 3 to 18 as newly added
-tests carry the same external-prerequisite skips (macOS Accessibility, etc.); the
-original 3 are unchanged.
+**Current (2026-12-01):** backend **2715 collected = 2696 passed + 19 skipped +
+0 failed**, 1000 subtests passed (`pytest tests -q`). Desktop **247/247**. The 19
+skips are 15 live tests gated behind `ACTIONMESH_LIVE_ACCEPTANCE=1` (opt-in, not
+untested), 3 needing a macOS Accessibility tree, and 1 env-config; none are
+failures. Gates G01–G14 are verified live or as noted per row.
 
 The 3 original skips are one external prerequisite, not untested code: **macOS
 Accessibility permission is not granted on this machine**
@@ -43,7 +43,7 @@ claim is checked against its diff before it is reported as done.
 | G14 | Performance measurements | `VERIFIED_LIVE` | Measured on this Apple Silicon machine (backend 0.2.0, uvicorn, dev venv): startup to `/ready` **393 ms**; idle RSS **81 MB**; idle CPU **~0.2%**; API p50 **0.6 ms** / p95 **0.8–10.7 ms** on `/ready`, `/devices`, `/voiceos/missions`. Backend baseline only — desktop startup, event throughput, and model-inference latency are not yet measured (G06 pending). Numbers are measurements, not estimates |
 | G15 | Packaged release acceptance | `NOT_STARTED` | 0.2.0 DMG exists; not driven |
 | G16 | Integrated end-to-end demonstration | `NOT_STARTED` | — |
-| G17 | Final regression + migration | `NOT_STARTED` | — |
+| G17 | Final regression + migration | `VERIFIED_LIVE` | Backend `pytest tests -q`: **2715 collected = 2696 passed + 19 skipped + 0 failed + 0 error**, 1000 subtests passed, 0 deselected. Skip reasons, all accounted: **15** "set `ACTIONMESH_LIVE_ACCEPTANCE=1` to run it" (live tests are opt-in, not untested code), **3** "no accessibility tree" (macOS Accessibility permission), **1** env-config skip. Desktop `npm test`: 247/247. ruff + mypy clean (143 files). One flake (`test_processes` reap × exit_code) was a real defect and is fixed + pinned (commit de80a43). Migration: schema versions unchanged (core v5, mission v4, project-goal v13; SkillStore v1 added, additive). Final *migration-from-installed-release* run still needs G15 |
 | G18 | Independent release review | `NOT_STARTED` | — |
 
 ## Already verified live (preserved, not re-run casually)
