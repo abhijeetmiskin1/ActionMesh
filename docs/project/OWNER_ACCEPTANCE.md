@@ -20,7 +20,7 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 | Backend tests | 2755 passed, 19 skipped, 0 failed (+1029 subtests) |
 | Desktop tests | 267/267 |
 | Static analysis | ruff + mypy clean (148 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg`, source-bound (built by `desktop/scripts/release/build_release.js`) |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 155,535,166 bytes, sha256 `ea8e9ecd…6c6fbb`, packaged from `5bcfc38`; source-bound, DMG-contents verified; `hdiutil verify` VALID (built by `desktop/scripts/release/build_release.js`) |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
 Gates G01–G21 carry live/integration evidence; see `docs/V7_COMPLETION.md`. The items
