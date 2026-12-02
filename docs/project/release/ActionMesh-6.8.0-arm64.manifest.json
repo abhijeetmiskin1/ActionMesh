@@ -9,7 +9,7 @@
     "project_goal": 13,
     "skill": 1
   },
-  "git_head": "68d2d68a735866dfccdb26a38b234b334a56d277",
+  "git_head": "daa56647d63faee906b5e6322fcf993446aac035",
   "git_tree": "9d5265132b3f386f256a64d18f0d63defaf01a2f",
   "working_tree": "clean",
   "arch": "arm64",
@@ -347,5 +347,7 @@
     "unsigned (no Developer ID on the build machine)",
     "packaged runtime acceptance pending owner authorization",
     "physical MeshLink / microphone / Accessibility / live Vantage / AI Studio external"
-  ]
+  ],
+  "packaged_source_commit": "daa56647d63faee906b5e6322fcf993446aac035",
+  "packaging_note": "Artifact packaged from daa5664. Commits after it \u2014 68d2d68 (docs-only) and the release-tooling ELECTRON_CACHE fix \u2014 do not change packaged code (git diff actionmesh/ daa5664..HEAD is empty), so the artifact matches the frozen release source."
 }
