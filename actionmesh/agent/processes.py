@@ -44,10 +44,6 @@ from actionmesh.agent.runner import CommandRunner, read_process_facts
 #: Live children this agent will hold. Beyond this, starting another is refused rather
 #: than queued: a queue hides how many processes are already running.
 MAX_CHILDREN = 16
-#: How many reap passes to wait for a live loop's child watcher to deliver an exit code
-#: after the kernel reports the pid gone. A handful of passes is ample; the bound stops a
-#: handle whose loop died from holding its record unresolved for ever.
-_CODE_WAIT_PASSES = 5
 #: Seconds to wait for a loopback probe before calling a port unbound.
 PROBE_TIMEOUT_S = 1.0
 #: How much of a captured log one child may accumulate before it is trimmed from the
@@ -225,6 +221,30 @@ def _close(process: asyncio.subprocess.Process) -> None:
     """
     with contextlib.suppress(Exception):
         cast("Any", process).close()
+
+
+def _handle_loop_alive(process: asyncio.subprocess.Process) -> bool:
+    """Whether the event loop that owns ``process``'s transport is still running.
+
+    A live loop's child watcher will set ``returncode`` once the kernel reaps the
+    child; a closed loop's watcher never runs again, so the code is unrecoverable.
+    This is the one fact that decides whether to keep deferring (watcher will deliver)
+    or finalise as EXITED with an unknown code. It reads the asyncio-internal
+    ``_transport._loop`` -- absent in a stubbed handle, hence the conservative default
+    of "alive" (defer) rather than inventing a closed loop.
+    """
+    transport = getattr(process, "_transport", None)
+    loop = getattr(transport, "_loop", None)
+    if loop is None:
+        return True
+    is_closed = getattr(loop, "is_closed", None)
+    if not callable(is_closed):
+        return True
+    try:
+        return not is_closed()
+    except Exception:
+        return True
+
 
 
 def _revalidate(record: ProcessRecord) -> str:
@@ -748,25 +768,23 @@ class ProcessRegistry:
                 # we captured a stable identity; missing evidence must not turn a live
                 # child into an invented exit.
                 if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
-                    # The child is gone, but its exit code may not have reached this
-                    # handle yet: the loop's child watcher sets ``returncode`` a beat
-                    # after the kernel reports the pid gone. The watcher is the SOLE
-                    # reaper of a child this process launched on a live loop -- calling
-                    # ``os.waitpid`` here would compete with it and, if the manual reap
-                    # won, leave the watcher unable to deliver (or the transport half
-                    # torn down). So we do not reap; we give the watcher a bounded few
-                    # passes to land the real code, and only then finalise as EXITED with
-                    # the code unknown. "Exited, code unknown" is honest; a guessed zero
-                    # is not, and a stolen reap is worse than no reap.
-                    waits = self._pending_code.get(process_id, 0)
-                    if waits < _CODE_WAIT_PASSES:
-                        self._pending_code[process_id] = waits + 1
-                        continue
-                    # Still no code after the grace: the handle's loop is very likely
-                    # gone and nothing this process can read will recover the status.
-                    record.exit_code = None
+                    # The kernel says the child is gone. It must NOT keep reading as
+                    # "running" while we wait for its code (a dead child shown healthy is
+                    # the exact failure the independence rule forbids). So finalise the
+                    # state to EXITED now, with the code UNKNOWN. If the owning loop is
+                    # still alive its watcher will set returncode a beat later, and the
+                    # pending-code sweep below fills the real code from it -- the state is
+                    # already correct, only the code is late. If the loop is closed the
+                    # code never comes, and None ("exited, code unknown") is the honest end.
                     record.state = EXITED
+                    record.exit_code = None
                     record.ended_at = datetime.now(UTC)
+                    if _handle_loop_alive(process):
+                        # Keep the handle so the next pass can read the arriving code.
+                        self._pending_code[process_id] = 1
+                        self._tell(record)
+                        changed += 1
+                        continue
                     self._pending_code.pop(process_id, None)
                     self._live.pop(process_id, None)
                     _close(process)
@@ -780,6 +798,32 @@ class ProcessRegistry:
             _close(process)
             self._tell(record)
             changed += 1
+        # Pending-code sweep: a child we already finalised EXITED with an unknown code
+        # because the kernel reported it gone before the watcher delivered. If the
+        # watcher has now set returncode, record the REAL code and classify it. This is
+        # the only place a late code is applied; it never invents one.
+        if self._pending_code:
+            for process_id in list(self._pending_code):
+                pending_process = self._live.get(process_id)
+                record = self._records.get(process_id)
+                if record is None or pending_process is None:
+                    self._pending_code.pop(process_id, None)
+                    continue
+                late = pending_process.returncode
+                if late is None:
+                    # Not yet; if the handle's loop is closed it never will be.
+                    if not _handle_loop_alive(pending_process):
+                        self._pending_code.pop(process_id, None)
+                        self._live.pop(process_id, None)
+                        _close(pending_process)
+                    continue
+                record.exit_code = late
+                record.state = EXITED if late == 0 else TERMINATED
+                self._pending_code.pop(process_id, None)
+                self._live.pop(process_id, None)
+                _close(pending_process)
+                self._tell(record)
+                changed += 1
         for process_id, record in list(self._records.items()):
             # Adopted children only: no local handle, but a start instant to check.
             if record.state != RUNNING or process_id in self._live:

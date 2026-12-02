@@ -280,26 +280,32 @@ class TestOwnership(_Spawn):
         self.assertNotEqual(record.exit_code, 0)
 
     def test_a_gone_child_with_no_code_finalises_exited_unknown_never_guessed(self) -> None:
-        # The watcher owns reaping a live child. If its code genuinely never arrives
-        # (the handle's loop is gone), the record must finalise as EXITED with the code
-        # UNKNOWN -- not stuck RUNNING, and never a guessed 0. This pins the corrected
-        # lifecycle against the competing-reaper bug: we do NOT call os.waitpid here.
+        # A dead child must NOT keep reading as running while its code is still pending
+        # (a dead process shown healthy is the failure the independence rule forbids),
+        # and the code must never be guessed. So: gone -> EXITED at once with the code
+        # UNKNOWN; when the watcher later delivers the real code, it is filled in.
         from actionmesh.agent import processes as proc_mod
 
         record = self.start("python3", self.sleeper())
         self.await_(asyncio.sleep(0.05))
         self.assertEqual(record.state, RUNNING)
-        # Simulate "the loop's watcher can never deliver": pin returncode to None on the
-        # live handle and force the kernel to report the pid gone.
         handle = self.registry._live[record.process_id]
+        # (1) The kernel says gone, the watcher has not delivered yet: state is EXITED
+        # immediately, code still unknown -- never "running", never a guessed 0.
         with (
             mock.patch.object(type(handle), "returncode", None, create=True),
             mock.patch.object(proc_mod, "observe_process", return_value=ProcessObservation.GONE),
+            mock.patch.object(proc_mod, "_handle_loop_alive", return_value=True),
         ):
-            for _ in range(proc_mod._CODE_WAIT_PASSES + 2):
-                self.registry.reap()
+            self.registry.reap()
+        self.assertEqual(record.state, EXITED,
+                         "a gone child must not read as running while its code is pending")
+        self.assertIsNone(record.exit_code, "a pending code must not be guessed")
+        # (2) The watcher then delivers the real code: the pending sweep records it.
+        with mock.patch.object(type(handle), "returncode", 0, create=True):
+            self.registry.reap()
         self.assertEqual(record.state, EXITED)
-        self.assertIsNone(record.exit_code, "an unrecoverable code must not be guessed")
+        self.assertEqual(record.exit_code, 0, "the late, real code is recorded when it arrives")
 
     def test_a_clean_child_code_reaches_the_record_via_the_watcher(self) -> None:
         # The normal path: the loop's watcher delivers returncode and the record learns
