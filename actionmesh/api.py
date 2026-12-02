@@ -214,8 +214,17 @@ def _recovery_resume_refusal(
         return f"the mission is {mission.state.value}, so it may not initiate this repair"
     if mission.expires_at is not None and time.time() >= mission.expires_at:
         return "the mission has expired, so it may not initiate this repair"
-    if mission.repairs >= mission.max_repairs:
-        return "the mission's repair budget is spent"
+    # Deliberately no budget check here. The attempt behind a parked repair was already
+    # reserved when it was proposed — `RecoveryRunner.attempt` spends the budget *before*
+    # dispatching, and a parked execution is a dispatch that happened and is waiting for
+    # a person. Resuming it takes no new reservation, so re-checking `repairs` against
+    # `max_repairs` double-counted the very attempt it was gating. Found live: under
+    # `approval_required` the last budgeted repair could never run — with `max_repairs=1`
+    # the only attempt available was refused at the approval boundary ("the repair budget
+    # is spent") because that one reservation already filled the budget. A budget that
+    # cannot spend its last attempt is a budget of N-1 for every approval-gated mission.
+    # The guard that must remain is the one below: comparing the operation about to run
+    # with the one that was approved, and the service revision it was prepared against.
     # The operation about to run must be the one that was recorded. This is checked
     # last, because a mission that may not act at all is the more useful refusal.
     recorded = str(binding.get("proposal_digest") or "")
