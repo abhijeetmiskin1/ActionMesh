@@ -39,14 +39,27 @@ inside the bundle; arm64; manifest + full SHA-256; no real secrets.
 That needs authorization to launch an isolated packaged candidate — I must not launch it
 under DMG-only authorization.
 
-**What you do:** authorize an isolated install/launch (never the production app), then run:
-1. Mount the DMG, copy `ActionMesh.app` to a temp dir, launch with a fresh
-   `--actionmesh-profile /tmp/am-pkg-<n>`.
-2. Confirm the backend it starts is the bundled one (Settings → Backend shows the bundled
-   runtime; no second/stale backend).
-3. Create a `keep_service_healthy` mission against a disposable local service, approve one
-   repair, confirm the service recovers and the verdict is `met`, restart, confirm the
-   mission + receipt persist, then quit cleanly.
+**What you do:** the prep step is scripted and safe (verifies + stages, launches nothing):
+
+```bash
+bash scripts/release/packaged_accept_prepare.sh
+```
+
+It verifies the DMG's full SHA-256 against the source-bound artifact, runs `hdiutil verify`,
+copies `ActionMesh.app` into a fresh temp dir (never `/Applications`), makes an isolated
+profile under `$TMPDIR`, confirms ad-hoc signing and that the bundled backend imports
+`actionmesh 0.2.0`, then prints the exact launch command. Then, **only after you authorize**,
+launch the staged candidate with the guarded harness it prints:
+
+```bash
+cd desktop && node scripts/acceptance-launch.js --app <staged>/ActionMesh.app --profile <staged>/profile --app-id com.actionmesh.voiceos
+```
+
+That harness refuses the normal Application Support profile and requires the profile under a
+temp dir, so it cannot touch your installed app. Finally exercise PA-01..PA-11
+(`docs/V7_COMPLETION.md` §packaged) — create a project, a `keep_service_healthy` mission
+against a disposable local service, approve one repair, confirm the service recovers and the
+verdict is `met`, open the receipt, restart the app and confirm persistence, quit cleanly.
 
 **Touches:** one temp profile dir + one disposable service. **Isolation:** nothing writes to
 your real profile or DB. **Success evidence:** mission `met`, a receipt, clean shutdown, no
@@ -167,3 +180,26 @@ internal use.
 
 None of the internal engineering is deferred to you; every item above is genuinely
 external (hardware, credentials, or an authorization boundary).
+---
+
+## Consolidated authorization request (select any — each is independent)
+
+Nothing below is engineering I can do without you; each is an authorization, hardware, or
+credential decision you control. **Preserving production is the default for every item**
+unless you say otherwise.
+
+| # | Authorization | What it enables | Touches |
+|---|---|---|---|
+| B1 | Launch the **isolated** staged candidate | OA-01 packaged runtime acceptance (startup, real mission, approval, restart) | a temp dir + `$TMPDIR` profile only |
+| B2 | Use an isolated backend DB/config for that run | keeps acceptance data off your real DB | a temp SQLite file |
+| B3 | Connect the **already-installed** local model server (`127.0.0.1:1234`) | already verified (G06, 14/14) — this just confirms you want it used as the configured provider | loopback only; no cloud |
+| B4 | Read the **documented interfaces** of the separate Vantage / AI Studio dev projects | prepare OA-05 / OA-06 adapters against real contracts | read-only; no prod change |
+| B5 | Start **isolated dev instances** of Vantage / AI Studio | live three-product interoperability (OA-05/06) | isolated instances only |
+| B6 | Use the **physical microphone** | OA-02 VoiceOS physical acceptance | mic permission you grant in System Settings |
+| B7 | Use an **existing companion device** | OA-03 MeshLink physical acceptance | that device only |
+| B8 | Grant **Accessibility** to the dev app | un-skips 3 OS-accessibility tests (OA-04) | your consent via System Settings |
+| B9 | Install the verified release as the **production** app | production deployment (separate step, never implied by B1–B8) | replaces installed app — explicitly separate |
+
+I will not enable Accessibility, microphone, Full Disk Access, or any OS consent on your
+behalf, will not take paid API actions, and will not push or publish. Tell me which of
+B1–B9 you approve and I will run exactly those; everything else stays as it is.
