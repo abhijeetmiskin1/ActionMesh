@@ -79,6 +79,9 @@ const DEFAULTS = {
   purpose_image_timeout: 12,
   purpose_image_local_inference: false,
   voiceTranscriptionLanguage: 'en',
+  // Appearance: 'light' | 'dark' | 'system'. A preference, not a secret; the renderer
+  // applies it as `documentElement.dataset.theme` and follows the OS on 'system'.
+  appearance: 'light',
   purpose_audio_provider: '',
   purpose_audio_model: '',
   purpose_audio_endpoint: '',

@@ -251,17 +251,18 @@ test('the sidebar nav is keyboard reachable and the focused control is visible',
 // Theme — light is the shipped default; dark is a recorded gap, not invented here.
 // ---------------------------------------------------------------------------
 
-test('light theme tokens are the default and no half-wired dark theme is shipped', () => {
+test('light tokens are the default and a gated dark theme is shipped', () => {
   const css = fs.readFileSync(path.join(UI, 'styles.css'), 'utf8');
   // The mandated light palette is present and scoped to :root.
   assert.match(css, /:root\s*\{[\s\S]*--bg:\s*#F7F9F5/);
   assert.match(css, /:root\s*\{[\s\S]*--surface:\s*#FFFFFF/);
-  // There is no dark theme and no setting exposes one. If one is added later, it must
-  // be gated (e.g. [data-theme="dark"] or a media query) and update this test on
-  // purpose — a silent `prefers-color-scheme` switch would be an unaudited surface.
-  assert.equal(/data-theme=|prefers-color-scheme:\s*dark/.test(css), false,
-    'GAP: dark theme is absent in this build; add it behind an explicit setting and '
-    + 'assert its reachability here rather than shipping it half-wired');
+  // A dark theme now exists, but only behind an explicit gate — never a silent switch.
+  // It is selected by the saved appearance ([data-theme="dark"]) and, for "system",
+  // by the OS preference under [data-theme="system"].
+  assert.match(css, /\[data-theme="dark"\]\s*\{[\s\S]*--bg:/,
+    'dark tokens live in a [data-theme="dark"] block');
+  assert.match(css, /\[data-theme="system"\][\s\S]*prefers-color-scheme:\s*dark/,
+    '"system" follows prefers-color-scheme under its own gate');
 });
 
 // ---------------------------------------------------------------------------

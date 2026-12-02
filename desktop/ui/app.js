@@ -43,6 +43,32 @@ function el(tag, attrs, children) {
 
 const byId = (id) => document.getElementById(id);
 
+// ---------------------------------------------------------------------------
+// Appearance (light / dark / system)
+// ---------------------------------------------------------------------------
+// The palette lives in styles.css as tokens; this only picks which token set is
+// active by setting `data-theme` on the document element. Three values are valid:
+// 'light' (the default), 'dark', and 'system' (follow the OS). Anything else — a
+// missing setting on a fresh profile, a hand-edited settings file — falls back to
+// 'light' rather than to an unstyled page. "system" is resolved by CSS
+// (`@media (prefers-color-scheme: dark)` under `[data-theme="system"]`), so the
+// renderer never has to read the media query itself.
+const APPEARANCES = ['light', 'dark', 'system'];
+
+function normalizeAppearance(value) {
+  return APPEARANCES.includes(value) ? value : 'light';
+}
+
+function applyAppearance(value) {
+  const theme = normalizeAppearance(value);
+  const root = document.documentElement;
+  // 'light' is the default palette on `:root`; leaving data-theme unset keeps the
+  // light rules active and is what a page with no stored preference looks like.
+  if (theme === 'light') delete root.dataset.theme;
+  else root.dataset.theme = theme;
+  return theme;
+}
+
 /**
  * Wire one control by id, tolerating its absence.
  *
@@ -295,6 +321,9 @@ function backendStatusLine(snapshot) {
 function applyAppState(next) {
   if (!next) return;
   state.appState = next;
+  // The appearance rides on the settings snapshot, so the theme is set as soon as the
+  // state loads — including after saveSettings pushes a new snapshot.
+  applyAppearance(next.settings && next.settings.appearance);
   const backend = next.backend || { status: 'stopped' };
   state.backendReady = backend.status === 'ready';
   const dot = byId('railDot');
@@ -2581,6 +2610,7 @@ async function refreshSettings() {
   // "Connected" only appear once a probe said so.
   state.providerStatus = appState.provider || state.providerStatus;
   renderSettingsProviderCard();
+  setUntouched('setAppearance', 'value', normalizeAppearance(settings.appearance));
   setUntouched('setShortcut', 'value', settings.shortcut || '');
   setUntouched('setShortcutEnabled', 'checked', Boolean(settings.shortcutEnabled));
   setUntouched('setNotifications', 'checked', Boolean(settings.notificationsEnabled));
@@ -2622,6 +2652,7 @@ async function saveSettings() {
   button.disabled = true;
   try {
     const patch = {
+      appearance: normalizeAppearance(byId('setAppearance').value),
       shortcut: byId('setShortcut').value.trim(),
       shortcutEnabled: byId('setShortcutEnabled').checked,
       notificationsEnabled: byId('setNotifications').checked,
@@ -2663,6 +2694,7 @@ async function saveSettings() {
 }
 
 const SETTINGS_INPUT_IDS = [
+  'setAppearance',
   'setShortcut', 'setShortcutEnabled', 'setNotifications', 'setAgent', 'setDeviceName',
   'setWorkspace', 'setAllowShell', 'setAllowDesktop', 'setAllowBrowser', 'setAllowGithubRead',
   'setAllowDriveRead', 'setAllowMedia', 'setAllowedCommands',
@@ -6689,6 +6721,12 @@ function wire() {
 
   // Settings
   on('settingsSave', 'click', (event) => { event.preventDefault(); saveSettings(); });
+  // Appearance previews as soon as it is picked (the point of a theme picker is to see
+  // it); it is persisted only by Save. Reset re-reads the saved snapshot and repaints.
+  on('setAppearance', 'change', (event) => {
+    applyAppearance(event.target.value);
+    event.target.dataset.touched = 'true';
+  });
   // Reset discards the pending edits in the form and repaints from the app state that
   // is actually saved. Nothing is written: an unsaved change is abandoned, not applied.
   on('settingsReset', 'click', (event) => {
