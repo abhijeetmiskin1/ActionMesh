@@ -531,9 +531,10 @@ requirements need the owner (hardware, credentials, or an authorization boundary
   `NOT_STARTED` (not present on this machine; the generic OpenAI-compatible transport is
   the model path).
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  155,535,170 bytes, sha256 `3164672…bb3f34`, packaged from `d8aef33`, ad-hoc signed.
-  Built after a packaged-acceptance fix: `action_binding()` now returns `action_id`, so
-  receipts bind the approval they name (they previously named none).
+  154,908,418 bytes, sha256 `7a45fef…13b8bf3`, packaged from `bc29802`, ad-hoc signed;
+  source-bound manifest at `docs/project/release/`. Built after a packaged-acceptance
+  fix: `action_binding()` now returns `action_id`, so receipts bind the approval they
+  name (they previously named none). The exact artifact was launched and exercised.
 - **Bounded stability soak:** `stability_soak_live.py` 7/7 over 240 s (RSS bounded,
   fds flat, 60/60 `/ready` under 2 s, no duplicate backend) — a measurement window,
   not proof of indefinite reliability.

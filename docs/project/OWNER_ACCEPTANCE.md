@@ -20,7 +20,7 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 | Backend tests | 2492 passed, 4 skipped, 0 failed (+988 subtests) unit+integration; `tests/security` 226 passed |
 | Desktop tests | 267/267 |
 | Static analysis | ruff + mypy clean (148 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 155,535,170 bytes, sha256 `3164672…bb3f34`, packaged from `d8aef33`; source-bound, DMG-contents verified; `hdiutil verify` VALID (built by `desktop/scripts/release/build_release.js`) |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,908,418 bytes, sha256 `7a45fef…13b8bf3`, packaged from `bc29802`; source-bound manifest, DMG-contents verified; `hdiutil verify` VALID (built by `desktop/scripts/release/build_release.js`) |
 | Packaged runtime | **launched and exercised** in an isolated profile (OA-01): backend reachable, real mission → repair → approval → verification → receipt, restart persistence, no-effect reject |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
