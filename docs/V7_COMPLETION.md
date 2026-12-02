@@ -80,6 +80,24 @@ claim is checked against its diff before it is reported as done.
 | Autonomy full lifecycle (AUT-01..09) | 67/67 | `autonomy_lifecycle_live.py` |
 | Bounded stability soak (4 min, 3 live missions) | 7/7 | `stability_soak_live.py` |
 
+## Canonical regression accounting (2026-12-03)
+
+The earlier "2755 passed" and a later "2492 passed" were not a regression — they were
+different scopes. Reconciled by running the canonical command and a subset:
+
+| Command | Collected | Passed | Skipped | Failed | Subtests |
+|---|---|---|---|---|---|
+| `pytest tests -q` (canonical full) | 2774 | **2755** | 19 | 0 | 1029 |
+| `pytest tests/unit tests/integration -q` (subset) | 2496 | 2492 | 4 | 0 | 988 |
+| `pytest tests/security -q` (subset) | 226 | 226 | 0 | 0 | 41 |
+
+The subset excludes `tests/e2e`; it is **not** a regression and must not be quoted as
+the full suite. Skips are all opt-in/environmental, none failures: **15**
+`ACTIONMESH_LIVE_ACCEPTANCE` opt-in (`tests/e2e`), **3** macOS-Accessibility,
+**1** env-config. No deselection, no xfail/xpass. Subtests are recorded by pytest
+separately (not double-counted in "passed"). A later count after V7.6 additions is
+recorded at the next freeze.
+
 ## Bounded stability soak (§16)
 
 `stability_soak_live.py` ran a real backend (uvicorn) with **three live monitoring missions**
