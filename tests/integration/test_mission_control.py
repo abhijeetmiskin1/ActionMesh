@@ -79,6 +79,25 @@ class TestMissionControl(unittest.TestCase):
     def test_an_unknown_mission_is_404(self) -> None:
         self.assertEqual(self.laptop.get("/voiceos/missions/nope").status_code, 404)
 
+    def test_the_mission_reports_dispatches_separately_from_repairs(self) -> None:
+        # `repairs` counts budget reserved (a parked proposal spends it), which is not
+        # the same as effects actually dispatched. The detail route derives `dispatches`
+        # so a reader is never told a repair happened when only a proposal was parked.
+        mission = self._mission()  # repairs=1 (a reservation), state waiting_approval
+        self.store.save_mission(mission, next_observation_at=9.0)
+        self._parked(mission)  # one attempt, still waiting_approval -> no dispatch yet
+        body = self.laptop.get("/voiceos/missions/m1").json()
+        self.assertEqual(body["mission"]["repairs"], 1, "the reservation is counted")
+        self.assertEqual(body["mission"]["dispatches"], 0,
+                         "a parked proposal is not an effect")
+        # Once the same attempt is durably verifying/dispatched, it counts once.
+        self.store.save_attempt({
+            "attempt_id": "rec_1", "mission_id": "m1", "state": "verifying",
+            "created_at": 1.0, "updated_at": 2.0,
+        })
+        body = self.laptop.get("/voiceos/missions/m1").json()
+        self.assertEqual(body["mission"]["dispatches"], 1)
+
     def test_cancelling_closes_a_parked_action_so_no_approval_can_resume_it(self) -> None:
         mission = self._mission()
         self.store.save_mission(mission, next_observation_at=9.0)

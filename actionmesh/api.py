@@ -3438,10 +3438,19 @@ def create_app(
         if loaded is None:
             raise HTTPException(status_code=404, detail="mission not found")
         mission, due = loaded
+        attempts = store.attempts_for(mission_id)
+        # `repairs` counts reservations spent (a proposal is budget, spent at reservation
+        # time), which is NOT the same as effects dispatched. Report the two separately so
+        # a reader is never told one when the other happened: a parked proposal a person
+        # rejected consumed budget but produced no effect.
+        dispatched_states = {"dispatching", "dispatched", "verifying", "recovered", "failed"}
+        dispatches = sum(1 for a in attempts if str(a.get("state") or "") in dispatched_states)
+        mission_view = mission.as_dict()
+        mission_view["dispatches"] = dispatches
         return {
-            "mission": mission.as_dict(),
+            "mission": mission_view,
             "next_observation_at": due,
-            "attempts": store.attempts_for(mission_id),
+            "attempts": attempts,
             "pending_actions": store.pending_actions_for(mission_id),
         }
 

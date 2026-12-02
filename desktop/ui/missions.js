@@ -243,7 +243,8 @@ function note(text) {
           row('state', mission.state),
           row('verdict', mission.verdict || 'unknown'),
           row('observed', when(mission.verdict_at)),
-          row('repairs', `${mission.repairs || 0} of ${mission.max_repairs || 0}`),
+          row('repairs', `${mission.repairs || 0} of ${mission.max_repairs || 0} (budget reserved)`),
+          row('dispatched', `${mission.dispatches ?? 0} effect(s) actually run`),
           row('recovery policy', mission.recovery),
           row('resource', (mission.resources || [])[0] || ''),
         );
