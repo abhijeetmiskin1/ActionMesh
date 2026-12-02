@@ -17,10 +17,11 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 | | |
 |---|---|
 | Source | `main`, frozen release commit recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` |
-| Backend tests | 2755 passed, 19 skipped, 0 failed (+1029 subtests) |
+| Backend tests | 2492 passed, 4 skipped, 0 failed (+988 subtests) unit+integration; `tests/security` 226 passed |
 | Desktop tests | 267/267 |
 | Static analysis | ruff + mypy clean (148 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 155,535,166 bytes, sha256 `ea8e9ecd…6c6fbb`, packaged from `5bcfc38`; source-bound, DMG-contents verified; `hdiutil verify` VALID (built by `desktop/scripts/release/build_release.js`) |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 155,535,170 bytes, sha256 `3164672…bb3f34`, packaged from `d8aef33`; source-bound, DMG-contents verified; `hdiutil verify` VALID (built by `desktop/scripts/release/build_release.js`) |
+| Packaged runtime | **launched and exercised** in an isolated profile (OA-01): backend reachable, real mission → repair → approval → verification → receipt, restart persistence, no-effect reject |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
 Gates G01–G21 carry live/integration evidence; see `docs/V7_COMPLETION.md`. The items
@@ -29,44 +30,31 @@ declined under DMG-only authorization.
 
 ---
 
-## OA-01 — Packaged runtime acceptance  · blocks: packaged release (NOT standalone)
+## OA-01 — Packaged runtime acceptance  · ✅ DONE (B1–B2 authorized and run)
 
-**Already verified (static):** the DMG's bundled `runtime/app/actionmesh` is byte-identical
-to source (guard: `verifyPackage`); the bundled CPython imports `actionmesh 0.2.0` from
-inside the bundle; arm64; manifest + full SHA-256; no real secrets.
+**Verified this pass:** launched the packaged candidate in an isolated temp profile through
+`acceptance-launch.js` and drove a real lifecycle against its own backend:
 
-**Not verified:** the packaged app actually launching and running a mission end to end.
-That needs authorization to launch an isolated packaged candidate — I must not launch it
-under DMG-only authorization.
+- identity: `packaged:true`, bundled `actionmesh 0.2.0`, backend `ready`, authenticated
+  handshake `ready`, renderer + project + goal-history stores hydrated;
+- a project-scoped `keep_service_healthy` mission over a disposable local service;
+- the service observed down → a `device.server.start` parked → **approved** → exactly one
+  dispatch → `proc_0001` `verified:true` (observed_state) → service answered → verdict
+  `met` → recovery receipt issued;
+- **backend restart** kept the mission, receipt and project intact;
+- **rejecting** a later parked repair performed no effect;
+- **fail-closed** baseline: with no policy file the observation was denied and the mission
+  reported `unknown` with that reason (no false success) — the app ships no operator
+  policy surface, so the approval path was exercised by giving the *isolated* backend a
+  policy file (B2), never the production app.
 
-**What you do:** the prep step is scripted and safe (verifies + stages, launches nothing):
+**Defect found and fixed:** receipts named no approval (`action_binding` omitted
+`action_id`). Fixed, rebuilt, re-verified — the receipt now binds the approved
+`action_id`.
 
-```bash
-bash scripts/release/packaged_accept_prepare.sh
-```
-
-It verifies the DMG's full SHA-256 against the source-bound artifact, runs `hdiutil verify`,
-copies `ActionMesh.app` into a fresh temp dir (never `/Applications`), makes an isolated
-profile under `$TMPDIR`, confirms ad-hoc signing and that the bundled backend imports
-`actionmesh 0.2.0`, then prints the exact launch command. Then, **only after you authorize**,
-launch the staged candidate with the guarded harness it prints:
-
-```bash
-cd desktop && node scripts/acceptance-launch.js --app <staged>/ActionMesh.app --profile <staged>/profile --app-id com.actionmesh.voiceos
-```
-
-That harness refuses the normal Application Support profile and requires the profile under a
-temp dir, so it cannot touch your installed app. Finally exercise PA-01..PA-11
-(`docs/V7_COMPLETION.md` §packaged) — create a project, a `keep_service_healthy` mission
-against a disposable local service, approve one repair, confirm the service recovers and the
-verdict is `met`, open the receipt, restart the app and confirm persistence, quit cleanly.
-
-**Touches:** one temp profile dir + one disposable service. **Isolation:** nothing writes to
-your real profile or DB. **Success evidence:** mission `met`, a receipt, clean shutdown, no
-duplicate backend. **Cleanup:** delete the temp dir and the copied `.app`.
-
-**Impact:** blocks a *packaged release* claim. Does NOT block the standalone source
-candidate, which is fully verified.
+**Still yours, not mine:** clicking through the live window yourself (PA-01..PA-11 as
+mouse interaction) if you want a human-driven pass; the packaged runtime itself is proven.
+The isolated staging is left in `$TMPDIR` (delete it when done: `rm -rf <staged dir>`).
 
 ---
 
@@ -173,8 +161,7 @@ internal use.
 ## Summary of release impact
 
 - **Standalone verified source candidate:** ready now — no owner action required.
-- **Statically verified packaged candidate:** ready now (source-bound DMG, contents verified).
-- **Verified packaged release (OA-01):** needs your isolated packaged-launch authorization.
+- **Verified packaged release (OA-01):** ✅ done — launched and exercised in an isolated profile.
 - **Universal product (OA-02..06):** needs a microphone, a second device, a Vantage instance,
   an AI Studio instance, and (OA-07) signing credentials.
 
@@ -190,8 +177,8 @@ unless you say otherwise.
 
 | # | Authorization | What it enables | Touches |
 |---|---|---|---|
-| B1 | Launch the **isolated** staged candidate | OA-01 packaged runtime acceptance (startup, real mission, approval, restart) | a temp dir + `$TMPDIR` profile only |
-| B2 | Use an isolated backend DB/config for that run | keeps acceptance data off your real DB | a temp SQLite file |
+| B1 | Launch the **isolated** staged candidate | ✅ **DONE** — packaged runtime acceptance run (OA-01) | a temp dir + `$TMPDIR` profile only |
+| B2 | Use an isolated backend DB/config for that run | ✅ **DONE** — isolated profile DB + policy file; nothing touched production | a temp SQLite file |
 | B3 | Connect the **already-installed** local model server (`127.0.0.1:1234`) | already verified (G06, 14/14) — this just confirms you want it used as the configured provider | loopback only; no cloud |
 | B4 | Read the **documented interfaces** of the separate Vantage / AI Studio dev projects | prepare OA-05 / OA-06 adapters against real contracts | read-only; no prod change |
 | B5 | Start **isolated dev instances** of Vantage / AI Studio | live three-product interoperability (OA-05/06) | isolated instances only |

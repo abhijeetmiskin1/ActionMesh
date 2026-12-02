@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DMG="${REPO}/desktop/release/ActionMesh-6.8.0-arm64.dmg"
-EXPECTED_SHA="ea8e9ecd7611f904d013d48e35770c782fe053307c42ad86a2f14c08332c6fbb"
+EXPECTED_SHA="316467211722ec6e18495779f634a2f7bc8c02b5cb1d91ebccace67de5bb3f34"
 
 while [ $# -gt 0 ]; do
   case "$1" in
