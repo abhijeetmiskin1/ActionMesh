@@ -545,6 +545,31 @@ authorization boundary).
 **Next:** owner acceptance only — `docs/project/OWNER_ACCEPTANCE.md` (OA-01..OA-07) and
 authorizations B1–B9 (B1–B2 done). Nothing there is engineering blocked internally.
 
+## Acceptance temp-dir cleanup inventory (needs owner OK to delete)
+
+Acceptance scripts create disposable dirs under `$TMPDIR` (`/var/folders/…/T/`) and
+clean up their own on success; interrupted runs and the grader-style checks leave some
+behind. As of 2026-12-03 there are **341 `am-*` dirs, ~3.7 GB**. A prior `rm -rf` was
+denied, so these are **left in place**; this is the inventory to target explicitly if you
+want them removed. No live process is using them (`pgrep am-pkg-accept|svc.py|uvicorn
+actionmesh` is empty). They contain only disposable copies/profiles, no user data.
+
+| Prefix (acceptance-owned) | Count | Notes |
+|---|---|---|
+| `am-stage-*`, `am-guard-*` | 84 | unit-test fixtures (`build_release.test.js`, guard tests) |
+| `am-rs-live-*` | 66 | restart / reconciliation live runs |
+| `am-pkg-*` | 21 | packaged-acceptance staging + mounts |
+| `am-managed-*`, `am-dependency-*` | 39 | managed-service / dependency live runs |
+| `am-mprecon-*`, `am-deid-*`, `am-meshlink-*` | 42 | adoption, durable-identity, meshlink live runs |
+| others (`am-vantage`, `am-revision`, `am-mcp-*`, `am-skillforge`, `am-edf-*`…) | remainder | per-script disposable profiles |
+
+A safe, targeted cleanup you can run yourself (only these prefixes, never a broad
+wildcard):
+```bash
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'am-pkg-accept.*' -prune -exec rm -rf {} +
+```
+Repeat per prefix you want cleared. The repo never deletes these on your behalf.
+
 ## Next executable requirement
 
 *(Superseded 2026-12-02 — ProofRoute receipts E-01..E-07 are implemented and live; the
