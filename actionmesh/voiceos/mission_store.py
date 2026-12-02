@@ -817,6 +817,7 @@ class MissionStore:
         except ValueError:
             parameters = {}
         return {
+            "action_id": str(action_id),
             "mission_id": str(row[0]),
             "proposal_digest": str(row[1]),
             "action_type": str(row[2]),

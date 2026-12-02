@@ -287,6 +287,12 @@ class TestARefusedDecisionStaysClosed(unittest.TestCase):
         binding = self.store.action_binding("act_1")
         assert binding is not None
         self.assertEqual(binding["state"], "refused")
+        # The binding must name the action it is a binding *of*: a receipt binds
+        # approval_id/approval_action_id from this row, so an omitted id produced
+        # receipts that named no approval even when one had happened. Found in a
+        # live packaged acceptance; the receipt unit test passed only because its
+        # synthetic approval included the key.
+        self.assertEqual(binding["action_id"], "act_1")
 
     def test_a_refused_action_is_no_longer_pending_and_offers_nothing(self) -> None:
         self.store.link_action("act_1", "m1", "digest", now=1.0)
