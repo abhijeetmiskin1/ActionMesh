@@ -161,6 +161,30 @@ function note(text) {
     if (incident.unattributed) {
       wrap.append(note('No observation established a cause, so none is claimed.'));
     }
+    // CausalXRay hypotheses: candidate explanations with what is observed for and
+    // against each, and — most useful — which check was not run, so the reader knows
+    // the next experiment rather than a guess. Confidence is the engine's own level,
+    // never a percentage this page invented.
+    const hypotheses = Array.isArray(incident.hypotheses) ? incident.hypotheses : [];
+    if (hypotheses.length) {
+      for (const h of hypotheses) {
+        const line = document.createElement('div');
+        line.className = 'kv';
+        const k = document.createElement('span');
+        k.className = 'kv-k';
+        k.textContent = `hypothesis (${h.confidence || 'unresolved'})`;
+        const v = document.createElement('span');
+        v.className = 'kv-v';
+        const parts = [h.description || h.fault || h.hypothesis_id || 'candidate'];
+        if (Array.isArray(h.supporting) && h.supporting.length) parts.push(`support: ${h.supporting.length}`);
+        if (Array.isArray(h.contradicting) && h.contradicting.length) parts.push(`contradict: ${h.contradicting.length}`);
+        if (Array.isArray(h.missing) && h.missing.length) parts.push(`missing check: ${h.missing.join(', ')}`);
+        if (h.repair_target) parts.push(`would repair: ${h.repair_target}`);
+        v.textContent = parts.join(' · ');
+        line.append(k, v);
+        wrap.append(line);
+      }
+    }
     return wrap;
   }
 
@@ -178,6 +202,15 @@ function note(text) {
     if (receipt.execution_id) wrap.append(row('execution', receipt.execution_id));
     if (receipt.resource) wrap.append(row('resource', receipt.resource));
     wrap.append(row('issued', when(receipt.issued_at)));
+    // Provenance: what this attempt directly repaired vs. what merely came back because
+    // a dependency did. A downstream resource must never be shown as having repaired
+    // itself when only an upstream was changed, so these are distinct lines.
+    const direct = Array.isArray(receipt.directly_repaired) ? receipt.directly_repaired : [];
+    const indirect = Array.isArray(receipt.restored_indirectly) ? receipt.restored_indirectly : [];
+    const notSeen = Array.isArray(receipt.not_observed) ? receipt.not_observed : [];
+    if (direct.length) wrap.append(row('directly repaired', direct.join(', ')));
+    if (indirect.length) wrap.append(row('restored indirectly', indirect.join(', ')));
+    if (notSeen.length) wrap.append(row('not observed by this attempt', notSeen.join(', ')));
     return wrap;
   }
 

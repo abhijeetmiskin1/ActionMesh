@@ -268,3 +268,36 @@ test('a service template cannot be submitted with no project', async () => {
   assert.equal(posts.length, 0, 'no create request is sent without a project');
   assert.match(document.getElementById('missionsCreateMessage').textContent, /project/i);
 });
+
+test('incident hypotheses show confidence, support/contradict counts and the missing check', () => {
+  const { ctx } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const row = api.incidentRow({
+    incident_id: 'inc_2', symptom: 'svc down', state: 'open', conclusion: 'process_exited',
+    hypotheses: [{
+      hypothesis_id: 'h1', fault: 'process_exited', description: 'the process exited',
+      supporting: [{ kind: 'obs' }, { kind: 'obs' }], contradicting: [], missing: ['liveness'],
+      confidence: 'direct', repair_target: 'svc-a',
+    }],
+  });
+  const text = row.textContent;
+  assert.match(text, /hypothesis \(direct\)/);
+  assert.match(text, /support: 2/);
+  assert.match(text, /missing check: liveness/);
+  assert.match(text, /would repair: svc-a/);
+});
+
+test('a receipt distinguishes direct repair from indirect restoration', () => {
+  const { ctx } = contextWith({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'ui', 'missions.js'), 'utf8'), ctx);
+  const api = ctx.window.ActionMeshMissions;
+  const row = api.receiptRow({
+    receipt_id: 'rr_1', outcome: 'recovered', verdict: 'met',
+    directly_repaired: ['upstream-svc'], observed_unchanged: ['backend-svc'],
+    not_observed: ['frontend-svc'],
+  });
+  const text = row.textContent;
+  assert.match(text, /directly repaired[\s\S]*upstream-svc/);
+  assert.match(text, /not observed by this attempt[\s\S]*frontend-svc/);
+});
