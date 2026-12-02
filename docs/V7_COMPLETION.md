@@ -106,8 +106,8 @@ different scopes. Reconciled by running the canonical command and a subset:
 
 | Command | Collected | Passed | Skipped | Failed | Subtests |
 |---|---|---|---|---|---|
-| `pytest tests -q` (canonical full) | 2774 | **2755** | 19 | 0 | 1029 |
-| `pytest tests/unit tests/integration -q` (subset) | 2496 | 2492 | 4 | 0 | 988 |
+| `pytest tests -q` (canonical full, V7.6) | 2779 | **2760** | 19 | 0 | 1029 |
+| `pytest tests/unit tests/integration -q` (subset) | 2497 | 2493 | 4 | 0 | 988 |
 | `pytest tests/security -q` (subset) | 226 | 226 | 0 | 0 | 41 |
 
 The subset excludes `tests/e2e`; it is **not** a regression and must not be quoted as
