@@ -46,6 +46,43 @@ function sha256File(file) {
   return digest.digest('hex');
 }
 
+/**
+ * Locate a COMPLETE Electron distribution already on disk for the locked version and
+ * arch, or return null. Completeness is checked, not assumed: the dist must contain
+ * `Electron.app/Contents/MacOS/Electron`, a `version` file equal to the locked electron
+ * version, and the binary must report the target architecture. A missing or mismatched
+ * distribution returns null (the caller then falls back to a fetch), never a partial one.
+ */
+function resolveLocalElectronDist(repoRoot, desktopRoot, arch) {
+  const locked = JSON.parse(
+    fs.readFileSync(path.join(desktopRoot, 'node_modules', 'electron', 'package.json'), 'utf8'),
+  ).version;
+  const roots = [
+    path.join(desktopRoot, 'node_modules', 'electron', 'dist'),
+    path.join(desktopRoot, 'release', 'mac-arm64'),
+    path.join(repoRoot, 'node_modules', 'electron', 'dist'),
+  ];
+  for (const root of roots) {
+    const exec = path.join(root, 'Electron.app', 'Contents', 'MacOS', 'Electron');
+    const versionFile = path.join(root, 'version');
+    if (!fs.existsSync(exec) || !fs.existsSync(versionFile)) continue;
+    const present = fs.readFileSync(versionFile, 'utf8').trim();
+    if (present !== locked) {
+      process.stderr.write(`refusing electron dist at ${root}: version ${present} != locked ${locked}\n`);
+      continue;
+    }
+    // `file` reports the Mach-O arch; require the requested one (arm64 vs x86_64).
+    const described = capture('file', ['-b', exec], repoRoot);
+    const want = arch === 'arm64' ? 'arm64' : 'x86_64';
+    if (!described.includes(want)) {
+      process.stderr.write(`refusing electron dist at ${root}: arch not ${want} (${described})\n`);
+      continue;
+    }
+    return root;
+  }
+  return null;
+}
+
 function main() {
   const allowDirty = process.argv.includes('--allow-dirty');
 
@@ -70,15 +107,30 @@ function main() {
     `${JSON.stringify(manifest, null, 2)}\n`);
 
   // 5. Package.
-  //    Point electron-builder at the electron cache this machine already has. Without
-  //    this it re-downloads the electron dist to a different default path on every run
-  //    and a transient network drop aborts packaging with "read ECONNRESET" -- the
-  //    failure this project hit. Honouring the existing cache makes the build offline.
+  //    Prefer an ALREADY-PRESENT, verified Electron distribution over a network fetch.
+  //    A transient drop while electron-builder re-downloads the dist aborts packaging
+  //    with "read ECONNRESET" -- the failure this project hit repeatedly. If the exact
+  //    locked version + arch is present locally AND is complete, use it and the build
+  //    needs no network for the dist at all. Otherwise fall back to the cache, where
+  //    electron-builder still fetches (and may still fail) as before.
+  //
+  //    This never packages an arbitrary binary: the version and arch are read from the
+  //    distribution's own `version` file and its MacOS binary, and must equal the locked
+  //    electron version and target arch or the distribution is refused.
   const electronCache = path.join(process.env.HOME || '', 'Library', 'Caches', 'electron');
   const buildEnv = { ...process.env, ELECTRON_CACHE: electronCache };
+  const electronDist = resolveLocalElectronDist(repoRoot, desktopRoot, 'arm64');
+  const distArgs = electronDist
+    ? ['-c.electronDist=' + electronDist]
+    : [];
+  if (electronDist) {
+    process.stdout.write(`using verified local electron distribution: ${electronDist}\n`);
+  } else {
+    process.stdout.write('no verified local electron distribution; electron-builder will fetch it\n');
+  }
   const electronBuilder = require.resolve('electron-builder/cli.js');
   const pack = spawnSync(process.execPath,
-    [electronBuilder, '--mac', 'dmg', '--arm64', '--publish', 'never'],
+    [electronBuilder, '--mac', 'dmg', '--arm64', '--publish', 'never', ...distArgs],
     { cwd: desktopRoot, stdio: 'inherit', env: buildEnv });
   if (pack.error) throw pack.error;
   if (pack.status !== 0) throw new Error(`electron-builder exited with ${pack.status}`);
@@ -111,9 +163,13 @@ function main() {
   process.stdout.write(`OK ${path.basename(dmg)} sha256=${releaseManifest.sha256} head=${head.slice(0, 12)}\n`);
 }
 
-try {
-  main();
-} catch (error) {
-  process.stderr.write(`release build gate failed: ${error.message}\n`);
-  process.exitCode = 1;
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(`release build gate failed: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }
+
+module.exports = { resolveLocalElectronDist };

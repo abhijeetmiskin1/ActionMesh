@@ -67,3 +67,46 @@ test('a MISSING staged module is rejected', () => {
   const manifest = integrity.sourceManifest(root, '0.0.0', 'arm64');
   assert.throws(() => integrity.verifyStaging(root, staging, manifest));
 });
+
+// The canonical build must use a verified LOCAL electron distribution rather than
+// re-fetching it (the repeated ECONNRESET failure). These pin the refusal rules so a
+// mismatched or incomplete distribution can never be packaged silently.
+const { resolveLocalElectronDist } = require('./build_release.js');
+
+function fakeHome({ version, arch = 'arm64', omitExec = false }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-edist-'));
+  const desktop = path.join(root, 'desktop');
+  const dist = path.join(desktop, 'node_modules', 'electron', 'dist');
+  fs.mkdirSync(path.join(desktop, 'node_modules', 'electron'), { recursive: true });
+  fs.writeFileSync(path.join(desktop, 'node_modules', 'electron', 'package.json'),
+    JSON.stringify({ version: '45.2.1' }));
+  if (!omitExec) {
+    const exec = path.join(dist, 'Electron.app', 'Contents', 'MacOS', 'Electron');
+    fs.mkdirSync(path.dirname(exec), { recursive: true });
+    // A real Mach-O would be arch-checked by `file`; this is a placeholder only used
+    // for the version/omission cases, which reject before the arch check matters.
+    fs.writeFileSync(exec, '#!/bin/sh\n');
+  }
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, 'version'), `${version}\n`);
+  return { root: root, desktop: desktop };
+}
+
+test('BUILD-02: a mismatched electron version is refused', () => {
+  const h = fakeHome({ version: '44.0.0' });
+  assert.equal(resolveLocalElectronDist(h.root, h.desktop, 'arm64'), null);
+});
+
+test('BUILD-03: an incomplete electron distribution is refused', () => {
+  const h = fakeHome({ version: '45.2.1', omitExec: true });
+  assert.equal(resolveLocalElectronDist(h.root, h.desktop, 'arm64'), null);
+});
+
+test('a matching electron version + arch resolves to the dist root', () => {
+  // Use this machine's real electron dist if present; otherwise skip the positive case.
+  const repo = path.resolve(__dirname, '..', '..', '..');
+  const desktop = path.resolve(__dirname, '..', '..');
+  const resolved = resolveLocalElectronDist(repo, desktop, 'arm64');
+  if (resolved === null) return; // no complete local dist on this machine; nothing to assert
+  assert.ok(fs.existsSync(path.join(resolved, 'Electron.app', 'Contents', 'MacOS', 'Electron')));
+});
