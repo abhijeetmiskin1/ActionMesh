@@ -26,14 +26,16 @@ Three providers, all real:
 * **openai_compatible**, through a direct OpenAI chat-completions call whose
   destination the operator must name explicitly in the environment
   (``ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_BASE_URL``). With that variable unset the
-  transport refuses every destination — the same closed-list default the Anthropic
-  endpoint gets from ``transport.OFFICIAL_ENDPOINTS``. A loopback base URL (a local
-  LM Studio / Ollama / llama.cpp runtime) may use plaintext http; anything else must be
-  https on port 443. The credential, if the local runtime requires one, is read only
-  from ``ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_API_KEY`` and is never logged or
-  returned. The actual socket call is delegated to the one reviewed transport
-  (:func:`actionmesh.voiceos.transport.post_json`) so this adapter adds a payload shape,
-  not a second network client.
+  transport refuses every destination. The destination is checked against **two
+  separate trust models**: a literal loopback host (``127.0.0.1`` / ``localhost`` /
+  ``::1``, an LM Studio / Ollama / llama.cpp runtime) may use plaintext http and is
+  dialled by the local transport, which opens no proxy and follows no redirect;
+  anything else must be one of ``transport.OFFICIAL_ENDPOINTS`` over verified
+  https:443, so a remote compatible endpoint is refused until a security review names
+  it — the remote allowlist is not widened by this field. The credential, if the local
+  runtime requires one, is read only from ``ACTIONMESH_VOICEOS_OPENAI_COMPATIBLE_API_KEY``
+  and is never logged or returned. The actual socket call is delegated to the one
+  reviewed transport so this adapter adds a payload shape, not a second network client.
 
 What crosses the wire is deliberately small and stated to the user:
 
@@ -79,7 +81,13 @@ from actionmesh.protocol.models import ActionDefinition
 from actionmesh.protocol.validate import ValidationError
 from actionmesh.voiceos import model_bridge
 from actionmesh.voiceos.model_bridge import BridgeConfig, BridgeError, BridgeUnavailable
-from actionmesh.voiceos.transport import TransportError, post_json
+from actionmesh.voiceos.transport import (
+    TransportError,
+    checked_endpoint,
+    local_endpoint_is_loopback,
+    post_json,
+    post_json_local,
+)
 
 ENV_PROVIDER = "ACTIONMESH_VOICEOS_LLM_PROVIDER"
 ENV_MODEL = "ACTIONMESH_VOICEOS_LLM_MODEL"
@@ -624,10 +632,19 @@ def openai_compatible_endpoint(base_url: str) -> str:
     """Validate an operator-supplied base URL and return its chat-completions URL.
 
     Pure and synchronous, so the rule is testable without a network and a rejected URL
-    is never dialed. A loopback host may use plaintext http on any port (a local LM
-    Studio / Ollama runtime); any other host must be https on port 443 with no
-    userinfo, query or fragment. Reuses :class:`~actionmesh.voiceos.transport.
-    TransportError`'s vocabulary through :class:`LlmError` so callers see one error type.
+    is never dialed. The destination splits into two trust models that never overlap:
+
+    * **loopback** (``127.0.0.1`` / ``localhost`` / ``::1``) is the local-runtime case.
+      :func:`~actionmesh.voiceos.transport.local_endpoint_is_loopback` decides it — an
+      exact host match, no DNS — and the returned URL is dialled in plaintext by the
+      local transport. Only a literal loopback host qualifies.
+    * **anything else** must be one of :data:`transport.OFFICIAL_ENDPOINTS`, over
+      verified https on port 443. :func:`~actionmesh.voiceos.transport.checked_endpoint`
+      is the authority here, so the base URL cannot name a host the reviewed transport
+      would refuse, and the remote allowlist is unchanged.
+
+    Reuses :class:`~actionmesh.voiceos.transport.TransportError`'s vocabulary through
+    :class:`LlmError` so callers see one error type.
     """
     raw = (base_url or "").strip()
     if not raw:
@@ -646,23 +663,38 @@ def openai_compatible_endpoint(base_url: str) -> str:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise LlmError("the OpenAI-compatible base URL has no host")
-    loopback = host in _LOOPBACK_HOSTS
-    if loopback:
-        if parsed.scheme not in ("http", "https"):
-            raise LlmError("the OpenAI-compatible base URL must use http or https")
-    else:
-        if parsed.scheme != "https":
+
+    if host in _LOOPBACK_HOSTS:
+        # The local transport is the sole authority on whether this is a dialable
+        # loopback endpoint; asking it here keeps the rule in one place rather than
+        # re-deriving it from ``_LOOPBACK_HOSTS`` and drifting.
+        if not local_endpoint_is_loopback(raw):
+            # e.g. a missing port, userinfo already checked above, a bad scheme.
+            if parsed.scheme not in ("http", "https"):
+                raise LlmError("the OpenAI-compatible base URL must use http or https")
             raise LlmError(
-                "the OpenAI-compatible base URL must use https unless it is on this machine"
+                "the OpenAI-compatible base URL must name a loopback port "
+                "(e.g. http://127.0.0.1:1234/v1)"
             )
-        try:
-            port = parsed.port or 443
-        except ValueError as exc:
-            raise LlmError("the OpenAI-compatible base URL has an invalid port") from exc
-        if port != 443:
-            raise LlmError("the OpenAI-compatible base URL must use port 443")
-    path = parsed.path.rstrip("/")
-    return f"{parsed.scheme}://{host}{(':' + str(parsed.port)) if parsed.port else ''}{path}/{CHAT_COMPLETIONS_PATH}"
+        path = parsed.path.rstrip("/")
+        port = parsed.port
+        prefix = f"{parsed.scheme}://{host}:{port}" if port else f"{parsed.scheme}://{host}"
+        return f"{prefix}{path}/{CHAT_COMPLETIONS_PATH}"
+
+    if parsed.scheme != "https":
+        raise LlmError(
+            "the OpenAI-compatible base URL must use https unless it is on this machine"
+        )
+    path = parsed.path.rstrip("/") or ""
+    candidate = f"https://{host}{path}/{CHAT_COMPLETIONS_PATH}"
+    try:
+        # The reviewed transport's closed list is the authority for remote hosts: a base
+        # URL it would refuse over https:443 is refused here, at construction, so the
+        # remote allowlist stays exactly what OFFICIAL_ENDPOINTS says it is.
+        checked_endpoint(candidate)
+    except TransportError as exc:
+        raise LlmError(str(exc)) from exc
+    return candidate
 
 
 def openai_compatible_base_url(environ: Mapping[str, str] | None = None) -> str:
@@ -801,14 +833,24 @@ def _transport_poster(
     """The production poster: the one reviewed transport, awaited to completion.
 
     Delegating here means this adapter never widens the package's outbound surface — it
-    is a payload shape over :func:`transport.post_json`. The reviewed transport's closed
-    endpoint list currently names only the Anthropic Messages URL, so a production call
-    through this path raises ``TransportError`` (surfaced as ``LlmError``) until a
-    security review adds the compatible endpoint. That refusal is the honest default for
-    an endpoint the transport has not approved; the injectable poster is how a live
-    local acceptance exercises the real model without claiming transport approval it
-    does not have.
+    is a payload shape over :mod:`actionmesh.voiceos.transport`. The destination decides
+    which reviewed entry point is used, and both fail closed on their own:
+
+    * a **loopback** endpoint goes to :func:`~actionmesh.voiceos.transport.
+      post_json_local`, which dials only ``127.0.0.1`` / ``localhost`` / ``::1``,
+      directly (no proxy, no redirects), bounded in both directions;
+    * **anything else** goes to :func:`~actionmesh.voiceos.transport.post_json`, whose
+      ``OFFICIAL_ENDPOINTS`` closed list still names only the Anthropic Messages URL, so
+      a remote compatible endpoint is refused (surfaced as ``LlmError``) until a security
+      review adds it. That refusal is the honest default; the local path is separate
+      precisely so a local runtime does not require widening the remote allowlist.
     """
+    if local_endpoint_is_loopback(endpoint):
+        return asyncio.run(
+            post_json_local(
+                endpoint=endpoint, headers=headers, payload=payload, timeout_s=timeout_s
+            )
+        )
     return asyncio.run(
         post_json(endpoint=endpoint, headers=headers, payload=payload, timeout_s=timeout_s)
     )

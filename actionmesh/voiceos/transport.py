@@ -27,6 +27,16 @@ this module is deliberately small enough to read in full:
 The same TLS exchange supports fixed read-only GitHub and Drive endpoints.
 The connector query is encoded separately from the approved endpoint. No
 redirects are followed and connector error bodies are not surfaced.
+
+**Local inference is a separate trust model.** A reasoning runtime the operator
+runs on this machine (LM Studio, Ollama, llama.cpp) speaks plaintext http on a
+loopback port, and there is no certificate to verify. Rather than widen the
+https allowlist — which would let a remote hostmasquerade as an official API —
+a second entry point, :func:`post_json_local`, dials **only** a literal loopback
+host (``127.0.0.1`` / ``localhost`` / ``::1``), only when the operator configured
+it, directly (no proxy env, no redirects). Everything else still has to be one
+of :data:`OFFICIAL_ENDPOINTS` over verified https:443 through :func:`post_json`,
+which is unchanged.
 """
 
 from __future__ import annotations
@@ -78,7 +88,7 @@ MAX_HEADER_BYTES = 64 * 1024
 
 #: Names the caller may not set: they describe this request's own framing.
 _RESERVED_HEADERS = frozenset(
-    {"host", "content-length", "connection", "transfer-encoding", "content-type"}
+    {"host", "content-length", "connection", "transfer-encoding"}
 )
 
 
@@ -126,12 +136,99 @@ def checked_endpoint(endpoint: str, *, read: bool = False) -> tuple[str, int, st
     return host, port, path
 
 
+#: Literal loopback hosts only. Host *names* are not resolved and matched: accepting
+#: ``localhost`` as a string is deliberate, but anything that merely *contains* a
+#: loopback token (``127.0.0.1.evil.com``) fails the exact-equality check below, and no
+#: DNS lookup is ever performed, so a name that resolves elsewhere cannot be reached
+#: through this path. ``::1`` is matched after ``urlparse`` strips its brackets.
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: A local dial refuses the standard proxy environment names; connecting *directly* is
+#: the point. These are the variables :mod:`urllib` honours and a caller might expect a
+#: client to honour — this one does not.
+_PROXY_ENV_NAMES = (
+    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+    "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+)
+
+
+def local_endpoint(endpoint: str) -> tuple[str, int, str]:
+    """Validate a configured local endpoint and return ``(host, port, path)``.
+
+    Pure and synchronous: a refused endpoint is never dialled. This is the local
+    counterpart of :func:`checked_endpoint`, and it is *strictly loopback* — it is not
+    a way to reach an arbitrary host over http. The host must be exactly one of
+    :data:`_LOOPBACK_HOSTS` (no DNS, so a public name cannot resolve to this machine),
+    the scheme ``http`` or ``https``, the path absolute, and no userinfo, query or
+    fragment. The port is any valid TCP port the operator's runtime chose.
+
+    Remote endpoints do not come through here: they are one of
+    :data:`OFFICIAL_ENDPOINTS` and dial over verified https:443 via
+    :func:`checked_endpoint`. Keeping the two validators apart is what keeps the
+    plaintext exception from widening the https allowlist.
+    """
+    raw = (endpoint or "").strip()
+    if not raw:
+        raise TransportError("no local endpoint is configured")
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise TransportError("the local endpoint is not a valid URL") from exc
+    if parsed.scheme not in ("http", "https"):
+        raise TransportError("the local endpoint must use http or https")
+    if parsed.username or parsed.password:
+        raise TransportError("the local endpoint must not carry credentials in the URL")
+    if parsed.query or parsed.fragment:
+        raise TransportError("the local endpoint must be a plain URL")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise TransportError("the local endpoint has no host")
+    if host not in _LOOPBACK_HOSTS:
+        # The whole point of a separate validator: a non-loopback host is not reachable
+        # here, even though it would be a perfectly valid host elsewhere. There is no
+        # parameter, no allowlist entry and no scheme that makes this function dial it.
+        raise TransportError(
+            "the local endpoint must be a loopback address (127.0.0.1, localhost or ::1)"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise TransportError("the local endpoint has an invalid port") from exc
+    if port is None or not (1 <= int(port) <= 65535):
+        raise TransportError("the local endpoint must name a port between 1 and 65535")
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        raise TransportError("the local endpoint has an invalid path")
+    return host, int(port), path
+
+
+def local_endpoint_is_loopback(endpoint: str) -> bool:
+    """``True`` only when :func:`local_endpoint` accepts ``endpoint``. Never raises."""
+    try:
+        local_endpoint(endpoint)
+    except TransportError:
+        return False
+    return True
+
+
 def _checked_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    """Reject caller headers that could split the request or reframe the body."""
+    """Reject caller headers that could split the request or reframe the body.
+
+    ``content-type`` is accepted only when it is exactly ``application/json`` and is
+    then dropped from the returned mapping: the transport writes its own framing line,
+    so a caller asserting the same value changes nothing, and a caller asserting any
+    other value (a non-JSON body type) is refused rather than honoured.
+    """
     out: dict[str, str] = {}
     for name, value in headers.items():
         lowered = str(name).strip().lower()
-        if not lowered or lowered in _RESERVED_HEADERS:
+        if not lowered:
+            raise TransportError("a header has an empty name")
+        if lowered == "content-type":
+            if str(value).strip().lower() != "application/json":
+                raise TransportError("the content type must be application/json")
+            continue
+        if lowered in _RESERVED_HEADERS:
             raise TransportError(f"header {lowered or name!r} is set by the transport")
         if "\r" in str(value) or "\n" in str(value):
             raise TransportError(f"header {lowered!r} contains a newline")
@@ -270,6 +367,44 @@ async def post_json(
     return await _exchange_json(host, port, request, timeout_s, budget)
 
 
+async def post_json_local(
+    *,
+    endpoint: str,
+    headers: Mapping[str, str],
+    payload: Mapping[str, Any],
+    timeout_s: float,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+) -> dict[str, Any]:
+    """One plaintext-or-TLS POST to a loopback endpoint; returns the JSON object.
+
+    The local-inference counterpart of :func:`post_json`. It shares everything that
+    makes the remote path safe — the header/body/response bounds, the JSON-only
+    answer, the scrubbed error messages — and differs in exactly three reviewed ways:
+
+    * the destination is validated by :func:`local_endpoint`, which accepts **only** a
+      literal loopback host. A remote host is refused before a socket is opened;
+    * the connection is direct: no ``HTTP(S)_PROXY`` is consulted, and a redirect
+      status is refused rather than followed, so a loopback listener cannot steer the
+      dial at a non-loopback host;
+    * ``http`` is permitted (TLS is used when the URL says ``https``), because a local
+      runtime has no certificate to verify and the wire never leaves this machine.
+    """
+    host, port, path = local_endpoint(endpoint)
+    safe_headers = _checked_headers(headers)
+    try:
+        body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise TransportError("the request could not be encoded as JSON") from exc
+    if len(body) > MAX_REQUEST_BYTES:
+        raise TransportError("the request exceeded the size limit")
+    budget = max(1, min(int(max_response_bytes), MAX_RESPONSE_BYTES))
+    request = _request_bytes(host, path, safe_headers, body)
+    use_tls = urlparse(endpoint).scheme == "https"
+    return await _exchange_json(
+        host, port, request, timeout_s, budget, tls=use_tls, local=True
+    )
+
+
 async def get_json(
     *, endpoint: str, headers: Mapping[str, str], query: Mapping[str, str],
     timeout_s: float = 5.0,
@@ -284,7 +419,15 @@ async def get_json(
 
 
 async def _exchange_json(
-    host: str, port: int, request: bytes, timeout_s: float, budget: int, *, read: bool = False,
+    host: str,
+    port: int,
+    request: bytes,
+    timeout_s: float,
+    budget: int,
+    *,
+    read: bool = False,
+    tls: bool = True,
+    local: bool = False,
 ) -> dict[str, Any]:
 
     try:
@@ -292,8 +435,11 @@ async def _exchange_json(
             asyncio.open_connection(
                 host,
                 port,
-                ssl=True,
-                server_hostname=host,
+                # ``ssl=None`` for a plaintext local dial; otherwise asyncio builds the
+                # default verifying context, which checks chain and hostname. There is
+                # no switch that turns verification off.
+                ssl=(True if tls else None),
+                server_hostname=host if tls else None,
                 limit=MAX_HEADER_BYTES,
             ),
             timeout=timeout_s,
@@ -304,13 +450,24 @@ async def _exchange_json(
         # ValueError covers an SSL context refusing the hostname; OSError covers DNS
         # failure, refused connections and certificate verification. The exception
         # text can name a file path or a resolver detail, so it is summarised rather
-        # than forwarded.
-        raise TransportError("the model service could not be reached over TLS") from exc
+        # than forwarded. The clause names the transport honestly: a plaintext local
+        # dial is not "over TLS", and saying so would hide which path was taken.
+        raise TransportError(
+            "the model service could not be reached"
+            + ("" if local else " over TLS")
+        ) from exc
 
     try:
         writer.write(request)
         await asyncio.wait_for(writer.drain(), timeout=timeout_s)
         status, response_headers = await asyncio.wait_for(_read_head(reader), timeout=timeout_s)
+        if local and 300 <= status < 400:
+            # Refuse before reading a body: a loopback listener that tries to redirect
+            # is steering this dial somewhere it was never validated to go, and there is
+            # no reason to buffer what it wanted to send.
+            raise TransportError(
+                "the local model endpoint answered with a redirect, which is not followed"
+            )
         raw = await asyncio.wait_for(
             _read_body(reader, response_headers, budget), timeout=timeout_s
         )
@@ -371,5 +528,8 @@ __all__ = [
     "OFFICIAL_ENDPOINTS",
     "TransportError",
     "checked_endpoint",
+    "local_endpoint",
+    "local_endpoint_is_loopback",
     "post_json",
+    "post_json_local",
 ]

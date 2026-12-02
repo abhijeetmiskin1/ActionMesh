@@ -106,13 +106,14 @@ class TestEndpointOptIn(unittest.TestCase):
             "http://127.0.0.1:1234/v1/chat/completions",
         )
 
-    def test_a_remote_host_must_be_https_on_443(self) -> None:
-        self.assertEqual(
-            openai_compatible_endpoint(REMOTE),
-            "https://gateway.example.com/v1/chat/completions",
-        )
+    def test_a_remote_host_must_be_https_on_443_and_reviewed(self) -> None:
+        # The remote trust model is unchanged and closed: a non-loopback base URL must
+        # be https:443 *and* already be one of transport.OFFICIAL_ENDPOINTS. A generic
+        # gateway is therefore refused at construction rather than dialled — the
+        # operator cannot add an arbitrary remote destination through this field.
         for base in (
-            "http://gateway.example.com/v1",       # plaintext off-local
+            "https://gateway.example.com/v1",       # https:443 but not reviewed
+            "http://gateway.example.com/v1",        # plaintext off-local
             "https://gateway.example.com:8443/v1",  # non-443
         ):
             with self.subTest(base=base), self.assertRaises(LlmError):
