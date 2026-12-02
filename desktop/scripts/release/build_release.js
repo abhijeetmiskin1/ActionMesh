@@ -23,11 +23,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const desktopRoot = path.resolve(__dirname, '..');
+const desktopRoot = path.resolve(__dirname, '..', '..');
 const repoRoot = path.resolve(desktopRoot, '..');
 const runtimeRoot = path.join(desktopRoot, 'runtime');
 const pkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, 'package.json'), 'utf8'));
-const integrity = require('../scripts/bundle_integrity.js');
+const integrity = require(path.join(desktopRoot, 'scripts', 'bundle_integrity.js'));
 
 function run(command, args, cwd) {
   const result = spawnSync(command, args, { cwd, stdio: 'inherit' });
