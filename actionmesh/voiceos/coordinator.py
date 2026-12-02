@@ -316,6 +316,20 @@ class Coordinator:
         if self._awaiting_decision(mission):
             self._settle(mission, Lifecycle.WAITING_APPROVAL, next_at, result)
             return
+        # An equivalent attempt that is already in progress -- reserved, dispatching,
+        # dispatched or awaiting independent verification -- is this mission's open
+        # recovery. Proposing again would put a second attempt (and, if approved, a
+        # second effect) in front of a person for one fault. The time-based start-up
+        # grace below covers the first few seconds; this guard covers the rest of the
+        # window, so a long verification or a service that heals slower than the grace
+        # still cannot produce a redundant proposal. It reads durable attempt state, so
+        # it holds across a restart.
+        if self._attempt_in_progress(mission):
+            mission.reason = (
+                "an equivalent repair is already in progress; not proposing another"
+            )
+            self._settle(mission, Lifecycle.ACTIVE, now + min(self.interval_s, 2.0), result)
+            return
         # A repair that was just dispatched has not had time to take effect. This guard
         # belongs here, not only on the sibling branch above: the moment an approval is
         # consumed, `_awaiting_decision` becomes false and the resource is *still*
@@ -485,6 +499,25 @@ class Coordinator:
             return bool(getter(mission.mission_id))
         except Exception:
             return False
+
+    def _attempt_in_progress(self, mission: Mission) -> bool:
+        """Whether an equivalent repair is durably in progress (not yet settled).
+
+        Reads the attempt journal rather than a time window. A repair that is reserved,
+        dispatching, dispatched or awaiting verification has already been *proposed* and
+        is the mission's one open recovery; the coordinator must not propose another for
+        the same fault until it settles. Reads durable state, so it survives a restart.
+        """
+        getter = getattr(self.store, "attempts_for", None)
+        if not callable(getter):
+            return False
+        in_progress = {"proposed", "waiting_approval", "authorized", "reserved",
+                       "dispatching", "dispatched", "verifying"}
+        try:
+            attempts = getter(mission.mission_id, limit=1)
+        except Exception:
+            return False
+        return bool(attempts) and str(attempts[0].get("state") or "") in in_progress
 
     def _still_starting(self, mission: Mission, now: float) -> bool:
         """Whether a recent repair's start-up grace has not expired yet."""

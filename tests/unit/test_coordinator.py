@@ -287,3 +287,51 @@ class TestRecoveryCooldown(Case):
     def test_cooldown_remaining_is_zero_without_a_cooldown(self) -> None:
         m = self.mission(cooldown_s=0, last_repair_at=1000.0)
         self.assertEqual(m.cooldown_remaining(now=1000.0), 0.0)
+
+class TestAnInProgressAttemptSuppressesARepeatProposal(Case):
+    """A repair already in progress is one open recovery, not permission for a second."""
+
+    def _violating(self, **kwargs):
+        m = self.mission(recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=3,
+                         repairs=1, **kwargs)
+        self.due(m)
+        return m
+
+    def _attempt(self, state: str) -> None:
+        self.store.save_attempt({
+            "attempt_id": "a1", "mission_id": "m1", "state": state,
+            "created_at": 900.0, "updated_at": 900.0,
+        })
+
+    def test_a_verifying_attempt_blocks_a_second_proposal(self) -> None:
+        # Long past any start-up grace, but the attempt is still verifying: the
+        # coordinator must not propose a second repair for the same fault.
+        self._violating()
+        self._attempt("verifying")
+        self.now = 5000.0
+        self.coordinator(Verdict.VIOLATED).cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertEqual(loaded[0].repairs, 1, "a repair in progress must not spend budget")
+        self.assertIn("in progress", loaded[0].reason)
+
+    def test_a_settled_attempt_does_not_block_a_genuinely_new_repair(self) -> None:
+        # Once the prior attempt is settled (recovered/failed), a new violation is a new
+        # fault and must be allowed to proceed.
+        self._violating()
+        self._attempt("recovered")
+        self.now = 5000.0
+        self.coordinator(Verdict.VIOLATED).cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertNotIn("in progress", loaded[0].reason,
+                         "a settled attempt must not block a legitimate new repair")
+
+    def test_dispatch_state_blocks_regardless_of_elapsed_time(self) -> None:
+        self._violating()
+        self._attempt("dispatched")
+        self.now = 5000.0
+        self.coordinator(Verdict.VIOLATED).cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertIn("in progress", loaded[0].reason)
