@@ -70,8 +70,18 @@ function main() {
     `${JSON.stringify(manifest, null, 2)}\n`);
 
   // 5. Package.
+  //    Point electron-builder at the electron cache this machine already has. Without
+  //    this it re-downloads the electron dist to a different default path on every run
+  //    and a transient network drop aborts packaging with "read ECONNRESET" -- the
+  //    failure this project hit. Honouring the existing cache makes the build offline.
+  const electronCache = path.join(process.env.HOME || '', 'Library', 'Caches', 'electron');
+  const buildEnv = { ...process.env, ELECTRON_CACHE: electronCache };
   const electronBuilder = require.resolve('electron-builder/cli.js');
-  run(process.execPath, [electronBuilder, '--mac', 'dmg', '--arm64'], desktopRoot);
+  const pack = spawnSync(process.execPath,
+    [electronBuilder, '--mac', 'dmg', '--arm64', '--publish', 'never'],
+    { cwd: desktopRoot, stdio: 'inherit', env: buildEnv });
+  if (pack.error) throw pack.error;
+  if (pack.status !== 0) throw new Error(`electron-builder exited with ${pack.status}`);
 
   // 6. Verify packaged == source, and that every staged .py parses with the runtime.
   const appPath = path.join(desktopRoot, 'release', 'mac-arm64', `${pkg.productName}.app`);
