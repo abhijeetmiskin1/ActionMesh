@@ -79,6 +79,25 @@ claim is checked against its diff before it is reported as done.
 | Autonomy storm-prevention | all pass | `autonomy_storm_live.py` |
 | Autonomy full lifecycle (AUT-01..09) | 67/67 | `autonomy_lifecycle_live.py` |
 | Bounded stability soak (4 min, 3 live missions) | 7/7 | `stability_soak_live.py` |
+| Redundant-proposal lifecycle (slow start, one dispatch) | 16/16 | `redundant_proposal_live.py` |
+
+## Redundant recovery proposal — fixed and proven live (V7.6)
+
+The packaged acceptance showed `repairs=2` after approving one repair: a second
+`device.server.start` parked while the first was still being verified. **Root cause:** the
+coordinator suppressed a repeat proposal only for a *pending approval* and within a
+time-based start-up grace. An attempt that is durably `dispatched`/`verifying` beyond that
+grace (a slow service, or restart reconciliation) was not a suppression condition, so the
+next cycle proposed an equivalent repair for the same fault. **Fix:** `_on_violation` now
+also consults the durable attempt journal — a repair that is
+`reserved/dispatching/dispatched/verifying` is the mission's one open recovery, and no
+equivalent proposal is made until it settles. A settled attempt does not block a genuinely
+new repair. **Proven live** (`redundant_proposal_live.py`, **16/16**): a slow-starting
+service (6s) with a real approval produces exactly **one** dispatch, `repairs == 1`, the
+mission reaches `met`, **no** second proposal appears while verifying, and a genuine new
+failure after recovery is still allowed to park (then rejected, no external effect).
+Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
+blocks regardless of elapsed time, settled does not block).
 
 ## Canonical regression accounting (2026-12-03)
 
