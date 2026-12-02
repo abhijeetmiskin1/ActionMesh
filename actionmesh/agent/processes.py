@@ -227,30 +227,6 @@ def _close(process: asyncio.subprocess.Process) -> None:
         cast("Any", process).close()
 
 
-def _try_reap_status(pid: int | None) -> int | None:
-    """The child's exit code from the kernel, or None if it cannot be read here.
-
-    Used only when a live transport's ``returncode`` never arrived (its creating loop
-    is gone). ``waitpid`` with ``WNOHANG`` succeeds exactly once for a child of this
-    process and returns ``(pid, status)``; we return ``os.waitstatus_to_exitcode`` of
-    that status. Any failure — not our child, already reaped, negative/garbage pid —
-    yields None rather than a guessed zero, so the record reads "exited, code unknown"
-    instead of silently claiming a clean exit it cannot prove.
-    """
-    if pid is None or pid <= 0:
-        return None
-    try:
-        reaped, status = os.waitpid(pid, os.WNOHANG)
-    except (ChildProcessError, OSError):
-        return None
-    if reaped != pid:
-        return None
-    try:
-        return os.waitstatus_to_exitcode(status)
-    except (ValueError, OSError):
-        return None
-
-
 def _revalidate(record: ProcessRecord) -> str:
     """The kernel's answer about ``record`` immediately before it would be signalled.
 
@@ -772,25 +748,24 @@ class ProcessRegistry:
                 # we captured a stable identity; missing evidence must not turn a live
                 # child into an invented exit.
                 if observe_process(record.pid, record.identity) == ProcessObservation.GONE:
-                    # The child is gone, but its code may not have reached this handle
-                    # yet: the loop's watcher sets returncode a beat after the kernel
-                    # reports the pid gone, and that loop may also be dead entirely.
-                    # First try to reap the real status from the kernel.
-                    code = _try_reap_status(record.pid)
-                    if code is None:
-                        # No code from the kernel (the live loop owns the reap). Give the
-                        # watcher a few passes to deliver it instead of reporting a clean
-                        # exit as "code unknown". Bounded so a handle on a dead loop still
-                        # finalises rather than leaking.
-                        waits = self._pending_code.get(process_id, 0)
-                        if waits < _CODE_WAIT_PASSES:
-                            self._pending_code[process_id] = waits + 1
-                            continue
-                    record.exit_code = code
-                    record.state = (
-                        TERMINATED if code is not None and code != 0
-                        else EXITED
-                    )
+                    # The child is gone, but its exit code may not have reached this
+                    # handle yet: the loop's child watcher sets ``returncode`` a beat
+                    # after the kernel reports the pid gone. The watcher is the SOLE
+                    # reaper of a child this process launched on a live loop -- calling
+                    # ``os.waitpid`` here would compete with it and, if the manual reap
+                    # won, leave the watcher unable to deliver (or the transport half
+                    # torn down). So we do not reap; we give the watcher a bounded few
+                    # passes to land the real code, and only then finalise as EXITED with
+                    # the code unknown. "Exited, code unknown" is honest; a guessed zero
+                    # is not, and a stolen reap is worse than no reap.
+                    waits = self._pending_code.get(process_id, 0)
+                    if waits < _CODE_WAIT_PASSES:
+                        self._pending_code[process_id] = waits + 1
+                        continue
+                    # Still no code after the grace: the handle's loop is very likely
+                    # gone and nothing this process can read will recover the status.
+                    record.exit_code = None
+                    record.state = EXITED
                     record.ended_at = datetime.now(UTC)
                     self._pending_code.pop(process_id, None)
                     self._live.pop(process_id, None)

@@ -17,7 +17,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from datetime import UTC, datetime
 from unittest import mock
@@ -34,7 +33,6 @@ from actionmesh.agent.processes import (
     ProcessObservation,
     ProcessRecord,
     ProcessRegistry,
-    _try_reap_status,
     is_listening,
     loopback_http_observation,
     observe_process,
@@ -271,38 +269,6 @@ class TestOwnership(_Spawn):
         self.assertEqual(record.state, EXITED)
         self.assertEqual(record.exit_code, 0)
 
-    def test_try_reap_status_reads_a_real_exit_code_or_none(self) -> None:
-        # The GONE-but-no-code path (a transport from a dead loop) used to finalise a
-        # clean child as EXITED with exit_code None. The recoverer must read the true
-        # status when the kernel still has it, and never invent one it cannot read.
-        child = subprocess.Popen(["git", "--version"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        child.wait()
-        code = _try_reap_status(child.pid)
-        # After wait() the status is already consumed, so this is the unrecoverable
-        # branch: it must return None, not a guessed zero.
-        self.assertIsNone(code, f"a consumed status must not be guessed, got {code!r}")
-        # A clearly-not-a-child / invalid pid yields None rather than raising.
-        self.assertIsNone(_try_reap_status(None))
-        self.assertIsNone(_try_reap_status(0))
-        self.assertIsNone(_try_reap_status(-1))
-
-    def test_a_reapable_child_status_is_recovered_from_the_kernel(self) -> None:
-        # A child this process has NOT yet waited on: _try_reap_status must return
-        # its real code (0 for a clean exit) and consume the zombie.
-        child = subprocess.Popen(["git", "--version"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Give the kernel a moment to make the zombie; poll without reaping via wait().
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            try:
-                os.kill(child.pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.02)
-        code = _try_reap_status(child.pid)
-        self.assertEqual(code, 0, f"a clean child's code should be recovered, got {code!r}")
-
     def test_a_child_that_failed_is_reaped_as_terminated_not_exited(self) -> None:
         record = self.start("git", "not-a-command")
         for _ in range(50):
@@ -312,6 +278,40 @@ class TestOwnership(_Spawn):
             self.await_(asyncio.sleep(0.02))
         self.assertEqual(record.state, TERMINATED)
         self.assertNotEqual(record.exit_code, 0)
+
+    def test_a_gone_child_with_no_code_finalises_exited_unknown_never_guessed(self) -> None:
+        # The watcher owns reaping a live child. If its code genuinely never arrives
+        # (the handle's loop is gone), the record must finalise as EXITED with the code
+        # UNKNOWN -- not stuck RUNNING, and never a guessed 0. This pins the corrected
+        # lifecycle against the competing-reaper bug: we do NOT call os.waitpid here.
+        from actionmesh.agent import processes as proc_mod
+
+        record = self.start("python3", self.sleeper())
+        self.await_(asyncio.sleep(0.05))
+        self.assertEqual(record.state, RUNNING)
+        # Simulate "the loop's watcher can never deliver": pin returncode to None on the
+        # live handle and force the kernel to report the pid gone.
+        handle = self.registry._live[record.process_id]
+        with (
+            mock.patch.object(type(handle), "returncode", None, create=True),
+            mock.patch.object(proc_mod, "observe_process", return_value=ProcessObservation.GONE),
+        ):
+            for _ in range(proc_mod._CODE_WAIT_PASSES + 2):
+                self.registry.reap()
+        self.assertEqual(record.state, EXITED)
+        self.assertIsNone(record.exit_code, "an unrecoverable code must not be guessed")
+
+    def test_a_clean_child_code_reaches_the_record_via_the_watcher(self) -> None:
+        # The normal path: the loop's watcher delivers returncode and the record learns
+        # the real 0 -- reap() must not steal the reap from under the watcher.
+        record = self.start("git", "--version")
+        for _ in range(50):
+            self.registry.reap()
+            if record.state != RUNNING and record.exit_code is not None:
+                break
+            self.await_(asyncio.sleep(0.02))
+        self.assertEqual(record.state, EXITED)
+        self.assertEqual(record.exit_code, 0)
 
     def test_finished_children_are_hidden_from_the_default_listing(self) -> None:
         record = self.start("git", "--version")
