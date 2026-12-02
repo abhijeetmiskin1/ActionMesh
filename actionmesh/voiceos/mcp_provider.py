@@ -217,6 +217,10 @@ class McpProvider(ActionProvider):
     name: str = PROVIDER
     #: Not a simulator. The tool call really happened.
     simulated: bool = False
+    #: Set when the operator disables the server. The provider stays on the engine so it
+    #: still claims its bindings (the mock fallback must never simulate a real tool), but
+    #: refuses to execute — an honest failure, not a fabricated success.
+    disabled: bool = False
 
     def supports(self, action: Action) -> bool:
         return action.type in self.bindings
@@ -226,6 +230,10 @@ class McpProvider(ActionProvider):
         if binding is None:
             raise ProviderError(
                 f"this MCP provider does not serve {action.type!r}", FailureKind.PERMANENT
+            )
+        if self.disabled:
+            raise ProviderError(
+                f"MCP server {self.server_id!r} is disabled", FailureKind.AUTHORIZATION
             )
         if not self.client.connected:
             raise ProviderError(

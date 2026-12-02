@@ -118,6 +118,8 @@ from actionmesh.voiceos.llm import (
     build_provider,
     llm_config_from_env,
 )
+from actionmesh.voiceos.mcp_manager import McpConfigError, McpManager
+from actionmesh.voiceos.mcp_store import McpServerStore, McpStoreError
 from actionmesh.voiceos.mission_budget import MissionBudget, MissionLimits
 from actionmesh.voiceos.mission_store import MissionStore
 from actionmesh.voiceos.models import Conversation
@@ -1111,10 +1113,18 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     coordinator = getattr(app.state, "mission_coordinator", None)
     if coordinator is not None:
         coordinator_task = asyncio.create_task(_mission_scheduler(app, stop))
+    # Reopen every MCP server the operator left enabled. A server that will not start is
+    # a degraded capability the health route reports, never a failed boot.
+    mcp_manager = getattr(app.state, "mcp_manager", None)
+    if mcp_manager is not None:
+        await mcp_manager.connect_enabled()
     try:
         yield
     finally:
         stop.set()
+        if mcp_manager is not None:
+            # Stop the server children before the stores they were described by close.
+            await mcp_manager.close()
         # The coordinator first: it is the thing that dispatches, so nothing new may
         # start before the stores it writes to are closed.
         if coordinator_task is not None:
@@ -1160,6 +1170,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         skill_store = getattr(app.state, "skill_store", None)
         if skill_store is not None:
             skill_store.close()
+        mcp_store = getattr(app.state, "mcp_store", None)
+        if mcp_store is not None:
+            mcp_store.close()
         execution_store = getattr(app.state, "execution_store", None)
         if execution_store is not None:
             execution_store.close()
@@ -1828,6 +1841,49 @@ def create_app(
         app.state.skill_store_error = f"{type(exc).__name__}: {exc}"
     else:
         app.state.skill_store_error = ""
+    #: MCP — locally registered stdio servers and the operator's tool approvals. Its own
+    #: small store beside the others; the manager is built later, once the laptop's
+    #: command policy is known, so a server can be validated against that boundary. The
+    #: store holds *configuration*, never authority: a discovered tool still has to be
+    #: approved, and every invocation goes through the one execution pipeline.
+    mcp_db = (
+        Path(str(app_config.execution_db_path)).with_name("mcp.db")
+        if app_config.execution_db_path
+        else ":memory:"
+    )
+    try:
+        app.state.mcp_store = McpServerStore(mcp_db)
+    except Exception as exc:
+        app.state.mcp_store = None
+        app.state.mcp_store_error = f"{type(exc).__name__}: {exc}"
+    else:
+        app.state.mcp_store_error = ""
+    # MCP manager: built only when this deployment can actually launch a child. The
+    # command policy is the laptop's own capability boundary — the *same* one a terminal
+    # action is measured against, so an MCP server command is allowlisted, argv-only and
+    # contained exactly as a terminal command is. Without a laptop agent there is no such
+    # boundary, so registration answers ``503`` rather than falling back to a looser one.
+    # The manager never executes a tool itself: an approved tool becomes a definition the
+    # existing registry/policy/executor dispatch, to a provider that calls the client.
+    _mcp_policy_provider = next(
+        (
+            provider
+            for provider in engine.providers
+            if isinstance(provider, LaptopProvider) and provider.command_policy is not None
+        ),
+        None,
+    )
+    _mcp_command_policy = (
+        _mcp_policy_provider.command_policy if _mcp_policy_provider is not None else None
+    )
+    if getattr(app.state, "mcp_store", None) is not None and _mcp_command_policy is not None:
+        app.state.mcp_manager = McpManager(
+            app.state.mcp_store,
+            command_policy=_mcp_command_policy,
+            engine=engine,
+        )
+    else:
+        app.state.mcp_manager = None
     app.state.mission_coordinator = None
     app.state.mission_coordinator_error = ""
     app.state.mission_interval_s = float(
@@ -3823,6 +3879,189 @@ def create_app(
         out["skill_id"] = skill.skill_id
         out["skill_version"] = skill.version
         return out
+
+    # -- MCP: locally-registered stdio servers (G09 product wiring) ----------
+    # These routes configure *which* stdio MCP server this laptop launches and *which*
+    # of its discovered tools an operator has approved. They never run a tool: an
+    # approved tool becomes an ordinary ``ActionDefinition`` and is dispatched through
+    # ``/execute`` (registry -> PolicyEngine -> consents -> approval -> executor ->
+    # McpProvider). A discovered tool with no approval is never registered, so it stays
+    # an unknown action the registry rejects. The server never supplies the risk or the
+    # permissions — the operator does, from the concrete catalog.
+
+    def _mcp_manager() -> McpManager:
+        manager = getattr(app.state, "mcp_manager", None)
+        if manager is None:
+            reason = getattr(app.state, "mcp_store_error", "") or (
+                "no laptop agent is configured, so there is no command boundary to launch "
+                "an MCP server against"
+            )
+            raise HTTPException(status_code=503, detail=f"MCP is unavailable: {reason}")
+        return manager
+
+    @app.post("/voiceos/mcp/servers")
+    async def mcp_register_server(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Register (and validate) a stdio MCP server launch command. Local only.
+
+        The command is checked against this laptop's command boundary exactly as a
+        terminal action is: an allowlisted executable, an argv list (never a shell
+        string), inside a permitted directory. A refused command is reported, nothing is
+        stored, and the server is created *disabled* — enabling is a separate press.
+        """
+        _continuum_local(request)
+        manager = _mcp_manager()
+        command = payload.get("command")
+        arguments = payload.get("arguments", [])
+        working_directory = payload.get("working_directory", "")
+        if not isinstance(command, str) or not command.strip():
+            raise HTTPException(status_code=400, detail="command is required")
+        if not isinstance(arguments, list) or not all(isinstance(a, str) for a in arguments):
+            raise HTTPException(status_code=400, detail="arguments must be a list of strings")
+        if not isinstance(working_directory, str):
+            raise HTTPException(status_code=400, detail="working_directory must be a string")
+        try:
+            config = manager.register_server(
+                command=command,
+                arguments=arguments,
+                working_directory=working_directory,
+                server_id=str(payload.get("server_id", "")),
+                now=time.time(),
+            )
+        except McpConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        app.state.audit.append(
+            kind="mcp",
+            actor=_actor_for(request),
+            subject=config.server_id,
+            decision="registered",
+            result="disabled",
+            payload={"command": config.command, "arguments": list(config.arguments)},
+        )
+        return {"server": config.as_dict()}
+
+    @app.get("/voiceos/mcp/servers")
+    def mcp_list_servers(request: Request) -> dict[str, Any]:
+        """Every registered server with its live health. Local operator only."""
+        _continuum_local(request)
+        manager = _mcp_manager()
+        servers = []
+        for config in manager.list_servers():
+            try:
+                servers.append(manager.health(config.server_id))
+            except McpStoreError:
+                servers.append(config.as_dict())
+        return {"servers": servers}
+
+    @app.get("/voiceos/mcp/servers/{server_id}/tools")
+    async def mcp_discover_tools(request: Request, server_id: str) -> dict[str, Any]:
+        """Discover a server's tools. Descriptions only — discovery authorizes nothing."""
+        _continuum_local(request)
+        manager = _mcp_manager()
+        try:
+            tools = await manager.discover(server_id)
+        except McpStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=f"MCP server could not be reached: {exc}"
+            ) from exc
+        return {"server_id": server_id, "tools": manager.tools_view(server_id, tools)}
+
+    @app.post("/voiceos/mcp/servers/{server_id}/enable")
+    async def mcp_enable_server(request: Request, server_id: str) -> dict[str, Any]:
+        """Launch and register an enabled server. Local only."""
+        _continuum_local(request)
+        manager = _mcp_manager()
+        try:
+            config = await manager.enable(server_id, now=time.time())
+        except McpStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=f"MCP server could not be started: {exc}"
+            ) from exc
+        app.state.audit.append(
+            kind="mcp",
+            actor=_actor_for(request),
+            subject=server_id,
+            decision="enabled",
+            result="connected",
+            payload={},
+        )
+        return {"server": manager.health(config.server_id)}
+
+    @app.post("/voiceos/mcp/servers/{server_id}/disable")
+    async def mcp_disable_server(request: Request, server_id: str) -> dict[str, Any]:
+        """Stop a server and drop its provider. Later calls to it are refused. Local only."""
+        _continuum_local(request)
+        manager = _mcp_manager()
+        config = await manager.disable(server_id, now=time.time())
+        if config is None:
+            raise HTTPException(status_code=404, detail="mcp server not found")
+        app.state.audit.append(
+            kind="mcp",
+            actor=_actor_for(request),
+            subject=server_id,
+            decision="disabled",
+            result="stopped",
+            payload={},
+        )
+        return {"server": config.as_dict()}
+
+    @app.post("/voiceos/mcp/servers/{server_id}/tools/{tool_name}/approve")
+    async def mcp_approve_tool(
+        request: Request, server_id: str, tool_name: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Register one discovered tool as an action, with the operator's own contract.
+
+        ``action_name``, ``risk`` and ``permissions`` come from the *operator*, never the
+        server. The permissions must be concrete catalog scopes, so a tool cannot require
+        a consent the product does not already understand, and the risk is authoritative
+        in ``max(action, definition)`` so an operator cannot make a CRITICAL action run
+        without approval. Approval authorizes nothing: it only makes the tool a
+        dispatchable action the existing pipeline still has to allow.
+        """
+        _continuum_local(request)
+        manager = _mcp_manager()
+        action_name = payload.get("action_name")
+        risk_raw = payload.get("risk", "medium")
+        permissions = payload.get("permissions")
+        description = payload.get("description", "")
+        if not isinstance(action_name, str) or not action_name.strip():
+            raise HTTPException(status_code=400, detail="action_name is required")
+        if not isinstance(permissions, list) or not permissions:
+            raise HTTPException(
+                status_code=400, detail="permissions must be a non-empty list"
+            )
+        if not isinstance(description, str):
+            raise HTTPException(status_code=400, detail="description must be a string")
+        try:
+            risk = _enum(RiskLevel, risk_raw, "risk")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            result = await manager.approve_tool(
+                server_id,
+                tool_name,
+                action_name=action_name,
+                risk=risk,
+                permissions=permissions,
+                description=description,
+                now=time.time(),
+            )
+        except McpStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except McpConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        app.state.audit.append(
+            kind="mcp",
+            actor=_actor_for(request),
+            subject=f"{server_id}:{tool_name}",
+            decision="approved",
+            result=result["action_name"],
+            payload={"risk": result["risk"], "permissions": result["permissions"]},
+        )
+        return {"approval": result}
 
     @app.get("/voiceos/runtime")
     def voiceos_runtime(request: Request) -> dict[str, Any]:

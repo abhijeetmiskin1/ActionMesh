@@ -305,6 +305,44 @@ async def _start(
         raise ProcessError(f"cannot start {argv[0]!r}: {exc}") from exc
 
 
+async def spawn_stdio(decision: CommandDecision) -> asyncio.subprocess.Process:
+    """Launch a child that speaks a framed protocol over its stdin/stdout pipes.
+
+    This is the *second* call site in this file for the package's one spawn primitive,
+    and it exists for the same reviewability reason as ``_start``: a protocol client
+    (the MCP stdio transport) needs bidirectional pipes, and the security guard permits
+    ``create_subprocess_exec`` only here. It is deliberately *not* a general "run this
+    and give me its pipes": the caller hands it a :class:`CommandDecision` that already
+    passed :class:`~actionmesh.agent.commands.CommandPolicy` — argv is a list, the
+    executable was resolved and allowlisted, the working directory was contained — so
+    nothing here can be steered beyond what the policy authorized.
+
+    Output that is not consumed by the protocol reader is not buffered by this
+    function; ``stderr`` is discarded so a chatty server cannot fill memory, and the
+    client bounds every framed line it reads. The child is its own session so the
+    launcher can stop the whole tree, exactly as ``_start`` does.
+    """
+    if decision.refused:
+        raise ProcessError(
+            "refusing to launch a decision the policy did not allow: "
+            + "; ".join(decision.reasons)
+        )
+    argv = [decision.resolved_path, *decision.arguments]
+    try:
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=decision.working_directory or None,
+            env=dict(decision.environment),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+            limit=MAX_OUTPUT_BYTES,
+        )
+    except (OSError, ValueError) as exc:
+        raise ProcessError(f"cannot spawn {argv[0]!r}: {exc}") from exc
+
+
 async def _drain(
     process: asyncio.subprocess.Process,
     cap: int,
@@ -491,4 +529,5 @@ __all__ = [
     "CommandOutcome",
     "CommandRunner",
     "read_process_facts",
+    "spawn_stdio",
 ]
