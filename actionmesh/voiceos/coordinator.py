@@ -328,6 +328,26 @@ class Coordinator:
             )
             self._settle(mission, Lifecycle.ACTIVE, now + min(self.interval_s, 2.0), result)
             return
+        # A per-mission recovery cooldown delays a *dispatch*, not a proposal. After a
+        # repair is dispatched, the resource may fail again before the operator's
+        # cooldown has elapsed — a restart that flaps, or an upstream that dies twice.
+        # Dispatching again inside the window is exactly the recovery storm cooldown
+        # exists to stop. This only ever *delays*: the budget, policy and approval gates
+        # above and below still decide whether a repair may happen at all, so a cooldown
+        # can never authorize anything. Measured from the durable last_repair_at, it
+        # survives a restart, and it is distinct from budget (time, not count) and from
+        # pending approval (that guard returns before reaching here).
+        remaining = mission.cooldown_remaining(now=now)
+        if remaining > 0:
+            mission.reason = (
+                f"a repair was dispatched recently; the recovery cooldown has "
+                f"{remaining:.0f}s left before another may be proposed"
+            )
+            # Look again when the cooldown ends (or at the normal cadence, whichever is
+            # sooner), so the mission resumes promptly rather than waiting a full cycle.
+            self._settle(mission, Lifecycle.ACTIVE,
+                         now + min(remaining, self.interval_s), result)
+            return
         # A repairable deployment proposes an eligible action through the recovery
         # runner, which asks policy, re-observes, reserves and dispatches through the
         # existing executor. Without a runner (a deployment with no repair adapters)

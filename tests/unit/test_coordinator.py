@@ -225,3 +225,65 @@ class TestPolicyIsWhatBlocksRepair(Case):
                 assert loaded is not None
                 waiting = loaded[0].state is Lifecycle.WAITING_APPROVAL
                 self.assertEqual(waiting, expected_wait, policy.value)
+
+
+class TestRecoveryCooldown(Case):
+    """A per-mission cooldown delays a repeat repair; it never authorizes one."""
+
+    def _violating(self, **kwargs):
+        # A mission that has already repaired once, with a cooldown, now violated again
+        # and past all earlier guards (not awaiting a decision, nothing still starting).
+        mission = self.mission(recovery=RecoveryPolicy.APPROVAL_REQUIRED, max_repairs=3,
+                               repairs=1, **kwargs)
+        self.due(mission)
+        return mission
+
+    def test_inside_the_cooldown_no_repair_is_attempted(self) -> None:
+        # last repair at t=1000, cooldown 60s, now t=1030 -> 30s remaining.
+        self._violating(cooldown_s=60, last_repair_at=1000.0)
+        self.now = 1030.0
+        self.coordinator(Verdict.VIOLATED).cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        # No new repair was spent, and the reason names the cooldown (not budget, not
+        # pending approval) -- the three are distinguishable.
+        self.assertEqual(loaded[0].repairs, 1)
+        self.assertIn("cooldown", loaded[0].reason)
+        self.assertNotIn("budget", loaded[0].reason)
+
+    def test_after_the_cooldown_expires_the_mission_may_proceed(self) -> None:
+        # Same cooldown, now past it: the cooldown must NOT be the thing that blocks it.
+        self._violating(cooldown_s=60, last_repair_at=1000.0)
+        self.now = 1061.0
+        self.coordinator(Verdict.VIOLATED).cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        # Past cooldown + approval_required => it parks for a person, NOT stuck on
+        # cooldown. (Without a runner, approval_required waits for approval.)
+        self.assertNotIn("cooldown", loaded[0].reason)
+
+    def test_a_cooldown_does_not_consume_a_repair_reservation(self) -> None:
+        self._violating(cooldown_s=60, last_repair_at=1000.0)
+        self.now = 1005.0
+        self.coordinator(Verdict.VIOLATED).cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertEqual(loaded[0].repairs, 1, "waiting on cooldown must not spend budget")
+
+    def test_cooldown_survives_a_restart_via_the_stored_timestamp(self) -> None:
+        m = self._violating(cooldown_s=60, last_repair_at=1000.0)
+        self.due(m)  # persisted with last_repair_at
+        # A fresh store on the same file (a restart) reads the durable instant.
+        reopened = MissionStore(str(Path(self.dir, "m.db")))
+        try:
+            loaded = reopened.get_mission("m1")
+            assert loaded is not None
+            self.assertEqual(loaded[0].last_repair_at, 1000.0)
+            # At now=1030 it still has 30s left, computed from the stored timestamp.
+            self.assertAlmostEqual(loaded[0].cooldown_remaining(now=1030.0), 30.0)
+        finally:
+            reopened.close()
+
+    def test_cooldown_remaining_is_zero_without_a_cooldown(self) -> None:
+        m = self.mission(cooldown_s=0, last_repair_at=1000.0)
+        self.assertEqual(m.cooldown_remaining(now=1000.0), 0.0)

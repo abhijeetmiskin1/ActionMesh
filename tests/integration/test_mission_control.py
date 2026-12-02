@@ -183,6 +183,29 @@ class TestMissionTemplatesThroughTheApi(unittest.TestCase):
         self.assertEqual(created["resources"], ["data/report.txt"])
         self.assertEqual(created["success_conditions"], [{"kind": "file_exists"}])
 
+    def test_a_cooldown_is_stored_and_returned(self) -> None:
+        # cooldown_s is a durable contract field: a template-created mission carries it
+        # into the stored record and the response, so the coordinator can enforce it.
+        response = self.laptop.post("/voiceos/missions", json={
+            "template": "watch_file_present", "parameters": {"path": "data/report.txt"},
+            "cooldown_s": 45,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        created = response.json()
+        self.assertEqual(created.get("cooldown_s"), 45)
+        loaded = self.app.state.mission_store.get_mission(created["mission_id"])
+        assert loaded is not None
+        self.assertEqual(loaded[0].cooldown_s, 45.0)
+
+    def test_an_invalid_cooldown_is_a_422(self) -> None:
+        for bad in (-1, 90000, "soon", True):
+            with self.subTest(bad=bad):
+                response = self.laptop.post("/voiceos/missions", json={
+                    "template": "watch_file_present",
+                    "parameters": {"path": "data/report.txt"}, "cooldown_s": bad,
+                })
+                self.assertEqual(response.status_code, 422, f"{bad}: {response.text}")
+
     def test_a_template_request_can_lower_but_not_raise_recovery(self) -> None:
         lowered = self.laptop.post("/voiceos/missions", json={
             "template": "keep_service_healthy", "parameters": {"service": "api"},

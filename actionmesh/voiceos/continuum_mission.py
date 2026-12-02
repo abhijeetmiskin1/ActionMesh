@@ -237,6 +237,15 @@ class Mission:
     #: part of the mission so a restart cannot reset it.
     max_repairs: int = 2
     repairs: int = 0
+    #: Per-mission recovery cooldown, in seconds. A repair may not be *dispatched*
+    #: again until this long after the previous dispatch. Zero (the default) means no
+    #: cooldown. It is a contract field like max_repairs, stored in the mission so a
+    #: restart cannot forget it, and it never authorizes anything on its own — it can
+    #: only delay, never permit, a repair the policy and budget must still allow.
+    cooldown_s: float = 0.0
+    #: When the last repair was *dispatched* (``begin_repair``). The cooldown is measured
+    #: from here, a durable wall-clock instant, not an in-memory timer.
+    last_repair_at: float | None = None
     #: Whether the goal must be independently verified before a repair counts. Kept
     #: explicit because "the command worked" is the failure this whole system prevents.
     requires_verification: bool = True
@@ -252,6 +261,18 @@ class Mission:
     @property
     def repairs_remaining(self) -> int:
         return max(0, self.max_repairs - self.repairs)
+
+    def cooldown_remaining(self, *, now: float | None = None) -> float:
+        """Seconds left before a repair may dispatch again, or 0 when it may.
+
+        Measured from the durable ``last_repair_at`` wall-clock instant against the
+        caller's clock, so a restart or a long gap is respected without any in-memory
+        timer. A mission that has never repaired, or has no cooldown, is always ready.
+        """
+        if self.cooldown_s <= 0 or self.last_repair_at is None:
+            return 0.0
+        moment = now if now is not None else time.time()
+        return max(0.0, (self.last_repair_at + self.cooldown_s) - moment)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -269,6 +290,8 @@ class Mission:
             "max_repairs": self.max_repairs,
             "repairs": self.repairs,
             "repairs_remaining": self.repairs_remaining,
+            "cooldown_s": self.cooldown_s,
+            "last_repair_at": self.last_repair_at,
             "requires_verification": self.requires_verification,
             "expires_at": self.expires_at,
             "reason": self.reason,
@@ -302,6 +325,11 @@ class Mission:
             verdict_at=raw.get("verdict_at") if isinstance(raw.get("verdict_at"), (int, float)) else None,
             max_repairs=int(raw.get("max_repairs") or 0),
             repairs=int(raw.get("repairs") or 0),
+            cooldown_s=float(raw.get("cooldown_s") or 0.0),
+            last_repair_at=(
+                raw.get("last_repair_at")
+                if isinstance(raw.get("last_repair_at"), (int, float)) else None
+            ),
             requires_verification=raw.get("requires_verification") is not False,
             expires_at=raw.get("expires_at") if isinstance(raw.get("expires_at"), (int, float)) else None,
             reason=str(raw.get("reason") or ""),
@@ -412,6 +440,9 @@ def begin_repair(mission: Mission, *, now: float | None = None) -> Mission:
             f"recovery policy {mission.recovery.value!r} does not permit repair"
         )
     mission.repairs += 1
+    # The cooldown starts when the repair is *dispatched*, the same moment the budget is
+    # spent. Both are durable so a restart cannot forget either.
+    mission.last_repair_at = moment
     mission.updated_at = moment
     return mission
 

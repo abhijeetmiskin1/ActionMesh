@@ -852,6 +852,15 @@ def _mission_fields(
             status_code=422,
             detail="a repairing mission needs at least one repair attempt",
         )
+    # An optional per-mission recovery cooldown (seconds). A durable, configurable
+    # contract field: it can only delay a repeat repair, never authorize one, and is
+    # distinct from the repair budget (time vs count). Capped so a typo cannot park a
+    # mission for days.
+    raw_cooldown = payload.get("cooldown_s", 0)
+    if isinstance(raw_cooldown, bool) or not isinstance(raw_cooldown, (int, float)) or raw_cooldown < 0:
+        raise HTTPException(status_code=422, detail="cooldown_s must be 0 or more seconds")
+    if raw_cooldown > 86_400:
+        raise HTTPException(status_code=422, detail="cooldown_s must not exceed 86400 seconds")
     expires_at = payload.get("expires_at")
     if expires_at is not None and not isinstance(expires_at, (int, float)):
         raise HTTPException(status_code=422, detail="expires_at must be a timestamp")
@@ -882,6 +891,7 @@ def _mission_fields(
         "success_conditions": tuple(dict(item) for item in conditions),
         "recovery": recovery,
         "max_repairs": int(raw_bound),
+        "cooldown_s": float(raw_cooldown),
         "expires_at": float(expires_at) if expires_at is not None else None,
     }
 
@@ -3337,6 +3347,7 @@ def create_app(
                 "actor_id": payload.get("actor_id"),
                 "project_id": payload.get("project_id"),
                 "device_id": payload.get("device_id"),
+                "cooldown_s": payload.get("cooldown_s", 0),
                 "expires_at": payload.get("expires_at"),
             }
         built = _mission_fields(fields, device_id=_voiceos_local_device_id,
