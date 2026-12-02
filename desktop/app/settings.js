@@ -34,6 +34,11 @@ const DEFAULTS = {
   externalBaseUrl: '',
   agentEnabled: true,
   workspaceRoot: '',
+  // The operator's standing policy FILE (absolute). This names a file the operator
+  // owns; the app never writes rules here and no model/MCP/skill/body can add one.
+  // Empty means fail-closed: every action is denied. Setting it only points the
+  // backend at the file — the policy engine still decides each action.
+  policyFile: '',
   allowShell: false,
   // C38: a consent boundary of its own. Screen capture and accessibility inspection
   // are what a person means by "can see my screen", which is not what they mean by

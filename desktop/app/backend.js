@@ -342,6 +342,11 @@ class Backend {
       env.ACTIONMESH_AGENT_LOG_DIR = path.join(this.dirs.logs, 'agent');
     }
     if (s.voiceTasksFile) env.ACTIONMESH_VOICEOS_TASKS = s.voiceTasksFile;
+    // The operator's standing policy file. Only a path is passed: the rules live in a
+    // file the operator owns, and the backend still treats an absent/unreadable file as
+    // fail-closed. This is the one place the shell points the backend at policy, and it
+    // can never write a rule.
+    if (s.policyFile) env.ACTIONMESH_POLICY_FILE = s.policyFile;
     // 6: the model bridge. The credential is *not* here — only the address of the
     // socket the trusted main process serves, and the token that authorises one
     // conversation with it. The environment is the only sane channel: argv is visible

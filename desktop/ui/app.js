@@ -2656,6 +2656,7 @@ async function refreshSettings() {
   setUntouched('setAgent', 'checked', Boolean(settings.agentEnabled));
   setUntouched('setDeviceName', 'value', settings.deviceName || '');
   setUntouched('setWorkspace', 'value', settings.workspaceRoot || '');
+  setUntouched('setPolicyFile', 'value', settings.policyFile || '');
   setUntouched('setAllowShell', 'checked', Boolean(settings.allowShell));
   setUntouched('setAllowDesktop', 'checked', Boolean(settings.allowDesktop));
   setUntouched('setAllowBrowser', 'checked', Boolean(settings.allowBrowser));
@@ -2698,6 +2699,7 @@ async function saveSettings() {
       agentEnabled: byId('setAgent').checked,
       deviceName: byId('setDeviceName').value.trim(),
       workspaceRoot: byId('setWorkspace').value.trim(),
+      policyFile: byId('setPolicyFile').value.trim(),
       allowShell: byId('setAllowShell').checked,
       allowDesktop: byId('setAllowDesktop').checked,
       allowBrowser: byId('setAllowBrowser').checked,
@@ -2735,7 +2737,7 @@ async function saveSettings() {
 const SETTINGS_INPUT_IDS = [
   'setAppearance',
   'setShortcut', 'setShortcutEnabled', 'setNotifications', 'setAgent', 'setDeviceName',
-  'setWorkspace', 'setAllowShell', 'setAllowDesktop', 'setAllowBrowser', 'setAllowGithubRead',
+  'setWorkspace', 'setPolicyFile', 'setAllowShell', 'setAllowDesktop', 'setAllowBrowser', 'setAllowGithubRead',
   'setAllowDriveRead', 'setAllowMedia', 'setAllowedCommands',
 ];
 

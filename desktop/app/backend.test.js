@@ -126,3 +126,38 @@ test('backend readiness timeout reports the last HTTP failure without response c
     /last check: readiness endpoint returned HTTP 401/,
   );
 });
+
+test('the operator policy file is passed through to the backend, and only as a path', (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'actionmesh-policy-env-'));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const backend = new Backend({
+    dataDir: profile,
+    profileId: 'test-profile',
+    appRoot: process.cwd(),
+    isPackaged: false,
+    resourcesPath: '',
+    settings: { workspaceRoot: '', agentEnabled: false, policyFile: '/Users/me/policy.json' },
+    key: 'test-only-key',
+  });
+  backend.prepare();
+  const env = backend.env(12345, path.join(profile, 'workspace'));
+  assert.equal(env.ACTIONMESH_POLICY_FILE, '/Users/me/policy.json',
+    'a policy file path the operator chose must reach the backend');
+});
+
+test('with no policy file set, the backend gets no policy (fail-closed)', (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'actionmesh-nopolicy-env-'));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const backend = new Backend({
+    dataDir: profile,
+    profileId: 'test-profile',
+    appRoot: process.cwd(),
+    isPackaged: false,
+    resourcesPath: '',
+    settings: { workspaceRoot: '', agentEnabled: false },
+    key: 'test-only-key',
+  });
+  backend.prepare();
+  const env = backend.env(12345, path.join(profile, 'workspace'));
+  assert.equal(env.ACTIONMESH_POLICY_FILE, undefined);
+});
