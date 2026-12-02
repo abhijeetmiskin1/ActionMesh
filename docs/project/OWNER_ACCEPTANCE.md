@@ -17,10 +17,10 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 | | |
 |---|---|
 | Source | `main`, frozen release commit recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` |
-| Backend tests | 2492 passed, 4 skipped, 0 failed (+988 subtests) unit+integration; `tests/security` 226 passed |
-| Desktop tests | 267/267 |
+| Backend tests | **2760 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
+| Desktop tests | 277/277 |
 | Static analysis | ruff + mypy clean (148 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,908,418 bytes, sha256 `7a45fef…13b8bf3`, packaged from `bc29802`; source-bound manifest, DMG-contents verified; `hdiutil verify` VALID (built by `desktop/scripts/release/build_release.js`) |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,906,354 bytes, sha256 `cc9f052…44026de`, packaged from `9fafd73`; source-bound manifest, DMG-contents verified; `hdiutil verify` VALID; built network-independently via the verified local Electron dist |
 | Packaged runtime | **launched and exercised** in an isolated profile (OA-01): backend reachable, real mission → repair → approval → verification → receipt, restart persistence, no-effect reject |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
@@ -48,9 +48,13 @@ declined under DMG-only authorization.
   policy surface, so the approval path was exercised by giving the *isolated* backend a
   policy file (B2), never the production app.
 
-**Defect found and fixed:** receipts named no approval (`action_binding` omitted
-`action_id`). Fixed, rebuilt, re-verified — the receipt now binds the approved
-`action_id`.
+**Defects found and fixed in packaged acceptance:**
+- receipts named no approval (`action_binding` omitted `action_id`); now bound;
+- a redundant repair proposal could appear while an equivalent attempt was verifying;
+  the coordinator now holds while a durable attempt is in progress (proven 16/16 live);
+- `repairs` obscured reservation-vs-dispatch; mission detail now reports `dispatches`.
+- The app now lets the operator point it at a policy file (Settings), so a normal user is
+  not stranded at deny-all, and `/ready` + Settings explain the deny-by-default state.
 
 **Still yours, not mine:** clicking through the live window yourself (PA-01..PA-11 as
 mouse interaction) if you want a human-driven pass; the packaged runtime itself is proven.

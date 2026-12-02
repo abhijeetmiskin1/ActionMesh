@@ -519,31 +519,31 @@ All three missions return to `met`, and the upstream incident records its recove
 Unit coverage: `TestAStaleRowDoesNotOverrideTheLiveOne` (3 tests); control fails when the
 running-row preference is removed. Regression: suite 2572 passed, ruff and mypy clean.
 
-## Current state (2026-12-02)
+## Current state (2026-12-03, V7.6)
 
-HEAD `38ecb3b`. Everything internally executable is done and verified; the remaining
-requirements need the owner (hardware, credentials, or an authorization boundary).
+HEAD `cf9b9ba` at handoff (see `git log`). Everything internally executable is done and
+verified; the remaining requirements need the owner (hardware, credentials, or an
+authorization boundary).
 
 - **Gates G01–G21** carry live/integration evidence; see `docs/V7_COMPLETION.md`.
-  **G15 is now `VERIFIED_PACKAGED_RUNTIME`**: the packaged candidate was launched in an
-  isolated profile and a full mission → repair → approval → verification → receipt
-  lifecycle ran (plus restart persistence and no-effect reject). G22 (AI Studio) is
-  `NOT_STARTED` (not present on this machine; the generic OpenAI-compatible transport is
-  the model path).
+  **G15 `VERIFIED_PACKAGED_RUNTIME`** on the final artifact. G22 (AI Studio)
+  `NOT_STARTED` — not present; the generic OpenAI-compatible transport is the model path,
+  and **real production inference** (real `mist-8b`, 14/14) is proven on this machine.
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  154,908,418 bytes, sha256 `7a45fef…13b8bf3`, packaged from `bc29802`, ad-hoc signed;
-  source-bound manifest at `docs/project/release/`. Built after a packaged-acceptance
-  fix: `action_binding()` now returns `action_id`, so receipts bind the approval they
-  name (they previously named none). The exact artifact was launched and exercised.
-- **Bounded stability soak:** `stability_soak_live.py` 7/7 over 240 s (RSS bounded,
-  fds flat, 60/60 `/ready` under 2 s, no duplicate backend) — a measurement window,
-  not proof of indefinite reliability.
-- **Isolated packaged-acceptance prep:** `scripts/release/packaged_accept_prepare.sh`
-  verifies/stages and launches nothing; the launch itself awaits the owner.
+  154,906,354 bytes, sha256 `cc9f052…44026de`, built from `9fafd73`, ad-hoc signed;
+  source-bound manifest in `docs/project/release/`. Built network-independently from the
+  verified local Electron dist (the ECONNRESET workaround is now in the canonical script).
+- **V7.6 fixes:** canonical build resolves a verified local Electron dist (no re-fetch);
+  first-run policy is explained in `/ready` and Settings, and the operator can point the
+  app at their own policy file; the redundant recovery proposal is suppressed while an
+  equivalent attempt is in progress (proven 16/16 live); mission detail reports
+  `dispatches` separately from `repairs`; receipts confirmed durably written to the audit
+  chain and bound to the approval.
+- **Regression:** full suite **2760 passed, 19 skipped, 0 failed** (1029 subtests);
+  security 226; desktop 277.
 
-**Next:** owner acceptance only — see `docs/project/OWNER_ACCEPTANCE.md` (OA-01..OA-07)
-and the consolidated authorization request B1–B9. Nothing there is engineering blocked
-internally; each item is hardware, credentials, or an explicit authorization boundary.
+**Next:** owner acceptance only — `docs/project/OWNER_ACCEPTANCE.md` (OA-01..OA-07) and
+authorizations B1–B9 (B1–B2 done). Nothing there is engineering blocked internally.
 
 ## Next executable requirement
 
