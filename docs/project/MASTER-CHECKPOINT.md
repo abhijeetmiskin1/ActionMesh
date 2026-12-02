@@ -519,7 +519,34 @@ All three missions return to `met`, and the upstream incident records its recove
 Unit coverage: `TestAStaleRowDoesNotOverrideTheLiveOne` (3 tests); control fails when the
 running-row preference is removed. Regression: suite 2572 passed, ruff and mypy clean.
 
+## Current state (2026-12-02)
+
+HEAD `38ecb3b`. Everything internally executable is done and verified; the remaining
+requirements need the owner (hardware, credentials, or an authorization boundary).
+
+- **Gates G01–G21** carry live/integration evidence; see `docs/V7_COMPLETION.md`.
+  G22 (AI Studio) is `NOT_STARTED` (not present on this machine; the generic
+  OpenAI-compatible transport is the model path).
+- **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
+  155,535,166 bytes, sha256 `ea8e9ecd…6c6fbb`, packaged from `5bcfc38`, ad-hoc
+  signed. The staged runtime and the packaged app still verify `== current source`
+  (`bundle_integrity.verifyStaging` / `verifyPackage`) — the later commits are
+  docs and acceptance scripts only.
+- **Bounded stability soak:** `stability_soak_live.py` 7/7 over 240 s (RSS bounded,
+  fds flat, 60/60 `/ready` under 2 s, no duplicate backend) — a measurement window,
+  not proof of indefinite reliability.
+- **Isolated packaged-acceptance prep:** `scripts/release/packaged_accept_prepare.sh`
+  verifies/stages and launches nothing; the launch itself awaits the owner.
+
+**Next:** owner acceptance only — see `docs/project/OWNER_ACCEPTANCE.md` (OA-01..OA-07)
+and the consolidated authorization request B1–B9. Nothing there is engineering blocked
+internally; each item is hardware, credentials, or an explicit authorization boundary.
+
 ## Next executable requirement
+
+*(Superseded 2026-12-02 — ProofRoute receipts E-01..E-07 are implemented and live; the
+dependency-aware receipt attribution is in `recovery_receipt.py` and rendered in the
+desktop incident view. See "Current state" above.)*
 
 **Complete ProofRoute recovery receipts** (E-01..E-07). The receipt already binds mission,
 incident, proposal, attempt, execution and before/after observations; dependency-aware
