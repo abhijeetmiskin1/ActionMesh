@@ -16,7 +16,7 @@
   "private": true,
   "scripts": {
     "start": "node scripts/start.js",
-    "test": "node --test test/*.test.js app/providers.test.js app/provider_bridge.test.js app/profile.test.js app/settings.test.js app/acceptance_identity.test.js app/backend.test.js app/task_output_store.test.js app/ui_readiness.test.js app/acceptance_harness.test.js",
+    "test": "node --test test/*.test.js app/providers.test.js app/provider_bridge.test.js app/profile.test.js app/settings.test.js app/acceptance_identity.test.js app/backend.test.js app/task_output_store.test.js app/ui_readiness.test.js app/acceptance_harness.test.js scripts/release/build_release.test.js",
     "build:acceptance:v67r4": "node scripts/build_acceptance_v67r4.js",
     "build:acceptance:v68r1": "node scripts/build_acceptance_v68r1.js",
     "build:acceptance:v68r2": "node scripts/build_acceptance_v68r2.js",
