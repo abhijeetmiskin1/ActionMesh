@@ -78,6 +78,27 @@ claim is checked against its diff before it is reported as done.
 | MCP controlled-server integration | 16/16 | `mcp_live.py` |
 | Autonomy storm-prevention | all pass | `autonomy_storm_live.py` |
 | Autonomy full lifecycle (AUT-01..09) | 67/67 | `autonomy_lifecycle_live.py` |
+| Bounded stability soak (4 min, 3 live missions) | 7/7 | `stability_soak_live.py` |
+
+## Bounded stability soak (§16)
+
+`stability_soak_live.py` ran a real backend (uvicorn) with **three live monitoring missions**
+over a present file, sampling the backend every 4 s for a 240 s window. Measured:
+
+| Property | Baseline → final | Peak | Result |
+|---|---|---|---|
+| RSS | 83 MB → 40 MB | 83 MB | bounded (no growth) |
+| Open fds | 64 → 64 | 64 | bounded (no leak) |
+| `/ready` probes < 2 s | — | — | 60/60 responsive |
+| Missions observing | — | — | verdict stamped (not idle) |
+| Duplicate backend | — | — | 0 stray |
+| Peak CPU | — | 55% | a real sampling run, not idle |
+
+7/7 checks passed. **Honest scope:** a 240 s window is a *measurement*, not proof of
+indefinite reliability; the probe is re-runnable to extend the window. No recovery storm
+occurred because these were `observe_only` missions (0 repairs); the storm bound under a
+repairing policy is proven separately by `autonomy_storm_live.py` (11/11) and the
+budget/cooldown in `autonomy_lifecycle_live.py` (67/67).
 
 ## G01 — Why receipts are not yet evidence
 
