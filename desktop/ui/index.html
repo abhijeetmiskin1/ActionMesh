@@ -1087,6 +1087,13 @@
         <article class="card">
           <h2 class="card-title">App</h2>
           <form id="settingsForm" class="settings-form">
+            <section class="policy-status" aria-live="polite">
+              <h3 class="card-title">Action policy</h3>
+              <p id="policyStatusSummary" class="card-note">Checking the backend policy…</p>
+              <p id="policyStatusDetail" class="fine"></p>
+              <details><summary>Allowed actions (<span id="policyStatusCount">0</span>)</summary><ul id="policyStatusRules" class="fine"></ul></details>
+              <p class="fine">ActionMesh denies actions with no matching rule. The policy is a file the operator owns (<code>ACTIONMESH_POLICY_FILE</code>); a model, an MCP server, a skill or a request body can never add a rule here. Turning on a capability below only lets the laptop agent run it — the policy still decides each action.</p>
+            </section>
             <label class="field appearance-field">Appearance
               <select id="setAppearance">
                 <option value="light">Light</option>

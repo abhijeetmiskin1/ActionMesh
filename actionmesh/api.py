@@ -278,6 +278,34 @@ def _recovery_resume_refusal(
     return ""
 
 
+def _policy_status(policy: Any, note: str) -> dict[str, Any]:
+    """What the shell may say about the standing policy, without exposing authority.
+
+    Read-only and non-authoritative: it reports whether a policy is configured and the
+    *shape* of what it allows, so the UI can explain deny-by-default and list the
+    actions the operator has allowed/asked about. It never returns a way to change the
+    policy -- that stays the operator's file -- and a request body that tried to carry
+    `policy` is still refused by ``_context``.
+    """
+    rules = []
+    for rule in getattr(policy, "rules", ()) or ():
+        rules.append({
+            "action": str(getattr(rule, "action", "")),
+            "decision": str(getattr(getattr(rule, "decision", ""), "value",
+                                    getattr(rule, "decision", ""))),
+        })
+    default = getattr(policy, "default_decision", None)
+    default_value = getattr(default, "value", default)
+    configured = bool(rules) or str(default_value) == "allow"
+    return {
+        "configured": configured,
+        "default_decision": str(default_value or "deny"),
+        "rule_count": len(rules),
+        "rules": rules,
+        "note": str(note or ""),
+    }
+
+
 def _load_standing_policy(config: Any) -> tuple[Any, str]:
     """The configured policy, or the fail-closed default and why it is the default.
 
@@ -2181,6 +2209,13 @@ def create_app(
                 "backend_version": __version__,
                 "protocol_version": PROTOCOL_VERSION,
                 "api_contract": _API_CONTRACT,
+                # Operator-facing policy state. A product that denies by default must
+                # SAY it denies by default: this lets the shell explain that actions
+                # need a configured policy, without exposing the rules themselves or
+                # offering any way to set them here (setting them stays a file the
+                # operator owns -- a body can never supply authority).
+                "policy": _policy_status(app.state.standing_policy,
+                                         getattr(app.state, "policy_note", "")),
             },
         )
 

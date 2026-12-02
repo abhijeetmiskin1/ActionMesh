@@ -2582,6 +2582,44 @@ async function revokePairings() {
 // ---------------------------------------------------------------------------
 // SETTINGS
 // ---------------------------------------------------------------------------
+// The Settings "Action policy" section: says, in plain words, whether actions are
+// denied by default and which actions the operator's policy allows. Read-only — the
+// policy is a file the operator owns; nothing here can change it.
+async function renderPolicyStatus() {
+  const summary = byId('policyStatusSummary');
+  const detail = byId('policyStatusDetail');
+  const rules = byId('policyStatusRules');
+  const count = byId('policyStatusCount');
+  if (!summary) return;
+  let policy = null;
+  try {
+    const body = await GET('/ready');
+    policy = body && body.policy;
+  } catch (error) {
+    policy = null;
+  }
+  if (!policy) {
+    summary.textContent = 'No policy is loaded. Every action is denied until an operator configures one.';
+    detail.textContent = '';
+    if (rules) replace(rules, []);
+    if (count) count.textContent = '0';
+    return;
+  }
+  if (!policy.configured) {
+    summary.textContent = 'Actions are denied by default: no policy is configured.';
+    detail.textContent = 'Everything is refused until an operator supplies a policy file (ACTIONMESH_POLICY_FILE). This is intentional fail-closed behaviour.';
+  } else {
+    summary.textContent = `Policy loaded: ${policy.rule_count} rule${policy.rule_count === 1 ? '' : 's'}; unlisted actions are ${policy.default_decision === 'allow' ? 'allowed' : 'denied'}.`;
+    detail.textContent = policy.note || '';
+  }
+  if (count) count.textContent = String(policy.rule_count || 0);
+  if (rules) {
+    replace(rules, (policy.rules || []).map((rule) => el('li', {
+      text: `${rule.action} — ${rule.decision}`,
+    })));
+  }
+}
+
 async function refreshSettings() {
   const appState = await bridge.state();
   applyAppState(appState);
@@ -2602,6 +2640,7 @@ async function refreshSettings() {
   ]);
 
   const settings = appState.settings || {};
+  await renderPolicyStatus();
   const setUntouched = (id, property, value) => {
     const input = byId(id);
     if (input && !input.dataset.touched) input[property] = value;

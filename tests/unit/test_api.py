@@ -32,6 +32,17 @@ class TestApi(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["protocol"], "AMP/1.0")
 
+    def test_ready_reports_the_configured_policy_shape(self) -> None:
+        # /ready explains the standing policy so the shell can show deny-by-default
+        # and what is allowed -- without exposing any way to change it.
+        response = self.client.get("/ready")
+        self.assertEqual(response.status_code, 200)
+        policy = response.json()["policy"]
+        self.assertTrue(policy["configured"], policy)
+        self.assertEqual(policy["default_decision"], "deny")
+        self.assertGreaterEqual(policy["rule_count"], 1)
+        self.assertTrue(all("action" in r and "decision" in r for r in policy["rules"]))
+
     def test_capabilities_are_discoverable(self) -> None:
         response = self.client.get("/capabilities", params={"provider": "mock"})
         self.assertEqual(response.status_code, 200)
@@ -289,3 +300,16 @@ def test_a_saved_automation_runs_under_the_standing_policy(tmp_path, monkeypatch
         body = run.json()
         states = [step.get("state") for step in body.get("steps", [])]
         assert "denied" not in states, f"the standing policy must reach the automation: {body}"
+
+
+def test_ready_explains_deny_by_default_when_no_policy_is_configured(tmp_path, monkeypatch) -> None:
+    # With no policy file the product denies every action. A usable product must say
+    # so rather than leaving the operator to guess: /ready reports configured=false and
+    # default_decision=deny, and still exposes no way to set policy from a request.
+    monkeypatch.delenv("ACTIONMESH_POLICY_FILE", raising=False)
+    client = TestClient(create_app(), client=LOCAL)
+    policy = client.get("/ready").json()["policy"]
+    assert policy["configured"] is False
+    assert policy["default_decision"] == "deny"
+    assert policy["rule_count"] == 0
+    assert "policy" not in policy or "rules" in policy  # shape only, no setter

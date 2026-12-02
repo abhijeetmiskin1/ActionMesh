@@ -293,3 +293,51 @@ test('the visual center chip reflects sharing state instead of a literal dash', 
   assert.notEqual(chip.textContent.trim(), '—', 'the chip is driven, not a static placeholder');
   assert.equal(chip.textContent.trim(), 'no frame', 'nothing is held on open, and it says so');
 });
+
+test('Settings explains deny-by-default policy state, read-only', async () => {
+  const { document } = await boot({
+    ready: true,
+    routes: {
+      '/ready': {
+        online_devices: 0,
+        local_device_id: '',
+        policy: {
+          configured: false, default_decision: 'deny', rule_count: 0, rules: [], note: '',
+        },
+      },
+    },
+  });
+  await openView(document, 'settings');
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  const summary = document.getElementById('policyStatusSummary');
+  assert.ok(summary, '#policyStatusSummary exists');
+  assert.match(summary.textContent, /denied by default/i,
+    'the UI must say actions are denied by default when no policy is configured');
+});
+
+test('Settings lists the actions the policy allows', async () => {
+  const { document } = await boot({
+    ready: true,
+    routes: {
+      '/ready': {
+        online_devices: 0,
+        local_device_id: '',
+        policy: {
+          configured: true, default_decision: 'deny', rule_count: 2,
+          rules: [
+            { action: 'device.files.info', decision: 'allow' },
+            { action: 'device.server.start', decision: 'ask' },
+          ],
+          note: '',
+        },
+      },
+    },
+  });
+  await openView(document, 'settings');
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  const rules = document.getElementById('policyStatusRules');
+  const text = rules.textContent;
+  assert.match(text, /device\.files\.info/);
+  assert.match(text, /device\.server\.start/);
+  assert.equal(document.getElementById('policyStatusCount').textContent, '2');
+});
