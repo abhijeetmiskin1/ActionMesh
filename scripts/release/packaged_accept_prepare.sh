@@ -15,7 +15,10 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DMG="${REPO}/desktop/release/ActionMesh-6.8.0-arm64.dmg"
-EXPECTED_SHA="7a45fef655a0907d61d3a0fef42b8eb3f6a5d9a53a685a5a1a268470d13b8bf3"
+EXPECTED_SHA="4032ff45e159cb299532b2ec352a793d3c77dc0494b0fa53a9a2cb5c7683c312"
+# The source commit the artifact must have been built from. Bound so an acceptance run
+# cannot silently exercise a different build that merely shares a filename.
+EXPECTED_SOURCE="3dfec70bd7d032c36af20b65c9e30d58f4a9eee3"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -57,6 +60,20 @@ echo "== 5. confirm the bundled backend is present and current =="
 RT="$WORK/ActionMesh.app/Contents/Resources/runtime"
 test -x "$RT/python/bin/python3" && echo "   OK bundled CPython present"
 "$RT/python/bin/python3" -c "import sys;sys.path.insert(0,'$RT/app');import actionmesh;print('   OK bundled actionmesh', repr(actionmesh.__version__))" 2>/dev/null || echo "   WARN bundled import check failed"
+
+echo "== 6. confirm the embedded source revision matches the expected commit =="
+EMBEDDED="$("$RT/python/bin/python3" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source_revision',''))" "$RT/build-manifest.json" 2>/dev/null || true)"
+echo "   embedded source_revision: ${EMBEDDED:-<none>}"
+echo "   expected:                 $EXPECTED_SOURCE"
+if [ "$EMBEDDED" != "$EXPECTED_SOURCE" ]; then
+  echo "FAIL the packaged source revision does not match the expected commit; refusing it" >&2
+  exit 1
+fi
+echo "   OK artifact was built from the expected source"
+
+echo "== 7. confirm architecture =="
+ARCH="$(file -b "$WORK/ActionMesh.app/Contents/MacOS/ActionMesh")"
+case "$ARCH" in *arm64*) echo "   OK arm64";; *) echo "FAIL not arm64: $ARCH" >&2; exit 1;; esac
 
 cat <<EOF
 

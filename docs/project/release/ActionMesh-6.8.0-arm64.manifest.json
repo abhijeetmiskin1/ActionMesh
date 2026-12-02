@@ -9,16 +9,16 @@
     "project_goal": 13,
     "skill": 1
   },
-  "git_head": "bc29802893e4b7e3174bfdf17710661115437b8a",
-  "git_tree": "941e9b7d96ad8511e8aae4e170b050e699ee8f8c",
+  "git_head": "3dfec70bd7d032c36af20b65c9e30d58f4a9eee3",
+  "git_tree": "6e99f6b5360f098fa69e070b0c629aba6886134a",
   "working_tree": "clean",
   "arch": "arm64",
   "electron": "45.2.1",
   "python": "Python 3.11.18",
-  "build_time_utc": "2026-12-02T17:52:56+00:00",
+  "build_time_utc": "2026-12-02T18:45:02+00:00",
   "artifact": "ActionMesh-6.8.0-arm64.dmg",
-  "bytes": 154908418,
-  "sha256": "7a45fef655a0907d61d3a0fef42b8eb3f6a5d9a53a685a5a1a268470d13b8bf3",
+  "bytes": 154908351,
+  "sha256": "4032ff45e159cb299532b2ec352a793d3c77dc0494b0fa53a9a2cb5c7683c312",
   "signing": {
     "status": "unsigned/ad-hoc",
     "detail": "Executable=/Users/abhijeetmiskin/AppData/ActionMesh-fork/desktop/release/mac-arm64/ActionMesh.app/Contents/MacOS/ActionMesh\nIdentifier=Electron\nFormat=app bundle with Mach-O thin (arm64)\nCodeDirectory v=20400 size=392 flags=0x20002(adhoc,linker-signed) hashes=9+0 location=embedded\nSignature=adhoc\nInfo.plist=not bound\nTeamIdentifier=not set\nSealed Resources=none\nInternal requirements=none"
@@ -27,7 +27,7 @@
   "verification_scope": "static inspection + unit/integration/live source acceptance; packaged runtime acceptance NOT run (launch not authorized)",
   "sbom": {
     "python": [
-      "-e git+https://github.com/abhijeetmiskin1/ActionMesh.git@bc29802893e4b7e3174bfdf17710661115437b8a#egg=actionmesh",
+      "-e git+https://github.com/abhijeetmiskin1/ActionMesh.git@3dfec70bd7d032c36af20b65c9e30d58f4a9eee3#egg=actionmesh",
       "annotated-doc==0.0.5",
       "annotated-types==0.8.0",
       "anyio==4.16.0",
