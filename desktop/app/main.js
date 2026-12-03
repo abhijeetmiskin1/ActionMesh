@@ -59,25 +59,35 @@ function socketPathLength(absolute) {
   } catch { /* fall back to the unresolved path */ }
   return Buffer.byteLength(resolved);
 }
+
+const { ensurePrivateSocketDir } = require('./socket_dir');
+
 function bridgeSocketPath(name) {
-  // Candidate bases, shortest last: the profile dir (keeps the socket beside its data),
-  // then the system temp dir, then /tmp (which resolves to the short /private/tmp on
-  // macOS). Pick the first whose resolved path fits the kernel limit.
+  // Candidate bases, shortest last: the profile dir (beside its data), then the system
+  // temp dir, then /tmp (which resolves to the short /private/tmp on macOS). Fallback
+  // sockets go in a per-uid private directory so two local users never share one, and
+  // the directory is validated (owner/perms/not-a-symlink) before we bind into it.
+  const privateDir = (root) => path.join(root, `actionmesh-${process.getuid ? process.getuid() : 'u'}`);
   const candidates = [
     path.join(app.getPath('userData'), name),
-    path.join(require('node:os').tmpdir(), 'actionmesh', `${activeProfile.id}-${name}`),
-    path.join('/tmp', 'actionmesh', `${activeProfile.id}-${name}`),
+    path.join(privateDir(require('node:os').tmpdir()), `${activeProfile.id}-${name}`),
+    path.join(privateDir('/tmp'), `${activeProfile.id}-${name}`),
   ];
-  for (const candidate of candidates) {
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
     if (socketPathLength(candidate) <= UNIX_SOCKET_PATH_MAX) {
-      fs.mkdirSync(path.dirname(candidate), { recursive: true, mode: 0o700 });
+      if (index === 0) {
+        fs.mkdirSync(path.dirname(candidate), { recursive: true, mode: 0o700 });
+      } else {
+        ensurePrivateSocketDir(path.dirname(candidate));
+      }
       return candidate;
     }
   }
   // Nothing fits (a pathological short-tmp system): use the shortest candidate and let
   // startBridge surface the honest EINVAL rather than guessing further.
   const fallback = candidates[candidates.length - 1];
-  fs.mkdirSync(path.dirname(fallback), { recursive: true, mode: 0o700 });
+  ensurePrivateSocketDir(path.dirname(fallback));
   return fallback;
 }
 
