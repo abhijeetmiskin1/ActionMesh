@@ -99,7 +99,35 @@ failure after recovery is still allowed to park (then rejected, no external effe
 Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
 blocks regardless of elapsed time, settled does not block).
 
-## Multi-agent execution evidence (V7.6)
+## Real packaged UI acceptance (mouse/click-driven, 2026-12-03)
+
+The earlier packaged runs drove the backend the shell proxies. This pass drove the
+**actual packaged renderer** through Chrome DevTools Protocol (`--remote-debugging-port`,
+isolated profile, artifact sha `cc9f052`, source `9fafd73`) — real DOM clicks and form
+submits, not fixtures. A small stdlib CDP client (`scripts/acceptance/cdp_client.py`, no
+new dependency) evaluates in the live page. Verified in the real window:
+
+- **Settings** showed the policy card: "Policy loaded: 3 rules; unlisted actions are
+  denied", the 3 rules listed, and the policy-file path populated from the live backend.
+- **Projects**: registered `ui-accept` through the real form → it appeared in the list.
+- **Missions**: created `keep_service_healthy` for `svc-ui` through the real New-mission
+  form (template + project selects populated from the backend); it observed `violated`.
+- **Approvals**: the panel showed the parked `device.server.start` (action id, risk high,
+  required permission `device.server.control`); clicking the real **Approve this action**
+  button dispatched exactly one repair.
+- **Result** (from the live backend): mission `active` / `verdict met`, `repairs=1
+  dispatches=1`, receipt `rr_87c6736b…` **bound to the approved `act_2ff4b5f1aaa9`**,
+  service answering. A screenshot of the real Mission Control window confirmed
+  `verdict met · repairs 1/2 (budget reserved)`.
+
+**Defect found this pass (fixed after the artifact was built):** an autonomously recovered
+mission showed `verdict met` beside the stale reason "http_service observed as not
+holding". `coordinator._attempt_recovery` now sets a healthy reason on `RECOVERED`
+(commit `70a752d`, with a test that bites when reverted). This fix is in source; the
+`cc9f052` binary predates it, so a re-scan of that one line on a rebuilt artifact is the
+honest next step — it does not affect the dispatch/approval/receipt evidence above.
+
+### Multi-agent execution evidence (V7.6)
 
 Two independent agents were dispatched concurrently and ran interleaved with this
 session's own work:
