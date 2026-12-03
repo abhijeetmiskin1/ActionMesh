@@ -15,10 +15,10 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DMG="${REPO}/desktop/release/ActionMesh-6.8.0-arm64.dmg"
-EXPECTED_SHA="d52488d6cd8c5852a23e412576512826e69ab2bbf449278e330be987fa4016bd"
+EXPECTED_SHA="94fa3e5a4953f97aafe39dc576fc7b11a86b4022b085bcd43623018c0fbc3506"
 # The source commit the artifact must have been built from. Bound so an acceptance run
 # cannot silently exercise a different build that merely shares a filename.
-EXPECTED_SOURCE="77622aa7cf827fa489f61b3db67202bf6f93c025"
+EXPECTED_SOURCE="f4fd427d76f79972c7b6ce2c8a216aec9b2ddb3d"
 
 while [ $# -gt 0 ]; do
   case "$1" in
