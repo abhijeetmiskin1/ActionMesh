@@ -164,6 +164,14 @@ Two independent reviewer agents this round BOTH read the source with the Read to
 
 **Flake root-caused and fixed:** `test_processes` intermittently saw `exited` instead of `terminated` because a child the kernel reports gone before the loop delivers its code is `EXITED`/`code=None` for one reap, then corrected by the pending-code sweep. The test now waits for the code to settle (its sibling already did); the strict assertion is unchanged. 0/8 failures under CPU load (was 1/3).
 
+## Measured latencies (Campaign J, addendum)
+
+| Metric | Measured (disposable profile, this machine) |
+|---|---|
+| Vantage `/vantage/v1/discover` (authenticated) | **p50 1.0 ms / p95 1.66 ms** (30 samples) |
+
+**Not measured this pass:** mission-detection delay (kill service → verdict `violated`). The probe's setup did not reach a stable `met` before the kill, so no honest number was produced; the earlier `redundant_proposal_live.py` exercises detection live but does not time it. Reported as unavailable rather than guessed. Backend startup/latency/memory and planner latency are in the earlier measured section (421 ms / 0.5 ms p50 / 84 MB / ~1.0 s).
+
 ## Campaign H — temporary-resource lifecycle (2026-12-03)
 
 The historical pile (read-only inventory, no process using any of them): **522 `am-*` dirs, ~7.7 GB** under `$TMPDIR`; dominant families `am-guard`/`am-stage` (desktop build tests), `am-sockdir`/`am-edist` (desktop unit tests), `am-pkg`/`am-rs-live`/`am-mprecon` (acceptance). None active (`pgrep am-pkg|svc.py|uvicorn actionmesh` → 0).
