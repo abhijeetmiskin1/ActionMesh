@@ -12,7 +12,9 @@ session, not an assertion. Evidence classes:
 - **NOT_RUN** — not attempted.
 
 Baseline: HEAD `1db2099` ("release: preserve rollback artifacts and per-build
-manifests"), tree clean apart from the new acceptance driver described below.
+manifests"), tree clean apart from the new acceptance driver described below. This
+session's evidence was gathered against that commit and is recorded here; the driver
+and these docs were then committed as `1e9ecf7`, whose tree is clean.
 
 ## Release candidate rebuilt and launched this session
 
