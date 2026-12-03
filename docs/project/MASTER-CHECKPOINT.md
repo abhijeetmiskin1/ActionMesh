@@ -521,7 +521,7 @@ running-row preference is removed. Regression: suite 2572 passed, ruff and mypy 
 
 ## Current state (2026-12-03, V7.6)
 
-HEAD `c29b8e7` at handoff (see `git log`). Everything internally executable is done and
+HEAD `5733d3b` at handoff (see `git log`). Everything internally executable is done and
 verified; the remaining requirements need the owner (hardware, credentials, or an
 authorization boundary).
 
@@ -530,7 +530,7 @@ authorization boundary).
   `NOT_STARTED` — not present; the generic OpenAI-compatible transport is the model path,
   and **real production inference** (real `mist-8b`, 14/14) is proven on this machine.
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  154,906,564 bytes, sha256 `d52488d…fa4016bd`, built from `77622aa`, ad-hoc signed;
+  154,921,069 bytes, sha256 `8b00a75…5a21a43`, built from `d7b4368`, ad-hoc signed;
   source-bound manifest in `docs/project/release/`. Built network-independently from the
   verified local Electron dist (the ECONNRESET workaround is now in the canonical script).
 - **V7.6 fixes:** canonical build resolves a verified local Electron dist (no re-fetch);
@@ -539,8 +539,10 @@ authorization boundary).
   equivalent attempt is in progress (proven 16/16 live); mission detail reports
   `dispatches` separately from `repairs`; receipts confirmed durably written to the audit
   chain and bound to the approval.
-- **Regression:** full suite **2762 passed, 19 skipped, 0 failed** (1029 subtests);
-  security 226; desktop 277. **Real packaged UI** (mouse/click via CDP) verified on `d52488d`.
+- **Regression:** full suite **2769 passed, 19 skipped, 0 failed** (1029 subtests);
+  security 226; desktop 283. **V7.6 follow-on:** Vantage wire contract served + proven
+  with Vantage's own client 11/11 (`d7b4368`); real mist-8b model→verified action 7/7;
+  socket dir hardened; recovery correctness 16/16; packaged `/vantage/v1/discover` ok.
 
 **Next:** owner acceptance only — `docs/project/OWNER_ACCEPTANCE.md` (OA-01..OA-07) and
 authorizations B1–B9 (B1–B2 done). Nothing there is engineering blocked internally.
