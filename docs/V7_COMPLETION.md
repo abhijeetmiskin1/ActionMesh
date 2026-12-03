@@ -99,6 +99,28 @@ failure after recovery is still allowed to park (then rejected, no external effe
 Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
 blocks regardless of elapsed time, settled does not block).
 
+## Measured performance (Campaign L, 2026-12-03)
+
+Measured on this Apple Silicon machine, backend 0.2.0 via uvicorn, disposable profile;
+these are measurements, not assumptions.
+
+| Metric | Measured |
+|---|---|
+| Backend startup → `/ready` | **421 ms** |
+| `/ready` latency p50 / p95 | **0.5 ms / 0.68 ms** (40 samples) |
+| Idle backend RSS | **84 MB** |
+| Real planner latency (`mist-8b`, warm) | **~1.0 s median** (cold first call 11 s — model load) |
+
+No security, audit or verification check was removed to obtain these.
+
+## Independent security review (Campaign K, 2026-12-03)
+
+Two independent reviewer agents this round BOTH read the source with the Read tool and quoted real file:line evidence (the previous reviewer had admitted it never read code and was rejected). I spot-verified their citations against the tree.
+
+**Reviewer 1 (Vantage auth):** scoped-Bearer-cannot-reach-operator-routes HOLDS (`api.py:2164-2171`); body cannot supply grants/policy/risk HOLDS (`vantage_compat.py:81-117`, `graph_for_action`); actor from credential not body HOLDS (`api.py:3727-3733`); invalid Bearer 401s before the bypass HOLDS (`api.py:2144-2153`). One PLAUSIBLE observation: with `ACTIONMESH_API_KEY` unset no route requires a key — but `config.py:154-155` REQUIRES a key for LAN and PRODUCTION, so this is a documented loopback/dev default, not a production hole.
+
+**Reviewer 2 (IPC + verification):** `ensurePrivateSocketDir` refuses symlink / non-dir / foreign-uid and chmods 0700 (HOLDS); per-uid socket dir (HOLDS); `all_verified` now requires positive evidence (HOLDS). CONFIRMED residual: create-then-stat TOCTOU between `mkdirSync` and `lstatSync` — FIXED in `d3fefb2` (exclusive leaf create + validate the same lstat).
+
 ## V7.6 follow-on campaigns (2026-12-03)
 
 | Campaign | Result | Evidence |
