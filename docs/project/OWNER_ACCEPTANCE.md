@@ -200,8 +200,10 @@ external (hardware, credentials, or an authorization boundary).
    the prompt, so the answer stays schema-directed). Verified end to end: `state: ok`,
    structured `{actions, notes}` from `mist-8b`.
 
-Both are in source and committed; their evidence is the source test suite plus the live
-run above. A rebuilt artifact carries them (see the checkpoint).
+Both are in source and committed. **Verified on the rebuilt packaged artifact** (`f4fd427`,
+sha `94fa3e5`): `/voiceos/status` reports `mode: ai_model` / `openai_compatible` / `mist-8b`,
+and a real `/voiceos/messages` turn recorded a **successful** model call (requests 1,
+failures 0, 0.818s) whose answer was a real proposal — not the deterministic fallback.
 
 ---
 
