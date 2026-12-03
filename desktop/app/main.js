@@ -39,6 +39,22 @@ const { TaskOutputStore } = require('./task_output_store');
 const { acceptanceIdentity } = require('./acceptance_identity');
 const { UiReadiness } = require('./ui_readiness');
 
+// macOS caps a unix-domain socket path at ~104 bytes (`sun_path`). When the profile
+// lives under a long temp path (an isolated acceptance profile, say), `p.browser-bridge.sock`
+// exceeds that and `listen()` fails with EINVAL — which the app treats as "bridge did
+// not start" and silently falls back to the deterministic planner. The production path
+// is short enough, but a real user can also point the app at a deep profile. When the
+// preferred path is too long, fall back to the system temp dir, which is short; the
+// resulting path is what both processes are told, so nothing else needs to know.
+const UNIX_SOCKET_PATH_MAX = 103;
+function bridgeSocketPath(name) {
+  const preferred = path.join(app.getPath('userData'), name);
+  if (Buffer.byteLength(preferred) <= UNIX_SOCKET_PATH_MAX) return preferred;
+  const short = path.join(require('node:os').tmpdir(), 'actionmesh', `${activeProfile.id}-${name}`);
+  fs.mkdirSync(path.dirname(short), { recursive: true, mode: 0o700 });
+  return short;
+}
+
 const PRODUCT = 'ActionMesh';
 const packageMetadata = require('../package.json');
 const VERSION = packageMetadata.version;
@@ -1450,7 +1466,7 @@ app.whenReady().then(async () => {
   // listen is not fatal: the app runs, VoiceOS reports why it is on the deterministic
   // planner, and no model call is silently attempted.
   bridgeToken = crypto.randomBytes(32).toString('base64url');
-  const bridgeSocket = path.join(app.getPath('userData'), 'provider-bridge.sock');
+  const bridgeSocket = bridgeSocketPath('provider-bridge.sock');
   try {
     providerBridge = await startBridge({
       socketPath: bridgeSocket,
@@ -1478,7 +1494,7 @@ app.whenReady().then(async () => {
   // creates that directory before start(), so we create it eagerly here too —
   // the drive bridge must exist when the backend's environment is built.
   browserBridgeToken = crypto.randomBytes(32).toString('base64url');
-  const browserBridgeSocket = path.join(app.getPath('userData'), 'browser-bridge.sock');
+  const browserBridgeSocket = bridgeSocketPath('browser-bridge.sock');
   try {
     fs.mkdirSync(app.getPath('userData'), { recursive: true });
     browserBridge = await startBrowserBridge({
