@@ -51,11 +51,14 @@ def free_port() -> int:
         return int(probe.getsockname()[1])
 
 
+API_KEY = "operator-shared-key-for-acceptance"
+
+
 def req(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", data=data, method=method,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-api-key": API_KEY},
     )
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
@@ -124,9 +127,14 @@ def main() -> int:
         "ACTIONMESH_VOICEOS_DB": os.path.join(data, "voiceos.db"),
         "ACTIONMESH_DATABASE_URL": "sqlite:///" + os.path.join(data, "executions.db"),
         "ACTIONMESH_POLICY_FILE": policy,
-        "ACTIONMESH_DEVICE_ID": "laptop-vantage", "PYTHONPATH": REPO,
+        "ACTIONMESH_DEVICE_ID": "laptop-vantage",
+        # The normal packaged configuration has a shared API key. Vantage must reach the
+        # integration surface with only its Bearer credential, WITHOUT the API key, and
+        # must NOT be able to reach the operator routes. If the old trick of popping the
+        # key were repeated this would be vacuous.
+        "ACTIONMESH_API_KEY": "operator-shared-key-for-acceptance",
+        "PYTHONPATH": REPO,
     }
-    env.pop("ACTIONMESH_API_KEY", None)
     port = free_port()
     backend: subprocess.Popen | None = None
     try:
@@ -183,6 +191,21 @@ def main() -> int:
         check("A3 an unsupported action fails explicitly",
               not getattr(bad, "ok", False), str(getattr(bad, "detail", ""))[:80])
 
+        # Separation: the delegated Bearer must NOT open an operator route. Approvals
+        # without the owner key must be refused even with a valid integration credential.
+        import urllib.request as _u2
+        anon = _u2.Request(f"{base}/approvals", method="GET",
+                           headers={"Authorization": f"Bearer {token}"})
+        try:
+            with _u2.urlopen(anon, timeout=10) as _r:
+                sep_blocked = False
+        except urllib.error.HTTPError as exc:
+            sep_blocked = exc.code in (401, 403)
+        except Exception:
+            sep_blocked = True
+        check("A2b a scoped integration credential cannot reach operator routes",
+              sep_blocked, "approvals refused without the owner key")
+
         # A4: a policy-allowed read-only action runs and returns a receipt.
         ok = client.execute("device.files.info", params={"path": "note.txt"},
                             confirmation_id="c-read")
@@ -204,7 +227,9 @@ def main() -> int:
         # Approve through ActionMesh's own /approvals as the acting identity (the same
         # bearer the request used), so the decision is attributed correctly.
         def cred_req(path, body=None, method="GET"):
-            h = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+            # Approval is an OWNER action: the human at the machine, identified by the
+            # control-plane key — not the delegated integration credential.
+            h = {"Content-Type": "application/json", "x-api-key": API_KEY}
             data = json.dumps(body).encode() if body is not None else None
             r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
                                        method=method, headers=h)
@@ -241,7 +266,7 @@ def main() -> int:
         import urllib.request as _u
         reg = _u.Request(f"{base}/agents/register", method="POST",
                          data=json.dumps({"name": "Vantage dev", "capabilities": []}).encode(),
-                         headers={"Content-Type": "application/json",
+                         headers={"Content-Type": "application/json", "x-api-key": API_KEY,
                                   "Authorization": f"Bearer {token}"})
         try:
             with _u.urlopen(reg, timeout=10) as r:
@@ -250,7 +275,7 @@ def main() -> int:
             pass
         revoke = _u.Request(f"{base}/devices/vantage-dev/revoke", method="POST",
                             data=b"{}",
-                            headers={"Content-Type": "application/json",
+                            headers={"Content-Type": "application/json", "x-api-key": API_KEY,
                                      "Authorization": f"Bearer {token}"})
         revoked = False
         try:

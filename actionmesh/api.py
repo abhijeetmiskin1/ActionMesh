@@ -2152,9 +2152,23 @@ def create_app(
                 # an attacker that a credential or device id they guessed is real.
                 return JSONResponse(status_code=401, content={"detail": "unauthorized"})
         if configured_key and request.url.path != "/health":
-            supplied_key = request.headers.get("x-api-key", "")
-            if not hmac.compare_digest(supplied_key, configured_key):
-                return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+            # The shared API key is the *owner control-plane* secret: it opens every
+            # route. A scoped integration (Vantage, AI Studio) presents a Bearer
+            # credential instead and must not be handed that superset. So a valid Bearer
+            # credential satisfies authentication for the *integration surface only* —
+            # `/vantage/v1/*` — where the route itself then enforces the credential and
+            # the policy engine. Every other path still needs the API key, so a scoped
+            # credential cannot reach the operator routes. An invalid Bearer never
+            # reaches this point (it 401s above), so this cannot be used to skip the key
+            # without a real, unexpired, unrevoked credential.
+            bearer_ok_for_integration = (
+                getattr(request.state, "credential", None) is not None
+                and request.url.path.startswith("/vantage/v1/")
+            )
+            if not bearer_ok_for_integration:
+                supplied_key = request.headers.get("x-api-key", "")
+                if not hmac.compare_digest(supplied_key, configured_key):
+                    return JSONResponse(status_code=401, content={"detail": "unauthorized"})
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
