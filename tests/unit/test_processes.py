@@ -271,9 +271,13 @@ class TestOwnership(_Spawn):
 
     def test_a_child_that_failed_is_reaped_as_terminated_not_exited(self) -> None:
         record = self.start("git", "not-a-command")
+        # A child the kernel reports gone before the loop delivers its code is left
+        # EXITED with exit_code=None ("code unknown") for one reap and then corrected by
+        # the pending-code sweep. So wait for the code to settle, exactly as the sibling
+        # clean-exit test does — the assertion below is unchanged and still strict.
         for _ in range(50):
             self.registry.reap()
-            if record.state != RUNNING:
+            if record.state != RUNNING and record.exit_code is not None:
                 break
             self.await_(asyncio.sleep(0.02))
         self.assertEqual(record.state, TERMINATED)

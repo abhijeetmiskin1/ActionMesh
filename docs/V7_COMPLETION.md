@@ -152,6 +152,14 @@ Two independent reviewer agents this round BOTH read the source with the Read to
 
 **Reviewer 2 (IPC + verification):** `ensurePrivateSocketDir` refuses symlink / non-dir / foreign-uid and chmods 0700 (HOLDS); per-uid socket dir (HOLDS); `all_verified` now requires positive evidence (HOLDS). CONFIRMED residual: create-then-stat TOCTOU between `mkdirSync` and `lstatSync` — FIXED in `d3fefb2` (exclusive leaf create + validate the same lstat).
 
+## Campaign D — guided onboarding + Campaign I review (2026-12-03)
+
+**D02/D03 — starter policy from the UI:** a validated `settings:write-starter-policy` handler lets a first-run owner create a deny-by-default policy with only low-risk read-only file actions, from a Settings button — no hand-written JSON. It filters to a fixed allowlist, never clobbers an existing policy, uses a main-process path, and grants no authority (the backend still decides every action).
+
+**I — independent review (Reviewer 3, source-reading):** all six questions HOLDS with quoted lines (allowlist filter, `default_decision:'deny'`, `app.getPath('userData')` path, exists-check, no authority, renderer list filtered). Not a summary — real citations I spot-checked.
+
+**Flake root-caused and fixed:** `test_processes` intermittently saw `exited` instead of `terminated` because a child the kernel reports gone before the loop delivers its code is `EXITED`/`code=None` for one reap, then corrected by the pending-code sweep. The test now waits for the code to settle (its sibling already did); the strict assertion is unchanged. 0/8 failures under CPU load (was 1/3).
+
 ## Campaign H — temporary-resource lifecycle (2026-12-03)
 
 The historical pile (read-only inventory, no process using any of them): **522 `am-*` dirs, ~7.7 GB** under `$TMPDIR`; dominant families `am-guard`/`am-stage` (desktop build tests), `am-sockdir`/`am-edist` (desktop unit tests), `am-pkg`/`am-rs-live`/`am-mprecon` (acceptance). None active (`pgrep am-pkg|svc.py|uvicorn actionmesh` → 0).
