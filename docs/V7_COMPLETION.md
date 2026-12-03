@@ -152,6 +152,8 @@ Two independent reviewer agents this round BOTH read the source with the Read to
 
 **Reviewer 2 (IPC + verification):** `ensurePrivateSocketDir` refuses symlink / non-dir / foreign-uid and chmods 0700 (HOLDS); per-uid socket dir (HOLDS); `all_verified` now requires positive evidence (HOLDS). CONFIRMED residual: create-then-stat TOCTOU between `mkdirSync` and `lstatSync` — FIXED in `d3fefb2` (exclusive leaf create + validate the same lstat).
 
+**D04 — clean-profile packaged acceptance (VERIFIED_HUMAN-controls on artifact c381348/c6a1213):** a fresh profile (no policy file) → Settings → the real **Create a safe starter policy** button wrote a deny-by-default policy (2 read-only rules) and set `policyFile` → the app's **Restart backend** control reloaded it (`/ready` reports 2 rules) → a `watch_file_present` mission over a real file reached **verdict `met`**, visible in the packaged UI. Setup done through application controls, not by hand-writing JSON. (The read-only observation needs a `device.file.list` consent, granted as the operator.)
+
 ## Campaign D — guided onboarding + Campaign I review (2026-12-03)
 
 **D02/D03 — starter policy from the UI:** a validated `settings:write-starter-policy` handler lets a first-run owner create a deny-by-default policy with only low-risk read-only file actions, from a Settings button — no hand-written JSON. It filters to a fixed allowlist, never clobbers an existing policy, uses a main-process path, and grants no authority (the backend still decides every action).
