@@ -42,6 +42,33 @@ below is historical; work in this ledger is uncommitted until the owner asks to 
    `tests/unit/test_api.py::test_plan_uses_the_model_backed_planner_when_one_is_configured`
    (the injected planner's sync `plan` raises if called on the loop).
 
+5. **Rebuilding a version destroyed its own rollback artifact, and left a stale
+   manifest trap.** The canonical builder writes a version-pinned DMG name, so rebuilding
+   6.8.0 overwrites the previous 6.8.0 DMG in place — and it wrote only a fixed-name
+   `BUILD-MANIFEST-arm64.json`, never the versioned `ActionMesh-6.8.0-arm64.manifest.json`
+   that a prior build had left. After this session's rebuild the versioned manifest still
+   described the *old* commit (`c381348`) with a hash the new DMG no longer had. Fixed in
+   `desktop/scripts/release/build_release.js`: before packaging it copies the existing
+   same-version DMG into `release/archive/` under a hash-keyed name (so the prior build
+   survives a rebuild), writes the manifest under both the fixed name and an immutable
+   per-build name, and deletes a leftover same-version manifest whose hash does not match.
+   Covered by two new `build_release.test.js` cases (`archivePriorArtifact`).
+
+## Release candidate built this session
+
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, SHA-256 `c883afb6…`,
+  built from clean HEAD `0819e855`, tree clean. **Unsigned** (0 Developer ID identities —
+  ad-hoc signature; signing stays the owner's).
+- **Verified packaged == source:** the DMG's `ActionMesh.app` contains the committed code
+  (`async def propose`, `voiceos_planner`, `_host_header` present), and
+  `BUILD-MANIFEST-arm64.json` (head `0819e855`, DMG hash `c883afb6…`) matches the artifact
+  on disk; `bundled_files` hashes equal `files` hashes.
+- **Rollback:** a prior same-version candidate is archived under
+  `release/archive/ActionMesh-6.8.0-<full-sha256>.dmg` (full hash keyed, so builds never
+  collide). The earlier `c381348` artifact (`c6a1213…`) was lost when electron-builder
+  overwrote the same-version path on the first rebuild — the defect this fix closes. A
+  future rollback is "install a DMG from `release/archive/`".
+
 ## Campaign status
 
 | Campaign | Status | Evidence |

@@ -85,7 +85,26 @@ test('a MISSING staged module is rejected', () => {
 // The canonical build must use a verified LOCAL electron distribution rather than
 // re-fetching it (the repeated ECONNRESET failure). These pin the refusal rules so a
 // mismatched or incomplete distribution can never be packaged silently.
-const { resolveLocalElectronDist } = require('./build_release.js');
+const { resolveLocalElectronDist, archivePriorArtifact } = require('./build_release.js');
+
+test('REBUILD: a prior same-version DMG is preserved before it is overwritten', () => {
+  const releaseDir = mkTmp('am-release-');
+  const dmg = path.join(releaseDir, 'ActionMesh-6.8.0-arm64.dmg');
+  fs.writeFileSync(dmg, 'PRIOR-BUILD-BYTES');
+  const archived = archivePriorArtifact(releaseDir, 'ActionMesh', '6.8.0');
+  assert.ok(archived, 'an existing same-version DMG must be archived');
+  assert.ok(fs.existsSync(archived));
+  assert.equal(fs.readFileSync(archived, 'utf8'), 'PRIOR-BUILD-BYTES');
+  assert.ok(archived.includes(path.join('release', 'archive')) || archived.includes('archive'),
+    'the copy lives under release/archive/');
+  // Idempotent: a second call for the same content does not copy again.
+  assert.equal(archivePriorArtifact(releaseDir, 'ActionMesh', '6.8.0'), null);
+});
+
+test('REBUILD: nothing to archive when no same-version DMG exists', () => {
+  const releaseDir = mkTmp('am-release-empty-');
+  assert.equal(archivePriorArtifact(releaseDir, 'ActionMesh', '6.8.0'), null);
+});
 
 function fakeHome({ version, arch = 'arm64', omitExec = false }) {
   const root = mkTmp('am-edist-');

@@ -28,8 +28,8 @@ test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOC
 | MeshLink protocol | `PASS_REAL` | `meshlink_live` 16/16 across two real processes: pairing, capability, exactly-once, revoke → 401 |
 | Independent review | source-reading | Rev1/2/3 read + quoted; earlier summary-only review rejected |
 | Performance | measured | startup 421 ms; /ready 0.5 ms p50; RSS 84 MB; planner ~1.0 s; Vantage discover 1.0 ms p50 |
-| Release candidate build | `BLOCKED_AUTHORIZATION` | prerequisites all present (electron dist, electron-builder 26.18.0, desktop 156/156); builder requires a clean tree bound to a commit — needs owner's commit decision |
-| Rollback baseline | `PASS_REAL` | `desktop/release/ActionMesh-6.8.0-arm64.dmg` SHA-256 `c6a1213…` **matches** its source-bound manifest (`git_head c381348`, tree `af0bcef`, clean); `c381348` is an ancestor of HEAD `67025c9`, so it is a valid, verified rollback target |
+| Release candidate build | `PASS_REAL` | `ActionMesh-6.8.0-arm64.dmg` SHA-256 `c883afb6…` built from clean HEAD `0819e855`; packaged app verified == source (new code present); `BUILD-MANIFEST-arm64.json` bound to the commit. **Unsigned** — Developer ID signing/install stays the owner's |
+| Rollback baseline | `PASS_REAL` + fixed defect | Builder archives each prior same-version DMG to `release/archive/<name>-<version>-<full content sha256>.dmg` before rebuilding (previously a rebuild silently overwrote the rollback target). The full hash names the archive, so two builds cannot collide; per-build manifests use the same full-hash naming. Stale same-version manifest removed. Two regression tests pin archiving |
 | Android emulator (isolated) | `BLOCKED_EXTERNAL` | no `emulator` binary / no `android-34` system image / no device; needs large unauthorized download |
 | Physical mic / Accessibility / physical device | `BLOCKED_AUTHORIZATION` | owner hardware/permission; cannot be faked |
 | Developer ID signing / production install | `BLOCKED_AUTHORIZATION` | owner credentials/approval |

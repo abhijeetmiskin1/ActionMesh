@@ -47,6 +47,27 @@ function sha256File(file) {
 }
 
 /**
+ * Copy the existing same-version DMG into `release/archive/` under a hash-keyed name
+ * before it is overwritten. Returns the archive path, or null if there was nothing to
+ * preserve (or the copy already exists). Keyed by the artifact's own content hash so two
+ * distinct builds never collide, and the pristine prior build survives a rebuild.
+ */
+function archivePriorArtifact(releaseDir, productName, version) {
+  const priorDmg = path.join(releaseDir, `${productName}-${version}-arm64.dmg`);
+  if (!fs.existsSync(priorDmg)) return null;
+  const priorSha = sha256File(priorDmg);
+  const archiveDir = path.join(releaseDir, 'archive');
+  fs.mkdirSync(archiveDir, { recursive: true });
+  // The full content hash names the archive, so two distinct builds can never collide
+  // under one filename. Keyed by content, so re-running against an unchanged prior DMG
+  // is idempotent (the archive already exists and is skipped).
+  const keep = path.join(archiveDir, `${productName}-${version}-${priorSha}.dmg`);
+  if (fs.existsSync(keep)) return null;
+  fs.copyFileSync(priorDmg, keep);
+  return keep;
+}
+
+/**
  * Locate a COMPLETE Electron distribution already on disk for the locked version and
  * arch, or return null. Completeness is checked, not assumed: the dist must contain
  * `Electron.app/Contents/MacOS/Electron`, a `version` file equal to the locked electron
@@ -106,6 +127,15 @@ function main() {
   fs.writeFileSync(path.join(runtimeRoot, 'build-manifest.json'),
     `${JSON.stringify(manifest, null, 2)}\n`);
 
+  // 4b. Preserve the PREVIOUS same-version artifact before electron-builder overwrites
+  //     it. electron-builder writes to a version-pinned filename, so rebuilding 6.8.0
+  //     replaces the earlier 6.8.0 DMG in place; without this, the build you would
+  //     actually roll back to silently disappears when a new candidate ships.
+  const releaseDir = path.join(desktopRoot, 'release');
+  const dmgName = `${pkg.productName}-${pkg.version}-arm64.dmg`;
+  const archived = archivePriorArtifact(releaseDir, pkg.productName, pkg.version);
+  if (archived) process.stdout.write(`archived previous artifact as ${path.basename(archived)}\n`);
+
   // 5. Package.
   //    Prefer an ALREADY-PRESENT, verified Electron distribution over a network fetch.
   //    A transient drop while electron-builder re-downloads the dist aborts packaging
@@ -141,7 +171,7 @@ function main() {
   integrity.verifyPythonParses(path.join(runtimeRoot, 'python', 'bin', 'python3'), runtimeRoot);
 
   // 7. Source-bound release manifest (commit + tree + checksum + signing as reported).
-  const dmg = path.join(desktopRoot, 'release', `${pkg.productName}-${pkg.version}-arm64.dmg`);
+  const dmg = path.join(desktopRoot, 'release', dmgName);
   if (!fs.existsSync(dmg)) throw new Error(`expected DMG not produced: ${dmg}`);
   const signature = capture('codesign', ['-dv', '--verbose=2', appPath], desktopRoot);
   const releaseManifest = {
@@ -158,9 +188,29 @@ function main() {
       detail: signature.slice(-300),
     },
   };
-  fs.writeFileSync(path.join(desktopRoot, 'release', 'BUILD-MANIFEST-arm64.json'),
-    `${JSON.stringify(releaseManifest, null, 2)}\n`);
+
+  // 7a. Write the manifest under two names: the canonical fixed path (always the newest
+  //     artifact) and an immutable per-build path keyed by the DMG hash. A stale
+  //     same-version manifest that no longer matches this artifact is removed rather
+  //     than left on disk describing a build it no longer corresponds to.
+  const manifestJson = `${JSON.stringify(releaseManifest, null, 2)}\n`;
+  fs.writeFileSync(path.join(releaseDir, 'BUILD-MANIFEST-arm64.json'), manifestJson);
+  const perBuild = path.join(releaseDir,
+    `${pkg.productName}-${pkg.version}-${releaseManifest.sha256}.manifest.json`);
+  fs.writeFileSync(perBuild, manifestJson);
+  const staleVersioned = path.join(releaseDir,
+    `${pkg.productName}-${pkg.version}-arm64.manifest.json`);
+  if (fs.existsSync(staleVersioned)) {
+    let staleSha = '';
+    try { staleSha = JSON.parse(fs.readFileSync(staleVersioned, 'utf8')).sha256 || ''; }
+    catch { /* an unreadable stale manifest is removed too */ }
+    if (staleSha !== releaseManifest.sha256) {
+      process.stderr.write(`removing stale same-version manifest ${path.basename(staleVersioned)}\n`);
+      fs.unlinkSync(staleVersioned);
+    }
+  }
   process.stdout.write(`OK ${path.basename(dmg)} sha256=${releaseManifest.sha256} head=${head.slice(0, 12)}\n`);
+  process.stdout.write(`   manifest: ${path.basename(perBuild)}\n`);
 }
 
 if (require.main === module) {
@@ -172,4 +222,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { resolveLocalElectronDist };
+module.exports = { resolveLocalElectronDist, archivePriorArtifact, sha256File };
