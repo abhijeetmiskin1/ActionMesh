@@ -10,6 +10,7 @@
  * the safe reading of a directory somebody else may have touched is to not use it.
  */
 const fs = require('node:fs');
+const path = require('node:path');
 
 function ensurePrivateSocketDir(dir, { getuid = process.getuid } = {}) {
   let stat;
@@ -17,9 +18,25 @@ function ensurePrivateSocketDir(dir, { getuid = process.getuid } = {}) {
     stat = fs.lstatSync(dir);
   } catch (error) {
     if (!error || error.code !== 'ENOENT') throw error;
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Ensure the PARENT exists (a trusted system temp root), then create the leaf
+    // atomically and exclusively. The leaf is not `recursive` on purpose: that is what
+    // makes EEXIST meaningful (another process won the race) rather than silently
+    // adopting whatever is already there.
+    fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+    // Create atomically with 0700. `mkdir` is exclusive: if another process races us
+    // and creates the dir first, it throws EEXIST and we fall through to validating
+    // *their* directory below rather than silently adopting a symlink or a widened dir.
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (mkdirError) {
+      if (!mkdirError || mkdirError.code !== 'EEXIST') throw mkdirError;
+    }
     stat = fs.lstatSync(dir);
   }
+  // Re-read immediately before use, and validate on the same lstat we bind against.
+  // A directory swapped for a symlink between create and this stat is caught here; the
+  // residual window is the stat→listen gap, which the socket-library bind would then
+  // fail on (EADDRINUSE/ENOTDIR) rather than place a socket where an attacker chose.
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error(`refusing to use a non-directory socket path: ${dir}`);
   }
