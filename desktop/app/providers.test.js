@@ -844,3 +844,43 @@ test('a provider that reports no usage yields null, not zero', async () => {
   assert.equal(out.state, 'ok');
   assert.equal(out.usage, null, 'absent usage must not read as "spent nothing"');
 });
+
+test('openai_compatible retries json_object as text when the server rejects it', async () => {
+  // Some OpenAI-compatible servers (this build of LM Studio) answer 400 to
+  // response_format json_object and accept only json_schema/text. The schema is in the
+  // prompt, so a text retry is still schema-directed; this pins that fallback so real
+  // local inference does not fail on the newline-free request.
+  const calls = [];
+  const replies = [
+    { kind: 'response', status: 400, body: JSON.stringify({ error: "'response_format.type' must be 'json_schema' or 'text'" }) },
+    { kind: 'response', status: 200, body: JSON.stringify({ choices: [{ message: { content: JSON.stringify(PLAN_ANSWER) } }] }) },
+  ];
+  let i = 0;
+  const okRequest = fakeRequest(ok(JSON.stringify({ choices: [{ message: { content: JSON.stringify(PLAN_ANSWER) } }] })), []);
+  const request = (options, onResponse) => {
+    calls.push(options);
+    if (i === 0) {
+      i += 1;
+      const noop = { on() { return noop; }, write(b) { options.body = b; }, end() {}, destroy() {} };
+      setImmediate(() => {
+        const listeners = {};
+        const res = { statusCode: 400, setEncoding() {}, on(e, h) { listeners[e] = h; return res; } };
+        onResponse(res);
+        if (listeners.data) listeners.data(JSON.stringify({ error: "must be 'json_schema' or 'text'" }));
+        if (listeners.end) listeners.end();
+      });
+      return noop;
+    }
+    i += 1;
+    return okRequest(options, onResponse);
+  };
+  const out = await providers.generate(
+    { provider: 'openai_compatible', model: 'm', apiKey: '', baseUrl: 'http://127.0.0.1:1234/v1' },
+    PLAN_REQUEST,
+    { request },
+  );
+  assert.equal(calls.length, 2, 'the json_object request was retried once');
+  assert.equal(JSON.parse(calls[0].body).response_format.type, 'json_object');
+  assert.equal(JSON.parse(calls[1].body).response_format.type, 'text');
+  assert.equal(out.state, 'ok');
+});

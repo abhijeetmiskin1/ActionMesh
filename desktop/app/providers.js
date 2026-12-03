@@ -1085,23 +1085,39 @@ async function generate(config, request, options = {}) {
     if (!baseUrl) return generationResult('not_configured', 'Enter the endpoint base URL.');
     const endpoint = compatibleEndpoint(baseUrl);
     if (endpoint.error) return generationResult('provider_unavailable', endpoint.error);
+    const body = {
+      model: chosen,
+      max_tokens: maxTokens,
+      messages: [
+        { role: 'system', content: systemText + '\nJSON Schema: ' + JSON.stringify(schema) },
+        { role: 'user', content: user },
+      ],
+      response_format: { type: 'json_object' },
+      stream: false,
+    };
     probe = await post(
       endpoint.url,
       compatibleHeaders(apiKey),
-      {
-        model: chosen,
-        max_tokens: maxTokens,
-        messages: [
-          { role: 'system', content: systemText + '\nJSON Schema: ' + JSON.stringify(schema) },
-          { role: 'user', content: user },
-        ],
-        response_format: { type: 'json_object' },
-        stream: false,
-      },
+      body,
       timeoutSeconds,
       requestImpl,
       MAX_GENERATION_BODY,
     );
+    // Some OpenAI-compatible servers (this build of LM Studio among them) accept only
+    // `json_schema` or `text` for response_format and answer 400 to `json_object`. The
+    // JSON schema is already in the system prompt, so a plain-text request is still
+    // schema-directed and the extractor parses the same object; only the server's
+    // strict-enforcement hint is lost. Retry once, only for that specific rejection.
+    if (probe.kind === 'response' && probe.status === 400) {
+      probe = await post(
+        endpoint.url,
+        compatibleHeaders(apiKey),
+        { ...body, response_format: { type: 'text' } },
+        timeoutSeconds,
+        requestImpl,
+        MAX_GENERATION_BODY,
+      );
+    }
   } else {
     return generationResult('provider_unavailable', 'This provider is not implemented.');
   }
