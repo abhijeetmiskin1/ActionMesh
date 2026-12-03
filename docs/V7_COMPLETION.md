@@ -1,3 +1,27 @@
+## Acceptance matrix (final, truthful)
+
+| Gate | State | Evidence |
+|---|---|---|
+| Default-deny startup | `VERIFIED_PACKAGED` | packaged `/ready` denies; onboarding states it |
+| Owner auth (API key) | `VERIFIED_PACKAGED` | `/approvals` 401 without key in shipped bundle |
+| Scoped Vantage auth | `VERIFIED_LIVE` | 12/12 with API key enabled; scoped Bearer can't reach operator routes |
+| Vantage discovery/execution/revoke | `VERIFIED_LIVE` | Vantage's own client 12/12 (issued dev credential) |
+| AI Studio text inference | `VERIFIED_LIVE` (reuse) | OpenAI-compatible transport, real mist-8b, state ok |
+| AI Studio gateway | `BLOCKED_EXTERNAL` | 17802 returns 401; needs owner token |
+| Three-product gateway workflow | `BLOCKED_EXTERNAL` | depends on gateway token |
+| Guided onboarding → first verified action | `VERIFIED_HUMAN`-controls | fresh profile → starter policy → restart → mission `met` on artifact c381348 |
+| Real model planning | `VERIFIED_LIVE` | real mist-8b; NL holdout 1 model / 4 refusal / 3 deterministic |
+| Real model → real effect | `VERIFIED_LIVE` | real file read/create/process, simulated=false, 8/8 |
+| Autonomous recovery / no duplicate | `VERIFIED_LIVE` | redundant_proposal_live 16/16 |
+| Verification semantics | `VERIFIED_UNIT` | all_verified empty-set fixed, 5 tests |
+| Socket security | `VERIFIED_UNIT` | refuse symlink/non-dir/foreign-uid; TOCTOU hardened |
+| Temp lifecycle | prevention `VERIFIED` | delta 0; historical cleanup not performed (denied) |
+| Independent review | source-reading | Rev1/2/3 read + quoted; earlier summary-only review rejected |
+| Performance | measured | startup 421 ms; /ready 0.5 ms p50; RSS 84 MB; planner ~1.0 s; Vantage discover 1.0 ms p50 |
+| Android/MeshLink emulator | `BLOCKED_EXTERNAL` | adb present, no AVD/device |
+| Physical mic / Accessibility / physical device | `BLOCKED_EXTERNAL` | owner hardware/permission |
+| Developer ID signing / production install | `BLOCKED_EXTERNAL` | owner credentials/approval |
+
 # V7 completion tracker
 
 One authoritative record of what is actually done. `IMPLEMENTED` is never `ACCEPTED`.
