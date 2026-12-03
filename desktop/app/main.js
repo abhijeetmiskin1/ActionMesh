@@ -47,12 +47,38 @@ const { UiReadiness } = require('./ui_readiness');
 // preferred path is too long, fall back to the system temp dir, which is short; the
 // resulting path is what both processes are told, so nothing else needs to know.
 const UNIX_SOCKET_PATH_MAX = 103;
+function socketPathLength(absolute) {
+  // macOS reports the bound path via its realpath (/tmp -> /private/tmp, and $TMPDIR
+  // often resolves into /private/var/...), and that resolved length is what the
+  // kernel checks. Measure the resolved form so the estimate matches the bind.
+  let resolved = absolute;
+  try {
+    let probe = path.dirname(absolute);
+    while (probe !== path.dirname(probe) && !fs.existsSync(probe)) probe = path.dirname(probe);
+    resolved = path.join(fs.realpathSync(probe), path.basename(absolute));
+  } catch { /* fall back to the unresolved path */ }
+  return Buffer.byteLength(resolved);
+}
 function bridgeSocketPath(name) {
-  const preferred = path.join(app.getPath('userData'), name);
-  if (Buffer.byteLength(preferred) <= UNIX_SOCKET_PATH_MAX) return preferred;
-  const short = path.join(require('node:os').tmpdir(), 'actionmesh', `${activeProfile.id}-${name}`);
-  fs.mkdirSync(path.dirname(short), { recursive: true, mode: 0o700 });
-  return short;
+  // Candidate bases, shortest last: the profile dir (keeps the socket beside its data),
+  // then the system temp dir, then /tmp (which resolves to the short /private/tmp on
+  // macOS). Pick the first whose resolved path fits the kernel limit.
+  const candidates = [
+    path.join(app.getPath('userData'), name),
+    path.join(require('node:os').tmpdir(), 'actionmesh', `${activeProfile.id}-${name}`),
+    path.join('/tmp', 'actionmesh', `${activeProfile.id}-${name}`),
+  ];
+  for (const candidate of candidates) {
+    if (socketPathLength(candidate) <= UNIX_SOCKET_PATH_MAX) {
+      fs.mkdirSync(path.dirname(candidate), { recursive: true, mode: 0o700 });
+      return candidate;
+    }
+  }
+  // Nothing fits (a pathological short-tmp system): use the shortest candidate and let
+  // startBridge surface the honest EINVAL rather than guessing further.
+  const fallback = candidates[candidates.length - 1];
+  fs.mkdirSync(path.dirname(fallback), { recursive: true, mode: 0o700 });
+  return fallback;
 }
 
 const PRODUCT = 'ActionMesh';
