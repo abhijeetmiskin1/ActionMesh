@@ -6,6 +6,24 @@ required to resume.
 
 **Branch:** `main` · **Last verified commit:** see `git log`
 
+## Current release candidate (2026-12-04)
+
+- **Source:** HEAD `1db2099337140985a0f6cf1b62800e411e328ade`, tree clean (plus the
+  acceptance driver `desktop/scripts/packaged-acceptance.js`).
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, SHA-256
+  `03b743967c7c4a4fab3c5c6b508d3febc5e8aa60ac03e20beb8f676ea0987e3b`, **unsigned**
+  (ad-hoc). Prior candidate archived intact at
+  `release/archive/ActionMesh-6.8.0-c883afb6…dmg`; both DMGs `hdiutil verify` VALID.
+- **Packaged acceptance:** 26/26 against the DMG-extracted bundle — typed VoiceOS
+  proposes without running, a HIGH-risk file create parks, the real Approvals button
+  approves it, exactly one OS-observed effect, `observed_state` verification, audit
+  chain passes, state survives a backend restart, clean shutdown.
+- **Suites:** backend 2801 passed / 19 skipped / 1029 subtests; security 226; ruff +
+  mypy clean; desktop 289 pass.
+- **Still owner-only:** Developer ID signing/notarization/install, physical mic +
+  Accessibility, a real second Android device, and the destructive temp cleanup
+  (≈8 GB) — all recorded in `docs/project/COMPLETION_LEDGER.md`.
+
 ## Where the work stands
 
 Verified live (real OS, real engine, no test harness constructing anything):

@@ -12,27 +12,35 @@ test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOC
 | AI Studio text inference | `PASS_REAL` | OpenAI-compatible transport + first-generation local model answer |
 | AI Studio gateway auth matrix | `PASS_REAL` (was BLOCKED_EXTERNAL) | 6/6 on **17801**: missing/invalid/wrong/valid bearer, `/api/status`, `/api/whoami`, `/api/jobs` no-auth → 401; master=true. Token never printed, auth never disabled |
 | AI Studio authenticated job | `PASS_REAL` | `POST /api/jobs` chat → COMPLETED, output `pong` |
-| Three-product workflow (AM→AI Studio gateway→model→executor) | `PASS_REAL` (model leg) / partial | Planner reached the model through the gateway and proposed `device.files.create{path,content}`. Full file-effect leg needs a resident admittable model (LM Studio stopped mid-session) |
+| Three-product workflow (AM→AI Studio gateway→model→executor) | `PASS_REAL` (model leg) / `BLOCKED_EXTERNAL` (effect leg) | This session: the gateway answered `/v1/models` 200 with 10 models, but the managed gateway refused every planner model on memory (real admission control). The earlier model-leg pass through the gateway stands; the full file-effect leg again needs an admittable model resident — nothing faked |
 | Guided onboarding → first verified action | `PASS_REAL` (human-in-loop) | fresh profile → starter policy → restart → mission `met` on artifact c381348 |
 | Real model planning | `PASS_REAL` | NL holdout; model proposes registered actions |
 | Real model → real effect | `PASS_REAL` | real file read/create/process, `simulated=false`, 8/8 |
-| Campaign J — mission detection | `PASS_REAL` | managed `proc_0001..0005`, `met`→`violated` on `time.monotonic()`: p50 0.976 s, p95 1.092 s, max 1.092 s; unmanaged listener never `met` |
+| Campaign J — mission detection | `PASS_REAL` | managed `proc_0001..0005`, `met`→`violated` on `time.monotonic()`: p50 0.99 s, p95 0.996 s, max 0.996 s; unmanaged listener never `met` |
 | Campaign E05 — classifier + dataset | `PASS_LOCAL` | `e05.py` 6 labels, 16-intent frozen dataset, 16 regression tests |
-| Campaign E05 — live distribution | `BLOCKED_EXTERNAL` | LM Studio stopped (owner closed; clean log); `nl_holdout_live.py` skips cleanly |
+| Campaign E05 — live distribution | `PASS_REAL` | LM Studio up; `nl_holdout_live.py` over the 8-intent holdout: 4 MODEL_PROPOSAL, 1 DETERMINISTIC, 3 ERROR; expected-action 1/2. Reported as a distribution, not tuned |
 | Autonomous recovery / no duplicate | `PASS_REAL` | `redundant_proposal_live` 16/16 |
 | Verification semantics | `PASS_LOCAL` | `all_verified` empty-set fixed; 5 tests |
 | Transport RFC 9110 Host header | `PASS_LOCAL` | port now in `Host`; fixed 421 on the gateway path; 16 transport tests |
 | Planner catalogue carries param keys | `PASS_LOCAL` | required names (not values) sent; model now plans parameterised actions; regression test |
 | Socket security | `PASS_LOCAL` | refuse symlink/non-dir/foreign-uid; TOCTOU hardened |
-| Temp lifecycle | prevention `PASS_LOCAL` / cleanup `BLOCKED_AUTHORIZATION` | dry-run tool + inventory; 447 items ≈8 GB reclaimable; destructive `--execute` awaits owner |
+| Temp lifecycle | prevention `PASS_LOCAL` / cleanup `BLOCKED_AUTHORIZATION` | dry-run tool + inventory; this session 459 matched / 455 deletable ≈8 GB reclaimable; destructive `--execute` awaits owner |
 | MeshLink protocol | `PASS_REAL` | `meshlink_live` 16/16 across two real processes: pairing, capability, exactly-once, revoke → 401 |
 | Independent review | source-reading | Rev1/2/3 read + quoted; earlier summary-only review rejected |
 | Performance | measured | startup 421 ms; /ready 0.5 ms p50; RSS 84 MB; planner ~1.0 s; Vantage discover 1.0 ms p50 |
-| Release candidate build | `PASS_REAL` | `ActionMesh-6.8.0-arm64.dmg` SHA-256 `c883afb6…` built from clean HEAD `0819e855`; packaged app verified == source (new code present); `BUILD-MANIFEST-arm64.json` bound to the commit. **Unsigned** — Developer ID signing/install stays the owner's |
-| Rollback baseline | `PASS_REAL` + fixed defect | Builder archives each prior same-version DMG to `release/archive/<name>-<version>-<full content sha256>.dmg` before rebuilding (previously a rebuild silently overwrote the rollback target). The full hash names the archive, so two builds cannot collide; per-build manifests use the same full-hash naming. Stale same-version manifest removed. Two regression tests pin archiving |
+| Release candidate build | `PASS_REAL` | `ActionMesh-6.8.0-arm64.dmg` SHA-256 **`03b74396…`** built from clean HEAD `1db2099`; packaged `runtime/app` hash-equals source for the changed modules; `BUILD-MANIFEST-arm64.json` bound to the commit. **Unsigned** — Developer ID signing/install stays the owner's |
+| Packaged candidate launch | `PASS_REAL` | `desktop/scripts/packaged-acceptance.js` **26/26** against the DMG-extracted bundle: typed VoiceOS proposes and runs nothing; HIGH-risk file create parks, real Approvals button approves, exactly one OS-observed effect, `observed_state` verification, audit, restart persistence, clean shutdown |
+| Rollback baseline | `PASS_REAL` + fixed defect | Builder archives each prior same-version DMG to `release/archive/<name>-<version>-<full content sha256>.dmg` before rebuilding (previously a rebuild silently overwrote the rollback target). The full hash names the archive, so two builds cannot collide; per-build manifests use the same full-hash naming. Stale same-version manifest removed. Two regression tests pin archiving. This session: prior `c883afb6…` archived intact, both DMGs `hdiutil verify` VALID |
 | Android emulator (isolated) | `BLOCKED_EXTERNAL` | no `emulator` binary / no `android-34` system image / no device; needs large unauthorized download |
 | Physical mic / Accessibility / physical device | `BLOCKED_AUTHORIZATION` | owner hardware/permission; cannot be faked |
 | Developer ID signing / production install | `BLOCKED_AUTHORIZATION` | owner credentials/approval |
+
+**Latest measurement (this session, HEAD `1db2099`):** backend
+**2801 passed, 19 skipped, 0 failed, 1029 subtests** (`pytest tests -q`, 94.9 s);
+security suite **226 passed**; ruff clean (150 files); mypy clean; desktop
+**289 pass / 0 fail**; packaged candidate **26/26**. The 19 skips are 15 live tests
+gated behind `ACTIONMESH_LIVE_ACCEPTANCE=1`, 3 needing a macOS Accessibility tree,
+and 1 env-config; none are failures.
 
 # V7 completion tracker
 

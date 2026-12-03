@@ -205,6 +205,33 @@ sha `94fa3e5`): `/voiceos/status` reports `mode: ai_model` / `openai_compatible`
 and a real `/voiceos/messages` turn recorded a **successful** model call (requests 1,
 failures 0, 0.818s) whose answer was a real proposal — not the deterministic fallback.
 
+## B9 — Packaged candidate re-acceptance (2026-12-04)
+
+Ran against the rebuilt artifact `ActionMesh-6.8.0-arm64.dmg`
+(SHA-256 `03b74396…`, HEAD `1db2099`), extracted from the DMG and launched in a
+disposable profile — never the installed app.
+
+| Step | Result |
+|---|---|
+| Mount read-only, verify bundle, copy to `$TMPDIR` | PASS — `CFBundleIdentifier com.actionmesh.voiceos`, version 6.8.0, arm64, bundled Python 3.12.16 |
+| Launch via `acceptance_harness.js` (packaged identity, bundled python, backend, renderer) | PASS |
+| `/ready` deny-by-default before any policy | PASS (`configured=false`) |
+| Real Settings form: save policy file + keep laptop agent on; restart backend | PASS (4 rules applied, agent `laptop-1` online) |
+| Typed VoiceOS turn ("list files in .") | PASS — proposed `device.file.list`, **ran nothing** |
+| HIGH-risk `device.files.create` | PASS — parked `waiting_permission`; real Approvals card; **Approve this action** dispatched |
+| Effect on disk | PASS — exactly one file, exactly the requested bytes |
+| Independent verification | PASS — `verified=true`, `method=observed_state`, provider `laptop`, `simulated=false` |
+| Audit | PASS — chain verifies (17 records), run present |
+| Restart persistence | PASS — record, audit chain and file survive |
+| Shutdown | PASS — owned backend exited, debug port and backend port released |
+
+26/26 checks. Full log evidence is reproducible by running
+`node desktop/scripts/packaged-acceptance.js --app <ActionMesh.app> --profile <tmpdir>`.
+
+**Follow-ups (owner-only, unchanged):** Developer ID signing/install; physical mic,
+Accessibility and a real second device; the ≈8 GB temp cleanup; and a model admittable
+by the AI Studio gateway for the three-product effect leg.
+
 ---
 
 ## Consolidated authorization request (select any — each is independent)
