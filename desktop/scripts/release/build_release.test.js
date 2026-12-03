@@ -9,8 +9,22 @@ const test = require('node:test');
 
 const integrity = require('../bundle_integrity.js');
 
+// Remove every disposable dir these tests create, so a run leaves no am-guard-*,
+// am-stage-* or am-edist-* residue behind (lifecycle bug found in Campaign H).
+const createdDirs = [];
+test.after(() => {
+  for (const dir of createdDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+});
+function mkTmp(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  createdDirs.push(dir);
+  return dir;
+}
+
 function tempRepo() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-guard-'));
+  const root = mkTmp('am-guard-');
   // Lay out the same repo-relative paths sourceManifest reads, with known content.
   for (const rel of integrity.PYTHON_FILES) {
     const full = path.join(root, rel);
@@ -26,7 +40,7 @@ function tempRepo() {
 }
 
 function stageInto(root) {
-  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'am-stage-'));
+  const staging = mkTmp('am-stage-');
   for (const rel of integrity.PYTHON_FILES) {
     // Mirror stagedPythonPath: desktop/<x> -> <x>, everything else -> app/<rel>.
     const mapped = rel.startsWith('desktop/') ? rel.slice('desktop/'.length) : `app/${rel}`;
@@ -74,7 +88,7 @@ test('a MISSING staged module is rejected', () => {
 const { resolveLocalElectronDist } = require('./build_release.js');
 
 function fakeHome({ version, arch = 'arm64', omitExec = false }) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-edist-'));
+  const root = mkTmp('am-edist-');
   const desktop = path.join(root, 'desktop');
   const dist = path.join(desktop, 'node_modules', 'electron', 'dist');
   fs.mkdirSync(path.join(desktop, 'node_modules', 'electron'), { recursive: true });
