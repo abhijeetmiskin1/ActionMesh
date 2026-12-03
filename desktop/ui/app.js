@@ -6762,6 +6762,21 @@ function wire() {
 
   // Settings
   on('settingsSave', 'click', (event) => { event.preventDefault(); saveSettings(); });
+  // Write a validated starter policy the owner can read/edit. Low-risk read-only file
+  // actions only; the backend still decides every action and defaults to deny.
+  on('writeStarterPolicy', 'click', async (event) => {
+    event.preventDefault();
+    const status = byId('starterPolicyStatus');
+    if (!bridge || typeof bridge.writeStarterPolicy !== 'function') return;
+    const result = await bridge.writeStarterPolicy({
+      actions: ['device.files.info', 'device.files.list'],
+    });
+    if (status) {
+      status.textContent = result && result.ok
+        ? `Starter policy ${result.existing ? 'already existed' : 'created'} at ${result.path}. Restart the backend to apply it.`
+        : `Not created: ${(result && result.error) || 'unknown error'}`;
+    }
+  });
   // Appearance previews as soon as it is picked (the point of a theme picker is to see
   // it); it is persisted only by Save. Reset re-reads the saved snapshot and repaints.
   on('setAppearance', 'change', (event) => {

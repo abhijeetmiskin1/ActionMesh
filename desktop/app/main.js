@@ -901,6 +901,37 @@ function registerIpc() {
     }
   });
 
+  // The owner's explicit, auditable act of creating a *starter* action policy. Without
+  // this a first-run user is stranded at deny-all unless they hand-write JSON. It is
+  // still the owner's policy file that the backend reads — we never add authority here,
+  // only write a small, validated starting point the owner can read and edit. The rules
+  // are exactly the LOW-risk read-only actions onboarding offers, with a deny default.
+  ipcMain.handle('settings:write-starter-policy', (_event, payload) => {
+    const requested = Array.isArray(payload && payload.actions) ? payload.actions : [];
+    const ALLOWED = new Set(['device.files.info', 'device.files.list', 'device.files.search']);
+    const actions = requested.filter((a) => typeof a === 'string' && ALLOWED.has(a));
+    if (!actions.length) {
+      return { ok: false, error: 'Choose at least one read-only capability to allow.' };
+    }
+    const policyPath = path.join(app.getPath('userData'), 'policy.json');
+    // Refuse to clobber a policy the owner already has: point at it instead.
+    if (fs.existsSync(policyPath)) {
+      settings.update({ policyFile: policyPath });
+      return { ok: true, path: policyPath, existing: true };
+    }
+    const policy = {
+      default_decision: 'deny',
+      rules: actions.map((action) => ({ action, decision: 'allow' })),
+    };
+    try {
+      fs.writeFileSync(policyPath, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+    } catch (error) {
+      return { ok: false, error: 'The starter policy could not be written.' };
+    }
+    settings.update({ policyFile: policyPath });
+    return { ok: true, path: policyPath, existing: false };
+  });
+
   ipcMain.handle('api:request', async (_event, request) => {
     try {
       const normalized = request || {};

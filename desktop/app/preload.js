@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld('actionmesh', {
 
   // settings and native credential storage
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
+  // Write a validated starter action policy (owner's explicit act; low-risk read-only).
+  writeStarterPolicy: (payload) => ipcRenderer.invoke('settings:write-starter-policy', payload),
 
   // AI provider — narrowly scoped. There is no `getKey`: a key can be set, tested,
   // and removed from here, and never read back into the page.

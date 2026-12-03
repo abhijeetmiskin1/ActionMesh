@@ -1117,6 +1117,10 @@
             <label class="field">Policy file (absolute path to a JSON policy you own; empty = deny everything)
               <input id="setPolicyFile" autocomplete="off" spellcheck="false">
             </label>
+            <div class="btn-row">
+              <button id="writeStarterPolicy" class="btn small ghost" type="button">Create a safe starter policy (read-only file access)</button>
+            </div>
+            <p id="starterPolicyStatus" class="fine" role="status"></p>
             <label class="check"><input type="checkbox" id="setAllowShell"> Allow shell execution</label>
             <label class="check"><input type="checkbox" id="setAllowDesktop"> Allow screen capture and accessibility (this desktop)</label>
             <label class="check"><input type="checkbox" id="setAllowBrowser"> Allow the browser drive (this desktop)</label>
