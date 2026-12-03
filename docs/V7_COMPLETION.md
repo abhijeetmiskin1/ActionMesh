@@ -99,6 +99,14 @@ failure after recovery is still allowed to park (then rejected, no external effe
 Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
 blocks regardless of elapsed time, settled does not block).
 
+## Packaged acceptance (artifact 4643464 / 9da5ecd, 2026-12-03)
+
+Launched the exact built artifact in an isolated profile with the **API key enabled** and the laptop agent on:
+
+- `/vantage/v1/discover` → `ok`, **52 capabilities** served from the bundled backend;
+- `/approvals` with **no key → 401** — the scoped-vs-owner distinction holds in the shipped bundle;
+- a `watch_file_present` mission was created through the real route. It stayed `unknown` because the isolated profile granted no `device.file.list` consent — expected fail-closed, not a defect. Real file observation is covered live by `real_provider_live.py` (8/8).
+
 ## Evidence reconciliation (corrected claims, 2026-12-03)
 
 Explicit levels, so a weaker prove is never quoted as a stronger one:
