@@ -99,7 +99,19 @@ failure after recovery is still allowed to park (then rejected, no external effe
 Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
 blocks regardless of elapsed time, settled does not block).
 
+## V7.6 follow-on campaigns (2026-12-03)
+
+| Campaign | Result | Evidence |
+|---|---|---|
+| **A — Vantage interop contract** | `VERIFIED_LIVE` | Real Vantage client (`jarvis.interop.actionmesh` under its own venv, isolated profile) → live ActionMesh backend: **11/11** (`vantage_live.py`). Discovery of 50 caps, uncredentialed rejection, unsupported refusal, permitted execution with receipt, risk-gated park→approve→one effect, revocation→401. New `/vantage/v1/discover` + `/vantage/v1/execute` translate Vantage's envelope onto the one pipeline (no second engine; body cannot carry grants/policy/risk). |
+| **G — socket security** | `VERIFIED_UNIT` | `ensurePrivateSocketDir` refuses symlink / non-dir / foreign-owner and tightens to 0700; per-uid private fallback dir instead of shared `/tmp/actionmesh`. 5 tests. |
+| **D — real model→verified action** | `VERIFIED_LIVE` | `model_lifecycle_live.py` **7/7` against real `mist-8b`: two intents the model answers differently from the rule planner (`reminder.create`, `calendar.create`; rules say `device.notify`) → registry/policy validated → executed → **independently verified** (`success`, `verified=True`); an unimplemented native-app proposal is dropped, never run. |
+| **F — recovery correctness** | `VERIFIED_LIVE` (preserved) | `redundant_proposal_live.py` **16/16**: one dispatch, `repairs=1`, `met`, no redundant proposal while verifying, genuine new failure still parks. `dispatches` reported separately from `repairs`. |
+| **J — security review** | `HOLDS` (verified from source) | Agent reviewer admitted it did not read the code, so its output was rejected. I verified directly: `_context` refuses body `grants`/`policy` (api.py:379,381); `vantage_execute` derives the actor from the credential and passes only `{"intent"}` to `_context`; `vantage_compat` carries no `risk_level`/`grants`/`policy`. `tests/security` 226 passed. |
+
 ## Real packaged UI acceptance (mouse/click-driven, 2026-12-03)
+
+
 
 The earlier packaged runs drove the backend the shell proxies. This pass drove the
 **actual packaged renderer** through Chrome DevTools Protocol (`--remote-debugging-port`,
