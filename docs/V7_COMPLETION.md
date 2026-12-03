@@ -99,6 +99,23 @@ failure after recovery is still allowed to park (then rejected, no external effe
 Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
 blocks regardless of elapsed time, settled does not block).
 
+## Evidence reconciliation (corrected claims, 2026-12-03)
+
+Explicit levels, so a weaker prove is never quoted as a stronger one:
+
+| Claim | Corrected classification | Basis |
+|---|---|---|
+| Local model answers a planning intent | `REAL_MODEL_INFERENCE` | live `mist-8b` via `openai_compatible` |
+| Reminder/calendar action executed (prior) | `REAL_MODEL_SIMULATED_EXECUTION` — **not** a real external reminder/event | mock providers |
+| File read / file create / managed process | `REAL_MODEL_REAL_EXECUTION` (file+process workflows drive the real laptop provider; `simulated=false`; effect verified on disk / HTTP) | `real_provider_live.py` 8/8 |
+| Vantage discovery/execution | `LIVE_ISOLATED_CLIENT` — Vantage's real client, **issued pairing credential**, isolated backend with the **API key ENABLED**; not a production Vantage deployment | `vantage_live.py` 12/12 |
+| Packaged `/vantage/v1/discover` | `VERIFIED_PACKAGED_DISCOVERY` (ok, caps listed) | packaged probe |
+| Packaged delegated effect | **not claimed** — the packaged execute refused an unregistered capability honestly | — |
+| Previous security review | **INVALID / rejected** (reviewer admitted it did not read source) | replaced by two source-reading reviewers |
+| AI Studio / physical mic / physical device / Accessibility / human UI | `BLOCKED_EXTERNAL` | need owner hardware/permission/credential |
+
+The mock reminder/calendar run is retained as valid evidence of model participation, structured proposal, policy and provider-path execution — but explicitly NOT of a real external reminder or calendar event.
+
 ## Measured performance (Campaign L, 2026-12-03)
 
 Measured on this Apple Silicon machine, backend 0.2.0 via uvicorn, disposable profile;
