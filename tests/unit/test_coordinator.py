@@ -335,3 +335,44 @@ class TestAnInProgressAttemptSuppressesARepeatProposal(Case):
         loaded = self.store.get_mission("m1")
         assert loaded is not None
         self.assertIn("in progress", loaded[0].reason)
+
+class TestARecoveredRepairDoesNotLeaveAStaleReason(Case):
+    """A `met` verdict must not be shown next to 'observed as not holding'."""
+
+    def test_an_autonomous_recovery_replaces_the_violation_reason(self) -> None:
+        from types import SimpleNamespace
+
+        from actionmesh.voiceos.recovery import RecoveryState
+
+        class _Runner:
+            def attempt_now(self, mission, proposal):
+                # The real runner reserves budget (increments repairs) before dispatch;
+                # mirror that so the test exercises the same post-dispatch path.
+                mission.repairs += 1
+                return SimpleNamespace(state=RecoveryState.RECOVERED,
+                                       detail="http_service observed as not holding")
+
+        m = self.mission(recovery=RecoveryPolicy.PREAUTHORIZED_BOUNDED_REPAIR,
+                         max_repairs=2, resources=("svc",),
+                         success_conditions=({"kind": "http_service"},))
+        self.due(m)
+        coord = Coordinator(
+            self.store,
+            observer=lambda mm: ObservationResult(Verdict.VIOLATED, reason="down",
+                                                   fault="service_unreachable"),
+            clock=lambda: self.now,
+            recovery=_Runner(),
+            # Approve every candidate capability so the runner path is actually reached
+            # (otherwise the mission escalates with "no capability" and this is vacuous).
+            known=lambda action_type: True,
+            # And supply arguments, or propose() skips every candidate and returns None.
+            resolve_target=lambda mission, action_type: (
+                {"name": "svc", "command": "python3", "arguments": [], "port": 1}
+            ),
+        )
+        coord.cycle()
+        loaded = self.store.get_mission("m1")
+        assert loaded is not None
+        self.assertGreaterEqual(loaded[0].repairs, 1, "the runner path must have run")
+        self.assertNotIn("observed as not holding", loaded[0].reason)
+        self.assertIn("healthy", loaded[0].reason)

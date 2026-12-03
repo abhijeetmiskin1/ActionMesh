@@ -412,6 +412,15 @@ class Coordinator:
             return
         attempt = self.recovery.attempt_now(mission, proposal)
         mission.reason = attempt.detail or mission.reason
+        if attempt.state is RecoveryState.RECOVERED:
+            # A synchronous repair that recovered has already been re-observed as met.
+            # The attempt's own detail still names the fault it answered; leaving that as
+            # the mission's reason made the UI show "observed as not holding" next to a
+            # `met` verdict. Say what is true now.
+            mission.reason = (
+                "an approved repair was dispatched and is being verified; the resource "
+                "is healthy now, observed independently"
+            )
         # A repair that was actually dispatched gets a start-up grace. Until it expires
         # the next cycles treat "not healthy yet" as in-progress rather than as a new
         # violation, so a slow-binding service is not started twice.
