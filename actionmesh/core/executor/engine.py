@@ -187,8 +187,18 @@ class ExecutionResult:
 
     @property
     def all_verified(self) -> bool:
-        """True only if every executed node independently verified."""
-        return all(n.verified for n in self.nodes.values() if n.verified is not None)
+        """True only if there is at least one executed node and every executed node
+        independently verified.
+
+        The earlier form was ``all(n.verified for n in ... if n.verified is not None)``.
+        With no node carrying a verification that generator is empty and ``all([])`` is
+        ``True`` — so an execution that verified *nothing* claimed "all verified". A
+        positive claim needs positive evidence: at least one node must have verified True,
+        and none may be unverified (False). ``None`` means "not a verified-claim node"
+        (e.g. an end node) and is skipped.
+        """
+        judged = [n.verified for n in self.nodes.values() if n.verified is not None]
+        return bool(judged) and all(judged)
 
     def to_dict(self) -> dict[str, Any]:
         return {
