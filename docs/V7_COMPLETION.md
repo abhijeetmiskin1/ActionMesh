@@ -152,6 +152,14 @@ Two independent reviewer agents this round BOTH read the source with the Read to
 
 **Reviewer 2 (IPC + verification):** `ensurePrivateSocketDir` refuses symlink / non-dir / foreign-uid and chmods 0700 (HOLDS); per-uid socket dir (HOLDS); `all_verified` now requires positive evidence (HOLDS). CONFIRMED residual: create-then-stat TOCTOU between `mkdirSync` and `lstatSync` — FIXED in `d3fefb2` (exclusive leaf create + validate the same lstat).
 
+## Campaign H — temporary-resource lifecycle (2026-12-03)
+
+The historical pile (read-only inventory, no process using any of them): **522 `am-*` dirs, ~7.7 GB** under `$TMPDIR`; dominant families `am-guard`/`am-stage` (desktop build tests), `am-sockdir`/`am-edist` (desktop unit tests), `am-pkg`/`am-rs-live`/`am-mprecon` (acceptance). None active (`pgrep am-pkg|svc.py|uvicorn actionmesh` → 0).
+
+**Prevention (fixed):** `build_release.test.js` and `socket_dir.test.js` created these dirs per run with no cleanup — the dominant, growing source. Both now track created dirs and remove them in `test.after`. Verified: a combined run leaves **delta 0** new dirs.
+
+**Classification (read-only, for owner):** `ACTIVE` 0; `DISPOSABLE_CONFIRMED` the test-fixture families above (no evidence value); `RETAIN_CURRENT_CANDIDATE` the release dirs (not under $TMPDIR). **Cleanup is NOT performed** — a prior `rm -rf` was denied and this directive forbids bypassing it. Owner dry-run command (per-prefix, never a broad wildcard) is in MASTER-CHECKPOINT.md.
+
 ## V7.6 follow-on campaigns (2026-12-03)
 
 | Campaign | Result | Evidence |
