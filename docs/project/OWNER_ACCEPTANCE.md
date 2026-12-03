@@ -171,6 +171,38 @@ internal use.
 
 None of the internal engineering is deferred to you; every item above is genuinely
 external (hardware, credentials, or an authorization boundary).
+
+---
+
+## B3–B8 results (2026-12-03)
+
+| # | Ran | Outcome |
+|---|---|---|
+| **B3** local model | Yes | Configured `openai_compatible` → `127.0.0.1:1234/v1`, model `mist-8b`, in the **real packaged UI**; Test Connection "connected"; backend `/voiceos/status` reports **`mode: ai_model`, provider `openai_compatible`, model `mist-8b`**. A real plan request returned structured `{actions, notes}`. **Two blocking defects found and fixed first** (below). |
+| **B4** read Vantage/AI Studio interfaces | Yes (read-only) | Vantage (`~/AppData/Vantage`) and AI Studio (`~/AppData/Ai studio`) both present. **Contract mismatch found:** Vantage's `jarvis/interop/actionmesh.py` calls `GET /vantage/v1/discover` and `POST /vantage/v1/execute`; ActionMesh serves `/bridge/v1/contract` etc. Against the live ActionMesh backend, `/vantage/v1/discover` returns **404**, `/bridge/v1/contract` returns 200. Live execution therefore cannot work until one side's contract is adopted — a cross-repo decision, not something to change unilaterally. |
+| **B5** isolated dev instances | No | Not started: B5's purpose is live Vantage↔ActionMesh interop, which the contract mismatch in B4 blocks even with a credential. Vantage's own `test_live_actionmesh_p9.py` is BLOCKED_EXTERNAL (needs an owner scoped credential). |
+| **B6** microphone | Partial | A real input device is present (MacBook Pro Microphone). Physical capture + human audibility still needs an OS microphone grant and a person listening; not performed. |
+| **B7** companion device | Blocked | `adb` is installed but no device is connected; no paired MeshLink device in this environment. |
+| **B8** Accessibility | Not granted | The 3 accessibility tests skip with "no accessibility tree on this machine"; the TCC database is unreadable without Full Disk Access. Granting Accessibility is your decision in System Settings. |
+
+### Defects found while running B3 (fixed)
+
+1. **Bridge socket path exceeded the macOS limit.** An isolated profile under a long
+   temp path pushed `provider-bridge.sock` past macOS's ~104-byte `sun_path` cap, so
+   `listen()` failed `EINVAL`; the app silently fell back to the deterministic planner
+   (no model calls). Fix: `bridgeSocketPath()` measures the **resolved** path and falls
+   back profile → tempdir → `/tmp` (which resolves to the short `/private/tmp`). Verified:
+   with a long profile the bridge now binds under `/tmp/actionmesh/` and the backend gets
+   `ACTIONMESH_VOICEOS_LLM_PROVIDER=desktop`.
+2. **`openai_compatible` sent `response_format: json_object`, which this LM Studio
+   rejects (400).** Every real local inference failed `provider_unavailable`. Fix: retry
+   once with `response_format: text` on that specific 400 (the JSON schema is already in
+   the prompt, so the answer stays schema-directed). Verified end to end: `state: ok`,
+   structured `{actions, notes}` from `mist-8b`.
+
+Both are in source and committed; their evidence is the source test suite plus the live
+run above. A rebuilt artifact carries them (see the checkpoint).
+
 ---
 
 ## Consolidated authorization request (select any — each is independent)
