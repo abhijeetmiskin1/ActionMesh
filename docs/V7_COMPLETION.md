@@ -103,7 +103,7 @@ blocks regardless of elapsed time, settled does not block).
 
 The earlier packaged runs drove the backend the shell proxies. This pass drove the
 **actual packaged renderer** through Chrome DevTools Protocol (`--remote-debugging-port`,
-isolated profile, artifact sha `cc9f052`, source `9fafd73`) — real DOM clicks and form
+isolated profile, artifact sha `d52488d`, source `77622aa` (includes the stale-reason fix) — real DOM clicks and form
 submits, not fixtures. A small stdlib CDP client (`scripts/acceptance/cdp_client.py`, no
 new dependency) evaluates in the live page. Verified in the real window:
 
@@ -120,12 +120,13 @@ new dependency) evaluates in the live page. Verified in the real window:
   service answering. A screenshot of the real Mission Control window confirmed
   `verdict met · repairs 1/2 (budget reserved)`.
 
-**Defect found this pass (fixed after the artifact was built):** an autonomously recovered
-mission showed `verdict met` beside the stale reason "http_service observed as not
-holding". `coordinator._attempt_recovery` now sets a healthy reason on `RECOVERED`
-(commit `70a752d`, with a test that bites when reverted). This fix is in source; the
-`cc9f052` binary predates it, so a re-scan of that one line on a rebuilt artifact is the
-honest next step — it does not affect the dispatch/approval/receipt evidence above.
+**Defect found this pass, fixed and re-verified on the rebuilt artifact:** an
+autonomously recovered mission showed `verdict met` beside the stale reason
+"http_service observed as not holding". `coordinator._attempt_recovery` now sets a
+healthy reason on `RECOVERED` (commit `70a752d`, test that bites when reverted).
+On artifact `d52488d`/`77622aa` the real UI was re-driven end to end: approve → one
+dispatch → `verdict met`, `repairs=1 dispatches=1`, reason **"the resource is healthy
+now, observed independently"**, receipt bound to the approved `act_d204993cb290`.
 
 ### Multi-agent execution evidence (V7.6)
 
