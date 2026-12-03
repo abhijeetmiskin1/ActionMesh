@@ -2664,7 +2664,7 @@ def create_app(
         }
 
     @app.post("/plan")
-    def propose(payload: dict[str, Any]) -> dict[str, Any]:
+    async def propose(payload: dict[str, Any]) -> dict[str, Any]:
         """Propose candidate actions from natural-language intent.
 
         This is the only endpoint model-shaped input reaches. It returns a
@@ -2675,7 +2675,22 @@ def create_app(
         intent = payload.get("intent")
         if not isinstance(intent, str) or not intent.strip():
             raise HTTPException(status_code=400, detail="intent must be a non-empty string")
-        proposed = app.state.planner.plan(intent)
+        # Use the model-backed planner when a provider is configured, exactly as the
+        # VoiceOS turn does (``app.state.voiceos_planner`` wraps the deterministic rules).
+        # Asking this route must answer the same question the voice layer would, rather
+        # than silently falling back to the rules while a model is available. The
+        # wrapper falls back to the rules and says so on every failure path, so a reply
+        # is never invented; a deployment with no provider keeps the deterministic plan.
+        voiceos_planner = getattr(app.state, "voiceos_planner", None)
+        planner = voiceos_planner if voiceos_planner is not None else app.state.planner
+        # A model-backed plan may be one blocking HTTPS call. Await it off the event loop
+        # (plan_async runs it in a worker thread) so a slow model cannot stall every other
+        # request. ``LlmPlanner.plan`` itself refuses to dial on the loop, so calling it
+        # directly here would silently answer deterministically; awaiting plan_async is
+        # what lets this route actually use the configured model. The deterministic
+        # planner has no async sibling and needs none (it never dials).
+        plan_async = getattr(planner, "plan_async", None)
+        proposed = await plan_async(intent) if plan_async is not None else planner.plan(intent)
         body: dict[str, Any] = {
             "intent": proposed.intent,
             "actions": [action.as_dict() for action in proposed.actions],

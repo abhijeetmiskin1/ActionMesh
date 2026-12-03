@@ -508,7 +508,7 @@ class TestAnthropicProviderIsReallyWired(unittest.TestCase):
         self.assertNotIn("stdout", message["content"])
         self.assertNotIn("password", message["content"].lower())
 
-    def test_the_catalogue_sends_names_and_descriptions_only(self) -> None:
+    def test_the_catalogue_sends_names_descriptions_and_required_keys(self) -> None:
         from actionmesh.voiceos.llm import (
             MAX_CATALOG_ACTIONS,
             _catalogue_text,
@@ -516,14 +516,24 @@ class TestAnthropicProviderIsReallyWired(unittest.TestCase):
         )
 
         class _Action:
-            def __init__(self, name: str, description: str) -> None:
+            def __init__(self, name: str, description: str, required=None) -> None:
                 self.name = name
                 self.description = description
+                self.input_schema = {"required": required or []}
 
         describe = build_catalogue(
-            [_Action("device.file.read", "Read one file\nfrom a computer")]
+            [_Action("device.file.read", "Read one file\nfrom a computer", ["path"])]
         )
-        self.assertEqual(describe(), [("device.file.read", "Read one file from a computer")])
+        # The required *names* travel with the row; values/types never do.
+        self.assertEqual(
+            describe(), [("device.file.read", "Read one file from a computer", ("path",))]
+        )
+        self.assertIn("requires: path", _catalogue_text(describe()))
+
+        # An action needing no parameters carries no key suffix.
+        plain = build_catalogue([_Action("device.process.list", "List processes")])()
+        self.assertEqual(plain, [("device.process.list", "List processes", ())])
+        self.assertNotIn("requires:", _catalogue_text(plain))
 
         # Only the description is normalised; a long one is clipped rather than
         # silently dropped.
@@ -532,7 +542,7 @@ class TestAnthropicProviderIsReallyWired(unittest.TestCase):
 
         # The truncation applies where the text is rendered, which is what reaches
         # the model.
-        rows = [(f"a.{i}", "d") for i in range(MAX_CATALOG_ACTIONS + 5)]
+        rows = [(f"a.{i}", "d", ()) for i in range(MAX_CATALOG_ACTIONS + 5)]
         text = _catalogue_text(rows)
         self.assertEqual(len(text.splitlines()), MAX_CATALOG_ACTIONS)
         self.assertIn("6 more registered actions omitted", text.splitlines()[-1])

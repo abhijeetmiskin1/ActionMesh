@@ -1,26 +1,38 @@
-## Acceptance matrix (final, truthful)
+## Acceptance matrix (final, truthful — updated 2026-12-03)
+
+Status vocabulary: `PASS_REAL` (live product, nothing simulated) · `PASS_LOCAL` (repo
+test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOCKED_AUTHORIZATION` · `NOT_RUN`.
 
 | Gate | State | Evidence |
 |---|---|---|
-| Default-deny startup | `VERIFIED_PACKAGED` | packaged `/ready` denies; onboarding states it |
-| Owner auth (API key) | `VERIFIED_PACKAGED` | `/approvals` 401 without key in shipped bundle |
-| Scoped Vantage auth | `VERIFIED_LIVE` | 12/12 with API key enabled; scoped Bearer can't reach operator routes |
-| Vantage discovery/execution/revoke | `VERIFIED_LIVE` | Vantage's own client 12/12 (issued dev credential) |
-| AI Studio text inference | `VERIFIED_LIVE` (reuse) | OpenAI-compatible transport, real mist-8b, state ok |
-| AI Studio gateway | `BLOCKED_EXTERNAL` | 17802 returns 401; needs owner token |
-| Three-product gateway workflow | `BLOCKED_EXTERNAL` | depends on gateway token |
-| Guided onboarding → first verified action | `VERIFIED_HUMAN`-controls | fresh profile → starter policy → restart → mission `met` on artifact c381348 |
-| Real model planning | `VERIFIED_LIVE` | real mist-8b; NL holdout 1 model / 4 refusal / 3 deterministic |
-| Real model → real effect | `VERIFIED_LIVE` | real file read/create/process, simulated=false, 8/8 |
-| Autonomous recovery / no duplicate | `VERIFIED_LIVE` | redundant_proposal_live 16/16 |
-| Verification semantics | `VERIFIED_UNIT` | all_verified empty-set fixed, 5 tests |
-| Socket security | `VERIFIED_UNIT` | refuse symlink/non-dir/foreign-uid; TOCTOU hardened |
-| Temp lifecycle | prevention `VERIFIED` | delta 0; historical cleanup not performed (denied) |
+| Default-deny startup | `PASS_REAL` | packaged `/ready` denies; onboarding states it |
+| Owner auth (API key) | `PASS_REAL` | `/approvals` 401 without key in shipped bundle |
+| Scoped Vantage auth | `PASS_REAL` | 12/12 with API key enabled; scoped Bearer can't reach operator routes |
+| Vantage discovery/execution/revoke | `PASS_REAL` | Vantage's own client 12/12 under its venv: 50 caps, risk gate parks, approval = 1 effect, revoke → 401 |
+| AI Studio text inference | `PASS_REAL` | OpenAI-compatible transport + first-generation local model answer |
+| AI Studio gateway auth matrix | `PASS_REAL` (was BLOCKED_EXTERNAL) | 6/6 on **17801**: missing/invalid/wrong/valid bearer, `/api/status`, `/api/whoami`, `/api/jobs` no-auth → 401; master=true. Token never printed, auth never disabled |
+| AI Studio authenticated job | `PASS_REAL` | `POST /api/jobs` chat → COMPLETED, output `pong` |
+| Three-product workflow (AM→AI Studio gateway→model→executor) | `PASS_REAL` (model leg) / partial | Planner reached the model through the gateway and proposed `device.files.create{path,content}`. Full file-effect leg needs a resident admittable model (LM Studio stopped mid-session) |
+| Guided onboarding → first verified action | `PASS_REAL` (human-in-loop) | fresh profile → starter policy → restart → mission `met` on artifact c381348 |
+| Real model planning | `PASS_REAL` | NL holdout; model proposes registered actions |
+| Real model → real effect | `PASS_REAL` | real file read/create/process, `simulated=false`, 8/8 |
+| Campaign J — mission detection | `PASS_REAL` | managed `proc_0001..0005`, `met`→`violated` on `time.monotonic()`: p50 0.976 s, p95 1.092 s, max 1.092 s; unmanaged listener never `met` |
+| Campaign E05 — classifier + dataset | `PASS_LOCAL` | `e05.py` 6 labels, 16-intent frozen dataset, 16 regression tests |
+| Campaign E05 — live distribution | `BLOCKED_EXTERNAL` | LM Studio stopped (owner closed; clean log); `nl_holdout_live.py` skips cleanly |
+| Autonomous recovery / no duplicate | `PASS_REAL` | `redundant_proposal_live` 16/16 |
+| Verification semantics | `PASS_LOCAL` | `all_verified` empty-set fixed; 5 tests |
+| Transport RFC 9110 Host header | `PASS_LOCAL` | port now in `Host`; fixed 421 on the gateway path; 16 transport tests |
+| Planner catalogue carries param keys | `PASS_LOCAL` | required names (not values) sent; model now plans parameterised actions; regression test |
+| Socket security | `PASS_LOCAL` | refuse symlink/non-dir/foreign-uid; TOCTOU hardened |
+| Temp lifecycle | prevention `PASS_LOCAL` / cleanup `BLOCKED_AUTHORIZATION` | dry-run tool + inventory; 447 items ≈8 GB reclaimable; destructive `--execute` awaits owner |
+| MeshLink protocol | `PASS_REAL` | `meshlink_live` 16/16 across two real processes: pairing, capability, exactly-once, revoke → 401 |
 | Independent review | source-reading | Rev1/2/3 read + quoted; earlier summary-only review rejected |
 | Performance | measured | startup 421 ms; /ready 0.5 ms p50; RSS 84 MB; planner ~1.0 s; Vantage discover 1.0 ms p50 |
-| Android/MeshLink emulator | `BLOCKED_EXTERNAL` | adb present, no AVD/device |
-| Physical mic / Accessibility / physical device | `BLOCKED_EXTERNAL` | owner hardware/permission |
-| Developer ID signing / production install | `BLOCKED_EXTERNAL` | owner credentials/approval |
+| Release candidate build | `BLOCKED_AUTHORIZATION` | prerequisites all present (electron dist, electron-builder 26.18.0, desktop 156/156); builder requires a clean tree bound to a commit — needs owner's commit decision |
+| Rollback baseline | `PASS_REAL` | `desktop/release/ActionMesh-6.8.0-arm64.dmg` SHA-256 `c6a1213…` **matches** its source-bound manifest (`git_head c381348`, tree `af0bcef`, clean); `c381348` is an ancestor of HEAD `67025c9`, so it is a valid, verified rollback target |
+| Android emulator (isolated) | `BLOCKED_EXTERNAL` | no `emulator` binary / no `android-34` system image / no device; needs large unauthorized download |
+| Physical mic / Accessibility / physical device | `BLOCKED_AUTHORIZATION` | owner hardware/permission; cannot be faked |
+| Developer ID signing / production install | `BLOCKED_AUTHORIZATION` | owner credentials/approval |
 
 # V7 completion tracker
 

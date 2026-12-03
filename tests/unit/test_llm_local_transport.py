@@ -184,7 +184,9 @@ class TestRealLoopbackTransport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer, {"ok": True})
         sent = capture[0].decode("iso-8859-1")
         self.assertIn("POST /v1 ", sent)
-        self.assertIn("Host: 127.0.0.1", sent)
+        # HTTP/1.1 Host carries the endpoint's (non-default) port, so a listener that
+        # validates Host by port sees the right authority.
+        self.assertIn(f"Host: 127.0.0.1:{url.rsplit(':', 1)[1].split('/')[0]}", sent)
         self.assertIn('"request": "open Notes"', sent)
 
     async def test_a_redirect_is_refused_and_not_followed(self) -> None:

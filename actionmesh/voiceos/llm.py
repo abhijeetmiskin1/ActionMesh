@@ -499,8 +499,26 @@ _SYSTEM_PROMPT = (
 )
 
 
-def _catalogue_text(catalog: Sequence[tuple[str, str]]) -> str:
-    rows = [f"- {name} — {description}".rstrip(" —") for name, description in catalog]
+def _entry_parts(entry: Sequence[Any]) -> tuple[str, str, tuple[str, ...]]:
+    """Normalise a catalogue entry to ``(name, description, required_keys)``.
+
+    Entries are two-element ``(name, description)`` tuples for an action that needs no
+    parameters, or three-element tuples that also carry the required parameter *names*.
+    Only the names travel — never a type, an example value or a default — so a model can
+    address the right key (``path``, not ``name``) without being handed a value to copy.
+    """
+    name = str(entry[0])
+    description = str(entry[1]) if len(entry) > 1 else ""
+    keys = tuple(str(k) for k in entry[2]) if len(entry) > 2 and entry[2] else ()
+    return name, description, keys
+
+
+def _catalogue_text(catalog: Sequence[Sequence[Any]]) -> str:
+    rows: list[str] = []
+    for entry in catalog:
+        name, description, keys = _entry_parts(entry)
+        suffix = f" [requires: {', '.join(keys)}]" if keys else ""
+        rows.append(f"- {name}{suffix} — {description}".rstrip(" —"))
     if len(rows) > MAX_CATALOG_ACTIONS:
         # One line of the budget is spent on the omission count, so a large registry is
         # summarised at the stated size rather than one over it.
@@ -510,7 +528,7 @@ def _catalogue_text(catalog: Sequence[tuple[str, str]]) -> str:
     return "\n".join(rows) or "- (this deployment registers no actions)"
 
 
-def _plan_user_text(catalog: Sequence[tuple[str, str]], request: str) -> str:
+def _plan_user_text(catalog: Sequence[Sequence[Any]], request: str) -> str:
     """Everything a planning call is given: the request and the registry's names.
 
     Factored out so the direct adapter and the desktop bridge send byte-identical
@@ -533,7 +551,7 @@ class AnthropicProvider:
     api_key: str
     timeout_s: float = 12.0
     max_tokens: int = 1024
-    catalog: Callable[[], Sequence[tuple[str, str]]] = lambda: ()
+    catalog: Callable[[], Sequence[Sequence[Any]]] = lambda: ()
 
     def payload(self, request: str) -> dict[str, Any]:
         """The exact request body — a pure function, so what is sent is auditable."""
@@ -774,7 +792,7 @@ class OpenAICompatibleProvider:
     api_key: str = ""
     timeout_s: float = 12.0
     max_tokens: int = 1024
-    catalog: Callable[[], Sequence[tuple[str, str]]] = lambda: ()
+    catalog: Callable[[], Sequence[Sequence[Any]]] = lambda: ()
     poster: Poster | None = None
     #: Tokens the last call reported, or ``None`` when the server said nothing. Read by
     #: :class:`RoutedProvider` for latency/usage reporting; not invented from length.
@@ -1263,7 +1281,7 @@ class DesktopProvider:
     name: str
     bridge: BridgeConfig
     model: str = ""
-    catalog: Callable[[], Sequence[tuple[str, str]]] = lambda: ()
+    catalog: Callable[[], Sequence[Sequence[Any]]] = lambda: ()
 
     def propose(self, request: str) -> Mapping[str, Any] | None:
         """One blocking socket call. Returns the bridge's content **verbatim**.
@@ -1428,7 +1446,7 @@ def build_provider(
     config: LlmConfig,
     *,
     environ: Mapping[str, str] | None = None,
-    catalog: Callable[[], Sequence[tuple[str, str]]] | None = None,
+    catalog: Callable[[], Sequence[Sequence[Any]]] | None = None,
     bridge: BridgeConfig | None = None,
     switch: Any = None,
 ) -> tuple[LlmProvider | None, str]:
@@ -1649,22 +1667,28 @@ def build_analyst(
 
 def build_catalogue(
     actions: Sequence[Any],
-) -> Callable[[], Sequence[tuple[str, str]]]:
+) -> Callable[[], Sequence[tuple[str, str, tuple[str, ...]]]]:
     """A catalogue callable over registered action definitions, computed once.
 
-    Only the name and its one-line description leave the process; input schemas are
-    deliberately not sent, because a model that has been told the parameter names is
-    invited to invent values for them.
+    Each row is ``(name, short description, required parameter names)``. The required
+    *names* travel so a model can address the right key — a create needs a ``path``, not
+    a ``name`` — while the parameter *values*, types and examples deliberately do not:
+    a model told an example value is invited to copy it where the request supplied none.
+    A planner that had no key names could only guess, and a guess is refused by
+    ``check_params``, which turns every parameterised request into a silent fallback.
     """
 
-    def describe() -> Sequence[tuple[str, str]]:
-        rows: list[tuple[str, str]] = []
+    def describe() -> Sequence[tuple[str, str, tuple[str, ...]]]:
+        rows: list[tuple[str, str, tuple[str, ...]]] = []
         for action in actions:
             name = str(getattr(action, "name", "") or "").strip()
             if not name:
                 continue
             description = " ".join(str(getattr(action, "description", "") or "").split())
-            rows.append((name, description[:160]))
+            schema = getattr(action, "input_schema", None) or {}
+            required = schema.get("required", []) if isinstance(schema, dict) else []
+            keys = tuple(str(k) for k in required if isinstance(k, str) and k)
+            rows.append((name, description[:160], keys))
         return rows
 
     return describe

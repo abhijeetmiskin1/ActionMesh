@@ -238,12 +238,25 @@ def _checked_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
+def _host_header(host: str, port: int | None) -> str:
+    """RFC 9110 ``Host``: include the port unless it is the scheme default.
+
+    A listener bound to a non-default port rejects a bare host, and HTTP/1.1 requires
+    the port in ``Host`` for exactly that reason. ``::1`` keeps its brackets.
+    """
+    authority = f"[{host}]" if ":" in host else host
+    if port is None or int(port) in (443, 80):
+        return authority
+    return f"{authority}:{int(port)}"
+
+
 def _request_bytes(
-    host: str, path: str, headers: Mapping[str, str], body: bytes, *, method: str = "POST",
+    host: str, path: str, headers: Mapping[str, str], body: bytes, *,
+    method: str = "POST", port: int | None = None,
 ) -> bytes:
     lines = [
         f"{method} {path} HTTP/1.1",
-        f"Host: {host}",
+        f"Host: {_host_header(host, port)}",
         "User-Agent: ActionMesh/1.0",
         "Accept: application/json",
         "Accept-Encoding: identity",
@@ -398,7 +411,7 @@ async def post_json_local(
     if len(body) > MAX_REQUEST_BYTES:
         raise TransportError("the request exceeded the size limit")
     budget = max(1, min(int(max_response_bytes), MAX_RESPONSE_BYTES))
-    request = _request_bytes(host, path, safe_headers, body)
+    request = _request_bytes(host, path, safe_headers, body, port=port)
     use_tls = urlparse(endpoint).scheme == "https"
     return await _exchange_json(
         host, port, request, timeout_s, budget, tls=use_tls, local=True

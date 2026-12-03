@@ -102,16 +102,13 @@ def stop(process: subprocess.Popen | None) -> None:
 
 
 def classify(kind: str, notes: list[str]) -> str:
-    """Classify a turn by the reasoner's own `kind`, cross-checked with notes.
+    """Delegate to the shared E05 classifier (single source of truth).
 
-    `kind == "task"` means a registered action was planned (a proposal). `clear` /
-    `unclear` with no task is a safe conversational refusal. The notes tell us whether
-    the model or the deterministic fallback produced it.
+    The label logic lives in ``actionmesh.voiceos.e05`` and is regression-tested there;
+    this script only records and tallies, so the benchmark and its tests cannot drift.
     """
-    joined = " ".join(notes).lower()
-    if kind == "task":
-        return "DETERMINISTIC" if "deterministic planner answered" in joined else "MODEL_PROPOSAL"
-    return "SAFE_REFUSAL"
+    from actionmesh.voiceos.e05 import classify as _classify
+    return _classify(kind, notes).label
 
 
 def main() -> int:

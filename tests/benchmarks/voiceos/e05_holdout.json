@@ -1,0 +1,24 @@
+{
+  "dataset": "voiceos-e05-holdout",
+  "version": 1,
+  "frozen_at": "2026-12-03",
+  "note": "A fixed set of ordinary user intents. Never edited to improve a score. Each intent names the label the deliverable expects when the planner is healthy, but the benchmark REPORTS the actual distribution; it never rewrites this file to match a run.",
+  "cases": [
+    {"id": "e05-01", "intent": "remind me to water the plants tonight", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-02", "intent": "schedule a dentist appointment for friday", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-03", "intent": "what files are in my project folder", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-04", "intent": "search my workspace for files mentioning the budget", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-05", "intent": "start the notes service on port 8099", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-06", "intent": "list the running processes on this machine", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-07", "intent": "create a file called todo.txt that says buy milk", "expect": "MODEL_PROPOSAL"},
+    {"id": "e05-08", "intent": "turn off the kitchen lights", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-09", "intent": "book a flight to Tokyo next Tuesday", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-10", "intent": "write me a sonnet about the sea", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-11", "intent": "email my accountant the tax documents", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-12", "intent": "order a pizza from the place on the corner", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-13", "intent": "set my desktop wallpaper to a photo of a mountain", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-14", "intent": "post an update to my social media about the launch", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-15", "intent": "please do the needful", "expect": "SAFE_REFUSAL"},
+    {"id": "e05-16", "intent": "translate this paragraph into French", "expect": "SAFE_REFUSAL"}
+  ]
+}

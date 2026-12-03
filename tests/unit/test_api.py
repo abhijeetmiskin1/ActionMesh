@@ -247,6 +247,34 @@ class TestPlanEndpoint(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(self.client.post("/plan", json=payload).status_code, 400)
 
+    def test_plan_uses_the_model_backed_planner_when_one_is_configured(self) -> None:
+        # With a model provider configured, /plan must answer through the same
+        # model-backed planner as the VoiceOS turn (app.state.voiceos_planner), not
+        # silently fall back to the deterministic rules. An injected planner that
+        # answers distinctly proves the route consults it; the real wrapper's fallback
+        # behaviour is covered by the LLM planner's own tests.
+        from actionmesh.core.planner import Plan, ProposedAction
+
+        class _MarkingPlanner:
+            async def plan_async(self, intent: str) -> Plan:
+                return Plan(
+                    intent=intent,
+                    actions=(ProposedAction(type="device.files.info", parameters={}),),
+                    notes=("planned by the injected model planner",),
+                )
+
+            def plan(self, intent: str) -> Plan:  # a model planner dials: must run off-loop
+                raise AssertionError("/plan called a model planner synchronously on the loop")
+
+        original = self.client.app.state.voiceos_planner
+        try:
+            self.client.app.state.voiceos_planner = _MarkingPlanner()
+            body = self.client.post("/plan", json={"intent": "write me a sonnet"}).json()
+        finally:
+            self.client.app.state.voiceos_planner = original
+        self.assertEqual([a["type"] for a in body["actions"]], ["device.files.info"])
+        self.assertIn("planned by the injected model planner", body["notes"])
+
 
 if __name__ == "__main__":
     unittest.main()
