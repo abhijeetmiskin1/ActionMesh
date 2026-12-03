@@ -521,7 +521,7 @@ running-row preference is removed. Regression: suite 2572 passed, ruff and mypy 
 
 ## Current state (2026-12-03, V7.6)
 
-HEAD `5733d3b` at handoff (see `git log`). Everything internally executable is done and
+HEAD `10617e2` at handoff (see `git log`). Everything internally executable is done and
 verified; the remaining requirements need the owner (hardware, credentials, or an
 authorization boundary).
 
@@ -530,7 +530,7 @@ authorization boundary).
   `NOT_STARTED` — not present; the generic OpenAI-compatible transport is the model path,
   and **real production inference** (real `mist-8b`, 14/14) is proven on this machine.
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  154,921,069 bytes, sha256 `8b00a75…5a21a43`, built from `d7b4368`, ad-hoc signed;
+  154,921,640 bytes, sha256 `9da5ecd…4737e0a25`, built from `4643464`, ad-hoc signed;
   source-bound manifest in `docs/project/release/`. Built network-independently from the
   verified local Electron dist (the ECONNRESET workaround is now in the canonical script).
 - **V7.6 fixes:** canonical build resolves a verified local Electron dist (no re-fetch);
