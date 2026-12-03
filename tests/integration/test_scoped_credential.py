@@ -13,9 +13,7 @@ the distinction both ways.
 from __future__ import annotations
 
 import contextlib
-import json
 import os
-import tempfile
 import unittest
 
 from fastapi.testclient import TestClient
