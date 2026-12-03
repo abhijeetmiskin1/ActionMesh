@@ -99,6 +99,12 @@ failure after recovery is still allowed to park (then rejected, no external effe
 Deterministic coverage: three `test_coordinator.py` cases (verifying blocks, dispatched
 blocks regardless of elapsed time, settled does not block).
 
+## Campaign C — AI Studio, and H04 — onboarding (2026-12-03)
+
+**C (AI Studio):** AI Studio's own `reports/API_REFERENCE.md` documents that its text inference interface **is** the LM Studio OpenAI-compatible API at `http://127.0.0.1:1234/v1` (models, chat completions, embeddings); image and audio are CLI-only with *no* HTTP service ("do not assume a REST endpoint"). So the ActionMesh `openai_compatible` transport **is** the AI Studio text integration — reuse, not a bespoke adapter (as the directive prefers). Verified: text inference through that transport returns `state: ok` structured proposals. Embeddings were not exercised live (no embedding model was loaded at test time); the endpoint contract is documented, not implemented as a separate ActionMesh path. This is `PARTIAL`: text inference reused and verified; a *named AI Studio adapter* is deliberately not added, and embeddings/audio/image are out of ActionMesh's model path.
+
+**H04 (onboarding):** the existing guided onboarding (backend, device, OS boundaries, providers, browser, media, security, readiness) now also states the **action policy** status in the Permissions step — deny-by-default with the rule count when configured — so a first-run user is not stranded without knowing why actions are refused. It still grants nothing silently.
+
 ## Packaged acceptance (artifact 4643464 / 9da5ecd, 2026-12-03)
 
 Launched the exact built artifact in an isolated profile with the **API key enabled** and the laptop agent on:

@@ -119,6 +119,17 @@ test('checkPermissions is READY by default and never a blocker', () => {
   assert.match(on.detail, /allowShell/);
 });
 
+test('checkPermissions explains deny-by-default policy state, not just OS boundaries', () => {
+  // A first-run user is denied by policy even with a capability on; say so here.
+  const none = onboarding.checkPermissions({ settings: {} });
+  assert.match(none.detail, /denied/i, 'must say actions are denied by default');
+  const configured = onboarding.checkPermissions({
+    settings: {},
+    backend: { authenticatedIdentity: { policy: { configured: true, rule_count: 3 } } },
+  });
+  assert.match(configured.detail, /3 rules? configured/);
+});
+
 test('checkSecurity is UNAVAILABLE when the keyring is down', () => {
   assert.equal(
     onboarding.checkSecurity({ settings: { encryptionAvailable: false } }).status, UNAVAILABLE);

@@ -127,12 +127,24 @@
       .filter((key) => settings[key] === true);
     // Off is the correct default — permissions can never make onboarding
     // "not ready". READY here means "boundaries are safely defaulted".
-    return {
-      status: READY,
-      detail: enabled.length
-        ? 'Boundaries default off; you explicitly enabled: ' + enabled.join(', ') + '.'
-        : 'All OS boundaries are off, as they should be by default.',
-    };
+    const boundaries = enabled.length
+      ? 'Boundaries default off; you explicitly enabled: ' + enabled.join(', ') + '.'
+      : 'All OS boundaries are off, as they should be by default.';
+    // The action POLICY is separate from OS boundaries: even with a capability
+    // enabled, an action with no matching rule is denied. A first-run user hits
+    // exactly this, so say it here rather than only in Settings.
+    const policy = appState && appState.backend && appState.backend.authenticatedIdentity
+      && appState.backend.authenticatedIdentity.policy;
+    let policyLine;
+    if (!policy) {
+      policyLine = ' Action policy: every action is denied until an operator configures one.';
+    } else if (!policy.configured) {
+      policyLine = ' Action policy: deny-by-default — set a policy file in Settings to allow specific actions.';
+    } else {
+      policyLine = ' Action policy: ' + policy.rule_count + ' rule'
+        + (policy.rule_count === 1 ? '' : 's') + ' configured; unlisted actions are denied.';
+    }
+    return { status: READY, detail: boundaries + policyLine };
   }
 
   function checkProviders(purposeStatusByPurpose, specsByPurpose) {
