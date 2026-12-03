@@ -93,6 +93,7 @@ from actionmesh.voiceos import (
     load_templates,
     model_bridge,
     vantage_bridge,
+    vantage_compat,
 )
 from actionmesh.voiceos.arena import Claim, Proposal, Role, Verdict, arbitrate
 from actionmesh.voiceos.automation_run import Runner, schedule_next
@@ -3651,6 +3652,101 @@ def create_app(
         if store is None:
             raise HTTPException(status_code=503, detail="the mission store is unavailable")
         return store
+
+    # -- Vantage wire-contract compatibility (real Vantage client) ---------
+    #
+    # The G12 /bridge/v1 routes are a descriptor. The actual Vantage client speaks its
+    # own envelope on /vantage/v1/discover and /vantage/v1/execute, so these two routes
+    # translate that envelope onto the one pipeline: registry -> policy -> approval ->
+    # executor -> verification -> audit. No second engine, no client-supplied authority.
+    def _vantage_envelope_guard(request: Request) -> None:
+        version = request.headers.get(vantage_compat.CONTRACT_HEADER, "")
+        # A client that names a version we cannot speak is refused (it will report a
+        # version mismatch), rather than handed a shape it may misread. Absent counts as
+        # the version this build serves.
+        if version and not vantage_compat.contract_compatible(version):
+            raise HTTPException(
+                status_code=409,
+                detail=f"this bridge speaks interop contract "
+                       f"{vantage_compat.VANTAGE_CONTRACT_VERSION}, not {version}",
+            )
+
+    @app.get("/vantage/v1/discover")
+    def vantage_discover(request: Request) -> dict[str, Any]:
+        """Discovery in Vantage's envelope: who we are and what the registry can do.
+
+        Read-only and authorizes nothing. The capability list is exactly the actions the
+        registry actually implements (the same set ``/capabilities`` reports), so a client
+        never sees a capability it cannot invoke.
+        """
+        _vantage_envelope_guard(request)
+        # Require the same identity the bridge requires; an uncredentialed remote caller
+        # is refused (Vantage treats a 4xx as REJECTED, which is the honest answer).
+        _bridge_caller(request)
+        caps = [cap.action for cap in engine.registry.discover()]
+        return vantage_compat.envelope(
+            ok=True, capability="discover",
+            result=vantage_compat.discover_result(caps),
+        )
+
+    @app.post("/vantage/v1/execute")
+    async def vantage_execute(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """One consequential execution in Vantage's envelope, through the real pipeline.
+
+        The body names an action and its parameters — never a graph, never grants. The
+        graph is built here from the *registered* definition, so risk and permissions are
+        the registry's, not the caller's. The deployment's standing policy is applied by
+        ``_context``; a risk-gated action parks and returns ``ok:false`` with the pending
+        execution id, which the client can approve out-of-band via ``/approvals``.
+        """
+        _vantage_envelope_guard(request)
+        credential = getattr(request.state, "credential", None)
+        _throttle("execute",
+                  credential.actor_id if credential is not None else _peer(request))
+        try:
+            action_type, confirmation_id, params = vantage_compat.parse_execute_request(payload)
+            if not engine.registry.has(action_type):
+                raise ValueError(f"this deployment does not implement {action_type!r}")
+            graph = _validated_graph(
+                vantage_compat.graph_for_action(action_type, params)
+            )
+            context = _context(
+                {"intent": f"vantage:{confirmation_id}"},
+                app.state.consent_store,
+                credential=getattr(request.state, "credential", None),
+                credentials=app.state.credentials,
+                policy=app.state.standing_policy,
+            )
+            result = await engine.execute(graph, context)
+        except (GraphError, TypeError, ValueError, KeyError) as exc:
+            return vantage_compat.envelope(
+                ok=False, capability="execute", error=str(exc),
+            )
+        record = result.to_dict()
+        state = str(record.get("state") or "")
+        # Awaiting approval is not success: return ok:false with the execution id so the
+        # client knows a human step remains. Vantage only reads a receipt when ok:true.
+        if state in {"waiting_approval", "waiting_permission", "pending"}:
+            return vantage_compat.envelope(
+                ok=False, capability="execute",
+                result={"execution_id": record.get("execution_id", ""), "state": state},
+                error="a person must approve this action before it runs",
+            )
+        receipt_id = str(record.get("receipt_id") or record.get("execution_id") or "")
+        return vantage_compat.envelope(
+            ok=True, capability="execute",
+            result={
+                "receipt_id": receipt_id,
+                "state": state,
+                # A bounded, content-free summary; the full record is read via /executions.
+                "output": {
+                    "execution_id": record.get("execution_id", ""),
+                    "nodes": {name: {"state": node.get("state", ""),
+                                     "verified": node.get("verified")}
+                              for name, node in (record.get("nodes") or {}).items()},
+                },
+            },
+        )
 
     @app.get("/bridge/v1/contract")
     def bridge_contract(request: Request) -> dict[str, Any]:
