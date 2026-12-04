@@ -17,28 +17,29 @@ an E05 classifier defect was then found and fixed in `823232b`, and a planner-pr
 defect in `be8e2fe`. The release was rebuilt from each clean HEAD and the candidate
 re-accepted (26/26) at every step; the current artifact is the `be8e2fe` build below.
 
-## Release candidate rebuilt and launched (HEAD `25cc24d`)
+## Release candidate rebuilt and launched (HEAD `591157c`)
 
-- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, **154,921,254 bytes**, SHA-256
-  **`13921e8446ba39fcedf6346406b78611945daa07ae9ffa4c58be2965972eb3ca`**, built by the
-  canonical builder from clean HEAD **`25cc24d8dce71f0281be69577cb695be64cb3a66`**
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, **154,935,548 bytes**, SHA-256
+  **`ab05ea11779e376793717e70f77a1befb2b7ee3bf17f5baacfd6475a4cfba391`**, built by the
+  canonical builder from clean HEAD **`591157ca5947`**
   **Unsigned** (ad-hoc; 0 Developer ID identities — signing stays the owner's).
   `hdiutil verify` VALID.
 - **Packaged fix verified:** the bundle's `Contents/Resources/runtime/app/actionmesh/voiceos/llm.py`
   hash-equals source, contains the workspace-relative-path prompt fix, and has no
   `MAX_CATALOG_ACTIONS` cap.
-- **Rollback:** four prior candidates survive, each named by its own full content hash and
+- **Rollback:** every prior candidate survives, each named by its own full content hash and
   each with its manifest intact: `…c883afb6…` (head `0819e855`), `…03b74396…` (head
-  `1db2099`, pre-E05-fix), `…f18e68c7…` (head `823232b`, pre-path-prompt-fix), and
-  `…6a75c6cf…` (head `be8e2fe`, pre-catalogue-fix). Five builds, five distinct hashes,
-  none overwrote another.
+  `1db2099`, pre-E05-fix), `…f18e68c7…` (head `823232b`, pre-path-prompt-fix),
+  `…6a75c6cf…` (head `be8e2fe`, pre-catalogue-fix), `…13921e84…` (head `25cc24d`),
+  and `…fe28e610…` (head `b51124c`). Seven builds, seven distinct hashes, none
+  overwrote another.
 - **Packaged == source:** the staged bundle's `Contents/Resources/runtime/app` files
-  hash-equal the source tree for `actionmesh/api.py`, `voiceos/transport.py`,
-  `voiceos/llm.py`, `voiceos/e05.py`, `core/executor/engine.py`, and the shipped code
-  carries this campaign's fixes (`async def propose`, `voiceos_planner`, `_host_header`,
-  the E05 `answer` refusal, the workspace-relative path convention, and the full-registry
-  catalogue).
-  `BUILD-MANIFEST-arm64.json` is bound to head `25cc24d` with sha256 `13921e84…`.
+  hash-equal the source tree for all **151** shipped Python modules (discovered, not a
+  curated list), including `voiceos/llm.py` and `voiceos/website_workflows.py`, and the
+  shipped code carries this campaign's fixes (`async def propose`, `voiceos_planner`,
+  `_host_header`, the E05 `answer` refusal, the workspace-relative path convention, the
+  full-registry catalogue, the per-action parameter drop, and the anchored food-order
+  rule). `BUILD-MANIFEST-arm64.json` is bound to head `591157c` with sha256 `ab05ea11…`.
 - **Launched for real** (`desktop/scripts/packaged-acceptance.js`, **26/26**): the DMG was
   mounted read-only and its `ActionMesh.app` copied to a fresh `$TMPDIR`; the candidate was
   launched by that exact path through `acceptance_harness.js` into a disposable profile.
@@ -163,7 +164,7 @@ re-accepted (26/26) at every step; the current artifact is the `be8e2fe` build b
 | Campaign E05 — classifier defect found from the pre-fix run, fixed | **PASS_LOCAL** | The 3 former ERRORs were a **classifier defect, not a planner failure**: those intents returned `kind="answer"` with `notes: []` — a correct "I did not run anything" — which the classifier counted as ERROR because it only treated `clear`/`unclear` as conversational. Fixed in `823232b` (`answer` turns are SAFE_REFUSAL; ERROR stays for a `task` with no evidence or an exception), with `test_an_answer_turn_with_no_notes_is_a_refusal_not_an_error`. The live re-run above confirms **0 ERROR** under the fixed classifier. |
 | Cleanup inventory + dry-run tool | **PASS_LOCAL** / **BLOCKED_AUTHORIZATION** | `dry_run_cleanup.py` this session: 459 items matched, 455 deletable, ≈8 GB reclaimable. Destructive `--execute` awaits owner authorization. |
 | Android / MeshLink | **PASS_REAL (protocol)** / **BLOCKED_EXTERNAL (emulator)** | `meshlink_live.py` 16/16 across two real processes: pairing, per-device capability advertisement, risk-ceiling refusal, exactly-once claim, report stored without claiming verification, revocation → 401 after. The **isolated Android emulator** leg is BLOCKED_EXTERNAL: no `emulator` binary, no `system-images/android-34` on disk, no attached device; provisioning needs large unauthorized downloads, so it was not performed. |
-| Release candidate build + SHA-256 + rollback | **PASS_REAL** | Rebuilt from clean HEAD `25cc24d` → `ActionMesh-6.8.0-arm64.dmg`, 154,921,254 bytes, SHA-256 `13921e84…`, unsigned; all four priors (`c883afb6…`, `03b74396…`, `f18e68c7…`, `6a75c6cf…`) archived intact under their own hashes. Packaged app launched 26/26 (see above). |
+| Release candidate build + SHA-256 + rollback | **PASS_REAL** | Rebuilt from clean HEAD `591157c` → `ActionMesh-6.8.0-arm64.dmg`, 154,935,548 bytes, SHA-256 `ab05ea11…`, unsigned; every prior same-version candidate (`c883afb6…`, `03b74396…`, `f18e68c7…`, `6a75c6cf…`, `13921e84…`, `fe28e610…`) archived intact under its own hash. Packaged app launched 26/26 (see above). |
 | Packaged candidate launch (Phase 3) | **PASS_REAL** | `desktop/scripts/packaged-acceptance.js` 26/26 against the DMG-extracted bundle: typed VoiceOS, parked HIGH-risk approval via the real UI button, exactly one OS-observed effect, independent `observed_state` verification, audit, restart persistence, clean shutdown. |
 
 ## Consolidated checks this session (exact results)
@@ -175,8 +176,8 @@ re-accepted (26/26) at every step; the current artifact is the `be8e2fe` build b
 | AST dangerous-primitives guard | `pytest tests/security/test_dangerous_primitives.py` | **22 passed, 8 subtests** |
 | Lint | `ruff check actionmesh tests scripts` | **All checks passed** |
 | Types | `mypy actionmesh` | **no issues in 150 source files** |
-| Desktop suite | `cd desktop && npm test` | **289 pass, 0 fail** |
-| Packaged candidate | `node scripts/packaged-acceptance.js …` | **26/26** |
+| Desktop suite | `cd desktop && npm test` | **290 pass, 0 fail** (289 + the manifest-coverage test) |
+| Packaged candidate | `node scripts/packaged-acceptance.js …` | **26/26** at head `591157c` |
 | E05 live holdout (inline 8) | `scripts/acceptance/nl_holdout_live.py` | **re-run, 0 ERROR** both times: 4 MODEL_PROPOSAL / 3–4 SAFE_REFUSAL / 0–1 DETERMINISTIC; expected-action 2/2 |
 | E05 live holdout (frozen 16) | `scripts/acceptance/nl_holdout_live.py --dataset tests/benchmarks/voiceos/e05_holdout.json` | **`mist-8b` 8/16** (2 samples); **`qwen3.8-9b-distill` 12/16 and 10/16**; per-class breakdown now printed (`accuracy_by_expected_class`). Honest measured model accuracy, not tuned |
 | Three-product (direct LM Studio) | `three_product_live.py` pointed at `127.0.0.1:1234` | **13/13, twice**: real effect + `observed_state` verification |

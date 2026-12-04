@@ -8,15 +8,18 @@ required to resume.
 
 ## Current release candidate (2026-12-04)
 
-- **Source:** HEAD `25cc24d8dce71f0281be69577cb695be64cb3a66`. Three product fixes
+- **Source:** HEAD `591157ca5947`. Product fixes
   since the first rebuild: the E05 classifier labels a `kind="answer"` turn with no notes
   as SAFE_REFUSAL (live re-run: 0 ERROR); the planner prompt states file paths are
-  workspace-relative (a live model had emitted `/workspace/x.txt` and failed closed); and
-  the catalogue now sends every registered action instead of dropping 9 of 68 (a live model
-  answered "skip to the next song" with a file edit). The artifact was rebuilt from this
-  HEAD and carries all three.
-- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,921,254 bytes, SHA-256
-  `13921e8446ba39fcedf6346406b78611945daa07ae9ffa4c58be2965972eb3ca`, **unsigned**
+  workspace-relative (a live model had emitted `/workspace/x.txt` and failed closed); the
+  catalogue now sends every registered action instead of dropping 9 of 68 (a live model
+  answered "skip to the next song" with a file edit); one action with bad parameters no
+  longer discards its valid neighbours; and the website router no longer sends an
+  "order/buy/get me" that appears mid-sentence into the food-ordering workflow. The
+  artifact was rebuilt from this HEAD and carries all five. The manifest now hashes
+  every one of the 151 shipped Python modules, not a curated 14.
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,935,548 bytes, SHA-256
+  `ab05ea11779e376793717e70f77a1befb2b7ee3bf17f5baacfd6475a4cfba391`, **unsigned**
   (ad-hoc). Three prior candidates archived intact under their own hashes
   (`…c883afb6…` head `0819e855`, `…03b74396…` head `1db2099`, `…f18e68c7…` head
   `823232b`); all DMGs `hdiutil verify` VALID; the packaged `voiceos/llm.py` hash-equals
@@ -26,7 +29,7 @@ required to resume.
   approves it, exactly one OS-observed effect, `observed_state` verification, audit
   chain passes, state survives a backend restart, clean shutdown.
 - **Suites:** backend 2807 passed / 19 skipped / 1029 subtests; security 226; ruff +
-  mypy clean; desktop 289 pass.
+  mypy clean; desktop 290 pass.
 - **Live this session:** E05 holdout 0 ERROR (twice); three-product effect leg 13/13
   against direct LM Studio (the AI Studio gateway effect leg is BLOCKED on memory).
   E05 frozen 16-intent holdout, two models: `mist-8b` 8/16, `qwen3.8-9b-distill`

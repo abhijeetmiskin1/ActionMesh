@@ -16,11 +16,11 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 
 | | |
 |---|---|
-| Source | `main` @ `25cc24d`, recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` and `desktop/release/BUILD-MANIFEST-arm64.json` |
+| Source | `main` @ `591157c`, recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` and `desktop/release/BUILD-MANIFEST-arm64.json` |
 | Backend tests | **2807 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
 | Desktop tests | 289/289 |
 | Static analysis | ruff + mypy clean (150 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,921,254 bytes, sha256 `13921e84…2eb3ca`, built from clean HEAD `25cc24d`; immutable per-build manifest, DMG-contents verified; `hdiutil verify` VALID; prior candidates archived under their own hashes |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,935,548 bytes, sha256 `ab05ea11…4cfba391`, built from clean HEAD `591157c`; immutable per-build manifest, DMG-contents verified; `hdiutil verify` VALID; prior candidates archived under their own hashes |
 | Packaged runtime | **launched and exercised** in an isolated profile (OA-01, B9): 26/26 — typed VoiceOS, approval via the real UI button, one OS-observed effect, `observed_state` verification, audit, restart persistence |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
@@ -208,8 +208,8 @@ failures 0, 0.818s) whose answer was a real proposal — not the deterministic f
 ## B9 — Packaged candidate re-acceptance (2026-12-04)
 
 Ran against the rebuilt artifact `ActionMesh-6.8.0-arm64.dmg`
-(SHA-256 `13921e8446ba39fcedf6346406b78611945daa07ae9ffa4c58be2965972eb3ca`, HEAD
-`25cc24d`), extracted from the DMG and launched in a
+(SHA-256 `ab05ea11779e376793717e70f77a1befb2b7ee3bf17f5baacfd6475a4cfba391`, HEAD
+`591157c`), extracted from the DMG and launched in a
 disposable profile — never the installed app.
 
 | Step | Result |
