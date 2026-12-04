@@ -8,20 +8,17 @@ required to resume.
 
 ## Current release candidate (2026-12-04)
 
-- **Source:** HEAD `823232b77695b4bc3cbbf1867fea54565cef0d4c` (`git_tree 4c55c449`),
-  clean except this session's edits. HEAD carries one product fix made after the first
-  rebuild: the E05 classifier now labels a `kind="answer"` turn with no notes as
-  SAFE_REFUSAL instead of ERROR (proved by a live holdout re-run — 0 ERROR — plus
-  `tests/unit/test_e05_classifier.py`). A second product fix is **committed after HEAD
-  (this session)**: the planner prompt now states file paths are workspace-relative (a
-  live model emitted `/workspace/x.txt` and failed closed; covered by a unit test).
-  **The packaged DMG below predates that fix** — rebuild from a newer HEAD for a release
-  that carries it; the source tree and all suites include it.
-- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,920,645 bytes, SHA-256
-  `f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac`, **unsigned**
-  (ad-hoc). Prior candidates archived intact under their own hashes
-  (`…c883afb6…` head `0819e855`, `…03b74396…` head `1db2099`); all DMGs
-  `hdiutil verify` VALID.
+- **Source:** HEAD `be8e2fe70a0486ae924c578c2644f01b9822f380` (`git_tree 9b224e12`).
+  Two product fixes since the first rebuild: the E05 classifier labels a `kind="answer"`
+  turn with no notes as SAFE_REFUSAL (live re-run: 0 ERROR) and the planner prompt states
+  file paths are workspace-relative (a live model had emitted `/workspace/x.txt` and
+  failed closed). The artifact below was rebuilt from this HEAD and carries both.
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,920,953 bytes, SHA-256
+  `6a75c6cf7dbca83515d3750f6732953674d8236bdacc848fd57b128e551e98bd`, **unsigned**
+  (ad-hoc). Three prior candidates archived intact under their own hashes
+  (`…c883afb6…` head `0819e855`, `…03b74396…` head `1db2099`, `…f18e68c7…` head
+  `823232b`); all DMGs `hdiutil verify` VALID; the packaged `voiceos/llm.py` hash-equals
+  source (carries both fixes).
 - **Packaged acceptance:** 26/26 against the DMG-extracted bundle — typed VoiceOS
   proposes without running, a HIGH-risk file create parks, the real Approvals button
   approves it, exactly one OS-observed effect, `observed_state` verification, audit
@@ -558,7 +555,7 @@ authorization boundary).
   `NOT_STARTED` — not present; the generic OpenAI-compatible transport is the model path,
   and **real production inference** (real `mist-8b`, 14/14) is proven on this machine.
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  154,920,645 bytes, sha256 `f18e68c7…d19dac`, built from `823232b`, ad-hoc signed;
+  154,920,953 bytes, sha256 `6a75c6cf…1e98bd`, built from `be8e2fe`, ad-hoc signed;
   immutable per-build manifest plus `BUILD-MANIFEST-arm64.json` in `desktop/release/`,
   and a copy in `docs/project/release/`. Built network-independently from the
   verified local Electron dist (the ECONNRESET workaround is now in the canonical script).

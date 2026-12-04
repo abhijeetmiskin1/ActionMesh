@@ -13,29 +13,30 @@ session, not an assertion. Evidence classes:
 
 Baseline: HEAD `1db2099` ("release: preserve rollback artifacts and per-build
 manifests"). The acceptance driver and docs were committed as `1e9ecf7` / `6281af6`;
-an E05 classifier defect was then found and fixed in `823232b`, the release was rebuilt
-from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26.
+an E05 classifier defect was then found and fixed in `823232b`, and a planner-prompt path
+defect in `be8e2fe`. The release was rebuilt from each clean HEAD and the candidate
+re-accepted (26/26) at every step; the current artifact is the `be8e2fe` build below.
 
-## Release candidate rebuilt and launched (HEAD `823232b`)
+## Release candidate rebuilt and launched (HEAD `be8e2fe`)
 
-- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, **154,920,645 bytes**, SHA-256
-  **`f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac`**, built by the
-  canonical builder from clean HEAD **`823232b77695b4bc3cbbf1867fea54565cef0d4c`**
-  (`git_tree 4c55c449`, manifest `source_fingerprint d93627d7…`).
-  **Unsigned** (ad-hoc; 0 Developer ID identities — signing stays the owner's).
-  `hdiutil verify` VALID.
-- **Rollback:** both prior candidates survive, each named by its own full content hash and
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, **154,920,953 bytes**, SHA-256
+  **`6a75c6cf7dbca83515d3750f6732953674d8236bdacc848fd57b128e551e98bd`**, built by the
+  canonical builder from clean HEAD **`be8e2fe70a0486ae924c578c2644f01b9822f380`**
+  (`git_tree 9b224e12`). **Unsigned** (ad-hoc; 0 Developer ID identities — signing stays
+  the owner's). `hdiutil verify` VALID.
+- **Packaged fix verified:** the bundle's `Contents/Resources/runtime/app/actionmesh/voiceos/llm.py`
+  hash-equals source and contains the workspace-relative-path prompt fix.
+- **Rollback:** three prior candidates survive, each named by its own full content hash and
   each with its manifest intact:
-  `release/archive/ActionMesh-6.8.0-c883afb61da0205599abdf7b02a4bf3eed2216283d198ef1cd82b62d826c92fa.dmg`
-  (head `0819e855`, `hdiutil verify` VALID) and
-  `release/archive/ActionMesh-6.8.0-03b743967c7c4a4fab3c5c6b508d3febc5e8aa60ac03e20beb8f676ea0987e3b.dmg`
-  (head `1db2099`, the pre-E05-fix build). Three builds, three distinct hashes, none
-  overwrote another.
+  `…c883afb6…` (head `0819e855`), `…03b74396…` (head `1db2099`, pre-E05-fix), and
+  `…f18e68c7…` (head `823232b`, pre-path-prompt-fix). Four builds, four distinct hashes,
+  none overwrote another.
 - **Packaged == source:** the staged bundle's `Contents/Resources/runtime/app` files
   hash-equal the source tree for `actionmesh/api.py`, `voiceos/transport.py`,
   `voiceos/llm.py`, `voiceos/e05.py`, `core/executor/engine.py`, and the shipped code
-  carries this campaign's fixes (`async def propose`, `voiceos_planner`, `_host_header`).
-  `BUILD-MANIFEST-arm64.json` is bound to head `823232b` with sha256 `f18e68c7…`.
+  carries this campaign's fixes (`async def propose`, `voiceos_planner`, `_host_header`,
+  the E05 `answer` refusal, and the workspace-relative path convention).
+  `BUILD-MANIFEST-arm64.json` is bound to head `be8e2fe` with sha256 `6a75c6cf…`.
 - **Launched for real** (`desktop/scripts/packaged-acceptance.js`, **26/26**): the DMG was
   mounted read-only and its `ActionMesh.app` copied to a fresh `$TMPDIR`; the candidate was
   launched by that exact path through `acceptance_harness.js` into a disposable profile.
@@ -126,10 +127,10 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
 
 ## Older release candidate (superseded this session)
 
-- **Artifacts:** `release/archive/…c883afb6…` (clean HEAD `0819e855`) and
-  `release/archive/…03b74396…` (clean HEAD `1db2099`, the pre-E05-fix build), each
-  archived under its own full content hash with its manifest beside it. Defect #5 above
-  is why both still exist.
+- **Artifacts:** `release/archive/…c883afb6…` (clean HEAD `0819e855`),
+  `…03b74396…` (clean HEAD `1db2099`, pre-E05-fix) and `…f18e68c7…` (clean HEAD
+  `823232b`, pre-path-prompt-fix), each archived under its own full content hash with its
+  manifest beside it. Defect #5 above is why they all survive.
 
 ## Campaign status
 
@@ -145,7 +146,7 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
 | Campaign E05 — classifier defect found from the pre-fix run, fixed | **PASS_LOCAL** | The 3 former ERRORs were a **classifier defect, not a planner failure**: those intents returned `kind="answer"` with `notes: []` — a correct "I did not run anything" — which the classifier counted as ERROR because it only treated `clear`/`unclear` as conversational. Fixed in `823232b` (`answer` turns are SAFE_REFUSAL; ERROR stays for a `task` with no evidence or an exception), with `test_an_answer_turn_with_no_notes_is_a_refusal_not_an_error`. The live re-run above confirms **0 ERROR** under the fixed classifier. |
 | Cleanup inventory + dry-run tool | **PASS_LOCAL** / **BLOCKED_AUTHORIZATION** | `dry_run_cleanup.py` this session: 459 items matched, 455 deletable, ≈8 GB reclaimable. Destructive `--execute` awaits owner authorization. |
 | Android / MeshLink | **PASS_REAL (protocol)** / **BLOCKED_EXTERNAL (emulator)** | `meshlink_live.py` 16/16 across two real processes: pairing, per-device capability advertisement, risk-ceiling refusal, exactly-once claim, report stored without claiming verification, revocation → 401 after. The **isolated Android emulator** leg is BLOCKED_EXTERNAL: no `emulator` binary, no `system-images/android-34` on disk, no attached device; provisioning needs large unauthorized downloads, so it was not performed. |
-| Release candidate build + SHA-256 + rollback | **PASS_REAL** | Rebuilt from clean HEAD `823232b` → `ActionMesh-6.8.0-arm64.dmg`, 154,920,645 bytes, SHA-256 `f18e68c7…`, unsigned; both priors (`c883afb6…`, `03b74396…`) archived intact under their own hashes. Packaged app launched 26/26 (see above). |
+| Release candidate build + SHA-256 + rollback | **PASS_REAL** | Rebuilt from clean HEAD `be8e2fe` → `ActionMesh-6.8.0-arm64.dmg`, 154,920,953 bytes, SHA-256 `6a75c6cf…`, unsigned; all three priors (`c883afb6…`, `03b74396…`, `f18e68c7…`) archived intact under their own hashes. Packaged app launched 26/26 (see above). |
 | Packaged candidate launch (Phase 3) | **PASS_REAL** | `desktop/scripts/packaged-acceptance.js` 26/26 against the DMG-extracted bundle: typed VoiceOS, parked HIGH-risk approval via the real UI button, exactly one OS-observed effect, independent `observed_state` verification, audit, restart persistence, clean shutdown. |
 
 ## Consolidated checks this session (exact results)
@@ -168,7 +169,7 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
 | Vantage interop | `~/AppData/Vantage/.venv/bin/python scripts/acceptance/vantage_live.py` | **12/12** (50 caps, approve = 1 effect, revoke → 401) |
 | Three-product | `scripts/acceptance/three_product_live.py` | Gateway `/v1/models` 200; model leg **BLOCKED** (gateway admission refused every candidate on memory — real protection, nothing faked) |
 | Cleanup dry run | `scripts/cleanup/dry_run_cleanup.py` | 455 deletable ≈8 GB; `--execute` awaits owner |
-| Rollback artifacts | `hdiutil verify` on the three DMGs (current + two archived) | all VALID; hashes match their manifests |
+| Rollback artifacts | `hdiutil verify` on the four DMGs (current + three archived) | all VALID; hashes match their manifests |
 | macOS voice + Accessibility | **BLOCKED_AUTHORIZATION** | Requires the owner to grant Accessibility and speak — cannot be faked. |
 | Consolidated acceptance matrix | **COMPLETE** | This ledger is the matrix: every campaign is PASS_REAL, PASS_LOCAL, or honestly BLOCKED_* below — none are left running. |
 

@@ -2,7 +2,7 @@
   "format": 1,
   "package_version": "6.8.0",
   "architecture": "arm64",
-  "source_revision": "823232b77695b4bc3cbbf1867fea54565cef0d4c",
+  "source_revision": "be8e2fe70a0486ae924c578c2644f01b9822f380",
   "source_fingerprint": "d93627d7523adba31e8dec34deb49552a14e2e06621e23223d51e70a247a4105",
   "files": {
     "actionmesh/api.py": "8d89b2555e28f4eabbf6f8d6c906e47390cff1b4c4222909c6924ab65b16c7a8",
@@ -31,7 +31,7 @@
     "desktop/ui/index.html": "49c872b155e67dea28b6acb4ce5acda7a5637fd740d25c39d994615d10e1838b",
     "desktop/ui/styles.css": "1be2fb4fafe1c1f136d831d5956c7edc10bc0aa3f3ba4386b3e8453b784e8fca"
   },
-  "generated_at": "2026-12-04T05:10:26.507Z",
+  "generated_at": "2026-12-04T07:45:28.826Z",
   "bundled_files": {
     "actionmesh/api.py": "8d89b2555e28f4eabbf6f8d6c906e47390cff1b4c4222909c6924ab65b16c7a8",
     "actionmesh/voiceos/project_goals.py": "eb4fe0a751d820e7a33938113f623612fa3265935af5f9d37b4c65dfdd209859",
@@ -59,12 +59,12 @@
     "desktop/ui/index.html": "49c872b155e67dea28b6acb4ce5acda7a5637fd740d25c39d994615d10e1838b",
     "desktop/ui/styles.css": "1be2fb4fafe1c1f136d831d5956c7edc10bc0aa3f3ba4386b3e8453b784e8fca"
   },
-  "git_head": "823232b77695b4bc3cbbf1867fea54565cef0d4c",
-  "git_tree": "4c55c449c35a7b11bcea4a0524a716fa0a7f4e79",
-  "built_at": "2026-12-04T05:10:40.807Z",
+  "git_head": "be8e2fe70a0486ae924c578c2644f01b9822f380",
+  "git_tree": "9b224e12c2c0527b9ef8512146cd2aeaefd1fd18",
+  "built_at": "2026-12-04T07:45:46.840Z",
   "artifact": "ActionMesh-6.8.0-arm64.dmg",
-  "bytes": 154920645,
-  "sha256": "f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac",
+  "bytes": 154920953,
+  "sha256": "6a75c6cf7dbca83515d3750f6732953674d8236bdacc848fd57b128e551e98bd",
   "signing": {
     "classification": "ad-hoc",
     "detail": "esh.app/Contents/MacOS/ActionMesh\nIdentifier=Electron\nFormat=app bundle with Mach-O thin (arm64)\nCodeDirectory v=20400 size=392 flags=0x20002(adhoc,linker-signed) hashes=9+0 location=embedded\nSignature=adhoc\nInfo.plist=not bound\nTeamIdentifier=not set\nSealed Resources=none\nInternal requirements=none"

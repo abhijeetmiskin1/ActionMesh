@@ -16,11 +16,11 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 
 | | |
 |---|---|
-| Source | `main` @ `823232b`, recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` and `desktop/release/BUILD-MANIFEST-arm64.json` |
-| Backend tests | **2802 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
+| Source | `main` @ `be8e2fe`, recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` and `desktop/release/BUILD-MANIFEST-arm64.json` |
+| Backend tests | **2803 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
 | Desktop tests | 289/289 |
 | Static analysis | ruff + mypy clean (150 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,920,645 bytes, sha256 `f18e68c7…d19dac`, built from clean HEAD `823232b`; immutable per-build manifest, DMG-contents verified; `hdiutil verify` VALID; prior candidates archived under their own hashes |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,920,953 bytes, sha256 `6a75c6cf…1e98bd`, built from clean HEAD `be8e2fe`; immutable per-build manifest, DMG-contents verified; `hdiutil verify` VALID; prior candidates archived under their own hashes |
 | Packaged runtime | **launched and exercised** in an isolated profile (OA-01, B9): 26/26 — typed VoiceOS, approval via the real UI button, one OS-observed effect, `observed_state` verification, audit, restart persistence |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
@@ -208,8 +208,8 @@ failures 0, 0.818s) whose answer was a real proposal — not the deterministic f
 ## B9 — Packaged candidate re-acceptance (2026-12-04)
 
 Ran against the rebuilt artifact `ActionMesh-6.8.0-arm64.dmg`
-(SHA-256 `f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac`, HEAD
-`823232b`), extracted from the DMG and launched in a
+(SHA-256 `6a75c6cf7dbca83515d3750f6732953674d8236bdacc848fd57b128e551e98bd`, HEAD
+`be8e2fe`), extracted from the DMG and launched in a
 disposable profile — never the installed app.
 
 | Step | Result |
