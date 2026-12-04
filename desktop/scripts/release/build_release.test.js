@@ -26,7 +26,7 @@ function mkTmp(prefix) {
 function tempRepo() {
   const root = mkTmp('am-guard-');
   // Lay out the same repo-relative paths sourceManifest reads, with known content.
-  for (const rel of integrity.PYTHON_FILES) {
+  for (const rel of integrity.pythonFiles(root)) {
     const full = path.join(root, rel);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, `# source ${rel}\n`);
@@ -41,7 +41,7 @@ function tempRepo() {
 
 function stageInto(root) {
   const staging = mkTmp('am-stage-');
-  for (const rel of integrity.PYTHON_FILES) {
+  for (const rel of integrity.pythonFiles(root)) {
     // Mirror stagedPythonPath: desktop/<x> -> <x>, everything else -> app/<rel>.
     const mapped = rel.startsWith('desktop/') ? rel.slice('desktop/'.length) : `app/${rel}`;
     const full = path.join(staging, mapped);
@@ -62,7 +62,7 @@ test('a stale staged runtime is rejected (the packaging defect)', () => {
   const root = tempRepo();
   const staging = stageInto(root);
   // Corrupt ONE staged file so it no longer matches source.
-  const r0 = integrity.PYTHON_FILES[0];
+  const r0 = integrity.pythonFiles(root)[0];
   const victim = path.join(staging, r0.startsWith('desktop/') ? r0.slice('desktop/'.length) : `app/${r0}`);
   fs.appendFileSync(victim, '# stale\n');
   const manifest = integrity.sourceManifest(root, '0.0.0', 'arm64');
@@ -76,10 +76,30 @@ test('a stale staged runtime is rejected (the packaging defect)', () => {
 test('a MISSING staged module is rejected', () => {
   const root = tempRepo();
   const staging = stageInto(root);
-  const m0 = integrity.PYTHON_FILES[0];
+  const m0 = integrity.pythonFiles(root)[0];
   fs.rmSync(path.join(staging, m0.startsWith('desktop/') ? m0.slice('desktop/'.length) : `app/${m0}`));
   const manifest = integrity.sourceManifest(root, '0.0.0', 'arm64');
   assert.throws(() => integrity.verifyStaging(root, staging, manifest));
+});
+
+test('every shipped module is in the manifest, not just a curated subset', () => {
+  // `voiceos/llm.py` (the model planner) was absent from the hand-picked list, so a
+  // rebuild that changed only the planner left the recorded fingerprint unchanged.
+  const root = tempRepo();
+  for (const rel of ['voiceos/llm.py', 'voiceos/website_workflows.py']) {
+    fs.mkdirSync(path.join(root, 'actionmesh', 'voiceos'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'actionmesh', rel), '# present\n');
+  }
+  const manifest = integrity.sourceManifest(root, '0.0.0', 'arm64');
+  const recorded = Object.keys(manifest.files);
+  assert.ok(recorded.includes('actionmesh/voiceos/llm.py'));
+  assert.ok(recorded.includes('actionmesh/voiceos/website_workflows.py'));
+  // A module added later is picked up without anyone updating a list.
+  fs.writeFileSync(path.join(root, 'actionmesh', 'voiceos', 'brand_new.py'), '# new\n');
+  const after = integrity.sourceManifest(root, '0.0.0', 'arm64');
+  assert.ok(Object.keys(after.files).includes('actionmesh/voiceos/brand_new.py'));
+  assert.notEqual(after.source_fingerprint, manifest.source_fingerprint,
+    'a changed shipped source tree must change the fingerprint');
 });
 
 // The canonical build must use a verified LOCAL electron distribution rather than

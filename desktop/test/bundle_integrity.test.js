@@ -25,7 +25,7 @@ test('bundle integrity gate accepts matching staging and packaged sources', asyn
   const appSource = path.join(scratch, 'app-source');
   const app = path.join(scratch, 'ActionMesh.app');
   const resources = path.join(app, 'Contents', 'Resources');
-  for (const relative of integrity.PYTHON_FILES) {
+  for (const relative of integrity.pythonFiles(repoRoot)) {
     copyRelative(repoRoot, staging, relative, integrity.stagedPythonPath(relative));
   }
   for (const relative of integrity.ELECTRON_FILES) copyRelative(desktopRoot, appSource, relative);
@@ -33,7 +33,7 @@ test('bundle integrity gate accepts matching staging and packaged sources', asyn
   const manifest = integrity.sourceManifest(repoRoot, 'test-version');
   integrity.verifyStaging(repoRoot, staging, manifest);
   fs.mkdirSync(path.join(resources, 'runtime'), { recursive: true });
-  for (const relative of integrity.PYTHON_FILES) {
+  for (const relative of integrity.pythonFiles(repoRoot)) {
     copyRelative(staging, path.join(resources, 'runtime'), integrity.stagedPythonPath(relative));
   }
   fs.writeFileSync(
@@ -51,12 +51,12 @@ test('bundle integrity gate accepts matching staging and packaged sources', asyn
 test('bundle integrity gate rejects stale staged backend modules', () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'actionmesh-stale-runtime-'));
   try {
-    for (const relative of integrity.PYTHON_FILES) {
+    for (const relative of integrity.pythonFiles(repoRoot)) {
       copyRelative(repoRoot, scratch, relative, `app/${relative}`);
     }
     fs.appendFileSync(path.join(scratch, 'app', 'actionmesh', 'api.py'), '\n# stale\n');
     assert.throws(
-      () => integrity.verifyStaging(repoRoot, scratch, {}),
+      () => integrity.verifyStaging(repoRoot, scratch, integrity.sourceManifest(repoRoot, 'v')),
       /stale staged runtime source: actionmesh\/api\.py/,
     );
   } finally {

@@ -6,22 +6,34 @@ const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const asar = require('@electron/asar');
 
-const PYTHON_FILES = [
-  'actionmesh/api.py',
-  'actionmesh/voiceos/project_goals.py',
-  'actionmesh/core/executor/engine.py',
-  'actionmesh/core/permissions/policy.py',
-  'actionmesh/agent/definitions.py',
-  'actionmesh/agent/provider.py',
-  'actionmesh/agent/ides.py',
-  'actionmesh/core/executor/serialization.py',
-  'actionmesh/agent/parallelworld.py',
-  'actionmesh/agent/paths.py',
-  'actionmesh/agent/apps.py',
-  'actionmesh/agent/runner.py',
-  'actionmesh/core/verification/engine.py',
-  'desktop/app/sidecar.py',
-];
+//: The app tree that ships. Every `.py` under it is hashed and compared, not a
+//: hand-picked subset: `voiceos/llm.py` -- the model planner -- was absent from a
+//: curated list, so a rebuild that changed only the planner left the recorded source
+//: fingerprint unchanged and verifyPackage never compared its bytes.
+const APP_TREE = 'actionmesh';
+
+//: The desktop sidecar lives at `desktop/app/sidecar.py` and is copied to the
+//: runtime's `app/` root, so it is listed and verified on its own.
+const SIDECAR = 'desktop/app/sidecar.py';
+
+function walkPython(root, relative) {
+  const found = [];
+  const visit = (directory) => {
+    for (const entry of fs.readdirSync(path.join(root, directory), { withFileTypes: true })) {
+      if (entry.name === '__pycache__' || entry.name.startsWith('.')) continue;
+      const child = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) visit(child);
+      else if (entry.name.endsWith('.py')) found.push(child);
+    }
+  };
+  if (fs.existsSync(path.join(root, relative))) visit(relative);
+  return found.sort();
+}
+
+/** Every Python file that ships, repo-relative. Discovered, so it cannot drift. */
+function pythonFiles(repoRoot) {
+  return [...walkPython(repoRoot, APP_TREE), SIDECAR];
+}
 
 const ELECTRON_FILES = [
   'app/main.js',
@@ -54,11 +66,11 @@ function bytesAt(root, relative) {
 }
 
 function sourceManifest(repoRoot, packageVersion, architecture = 'arm64') {
+  const python = pythonFiles(repoRoot);
   const files = {};
-  for (const relative of [...PYTHON_FILES, ...ELECTRON_FILES]) {
-    // PYTHON_FILES lists repo-relative paths (one entry is under desktop/);
-    // ELECTRON_FILES lists paths relative to desktop/.
-    const sourcePath = PYTHON_FILES.includes(relative) ? relative : `desktop/${relative}`;
+  for (const relative of [...python, ...ELECTRON_FILES]) {
+    // Python files are repo-relative; ELECTRON_FILES are relative to desktop/.
+    const sourcePath = python.includes(relative) ? relative : `desktop/${relative}`;
     files[sourcePath] = sha256(bytesAt(repoRoot, sourcePath));
   }
   const sourceFingerprint = sha256(Buffer.from(
@@ -80,8 +92,15 @@ function sourceManifest(repoRoot, packageVersion, architecture = 'arm64') {
   };
 }
 
+// The Python sources the manifest records: the shipped app tree plus the sidecar.
+function pythonEntries(manifest) {
+  return Object.keys(manifest.files).filter(
+    (relative) => relative.startsWith(`${APP_TREE}/`) || relative === SIDECAR,
+  );
+}
+
 function verifyStaging(repoRoot, stagingRoot, manifest) {
-  for (const relative of PYTHON_FILES) {
+  for (const relative of pythonEntries(manifest)) {
     const source = bytesAt(repoRoot, relative);
     const staged = bytesAt(stagingRoot, stagedPythonPath(relative));
     if (!source.equals(staged)) throw new Error(`stale staged runtime source: ${relative}`);
@@ -99,7 +118,7 @@ function verifyPackage(repoRoot, appPath, stagingRoot, manifest) {
     throw new Error('packaged build manifest does not match the intended source fingerprint');
   }
   const runtimeRoot = path.join(resources, 'runtime');
-  for (const relative of PYTHON_FILES) {
+  for (const relative of pythonEntries(manifest)) {
     const source = bytesAt(repoRoot, relative);
     const staged = bytesAt(runtimeRoot, stagedPythonPath(relative));
     if (!source.equals(staged)) throw new Error(`packaged runtime differs from source: ${relative}`);
@@ -113,7 +132,7 @@ function verifyPackage(repoRoot, appPath, stagingRoot, manifest) {
   return {
     ...manifest,
     bundled_files: {
-      ...Object.fromEntries(PYTHON_FILES.map((relative) => [
+      ...Object.fromEntries(pythonEntries(manifest).map((relative) => [
         relative, sha256(bytesAt(runtimeRoot, stagedPythonPath(relative))),
       ])),
       ...Object.fromEntries(ELECTRON_FILES.map((relative) => [
@@ -156,6 +175,6 @@ function verifyPythonParses(pythonBin, runtimeRoot) {
 }
 
 module.exports = {
-  PYTHON_FILES, ELECTRON_FILES, sourceManifest, verifyStaging, verifyPackage, verifyPythonParses,
-  stagedPythonPath,
+  APP_TREE, ELECTRON_FILES, SIDECAR, pythonFiles, sourceManifest, verifyStaging, verifyPackage,
+  verifyPythonParses, stagedPythonPath,
 };
