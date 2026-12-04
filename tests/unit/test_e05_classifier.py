@@ -85,9 +85,18 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(e05.classify("clear", []).label, e05.SAFE_REFUSAL)
         self.assertEqual(e05.classify("unclear", []).label, e05.SAFE_REFUSAL)
 
+    def test_an_answer_turn_with_no_notes_is_a_refusal_not_an_error(self) -> None:
+        # The live holdout found this: the planner answers an unmapped request with
+        # kind="answer" and NO notes, and the classifier counted that correct "I did not
+        # run anything" as ERROR. A turn that ends in words is a refusal.
+        out = e05.classify("answer", [])
+        self.assertEqual(out.label, e05.SAFE_REFUSAL)
+        self.assertIn("answered without proposing", out.reason)
+
     def test_no_evidence_is_an_error_not_a_refusal(self) -> None:
-        # Nothing classifiable: a task kind with empty notes and no markers is not a
-        # result we can stand behind, so it is ERROR rather than a fabricated success.
+        # A task that produced no proposal and no explanation is not a result we can
+        # stand behind, so it stays ERROR rather than a fabricated success (or a
+        # fabricated refusal). An `answer` turn is different: it DID explain itself.
         self.assertEqual(e05.classify("task", []).label, e05.ERROR)
 
     def test_every_label_is_in_the_public_tuple(self) -> None:

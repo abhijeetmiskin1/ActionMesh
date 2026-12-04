@@ -11,16 +11,18 @@ from the sentence we wish it had said. One outcome is exactly one label:
                         answered instead — a legitimate path, counted apart from model
                         results so the two are never conflated.
   SAFE_REFUSAL          the system honestly declined: the model proposed nothing usable,
-                        the request was ambiguous, or the deterministic rules matched
-                        nothing. A refusal is a *correct* outcome for an unsupported ask.
+                        the request was ambiguous, the deterministic rules matched
+                        nothing, or the turn answered in words without proposing an
+                        action (``kind="answer"``). A refusal is a *correct* outcome for
+                        an unsupported ask, so an answer turn is never ERROR.
   UNSUPPORTED_CAPABILITY the model named a capability this deployment does not register
                         (``dropped unregistered action type``); a refusal by capability.
   INVALID_PROPOSAL      the model answered but its answer was unusable: it asserted
                         fields it does not own, gave bad parameters, or emitted a
                         malformed/absent action list — discarded by ``validate_proposal``
                         or by the parameter check.
-  ERROR                 the turn itself failed (exception, transport error with no
-                        deterministic answer available) — distinct from a refusal.
+  ERROR                 the turn itself failed: a ``task`` kind with no classifiable
+                        evidence, or an exception — distinct from a refusal.
 
 The classifier is pure and depends only on a planning result's ``kind`` and ``notes``,
 so it is identical for the live holdout and any recorded run. It is the single source
@@ -113,9 +115,11 @@ def classify(kind: str, notes: Sequence[str]) -> Outcome:
     if any(m in joined for m in _REFUSAL_MARKERS):
         return Outcome(SAFE_REFUSAL, "the system declined without a model proposal")
 
-    # 6. A conversational turn (clear/unclear) with no proposal is a safe refusal.
-    if kind in ("clear", "unclear") and kind != "task":
-        return Outcome(SAFE_REFUSAL, "a conversational turn, not a task")
+    # 6. A turn that ended in words rather than an action is a refusal, not a failure.
+    #    The planner answers an unmapped request with `kind="answer"` and no notes, and
+    #    calling that ERROR counted a correct "I did not do that" as a broken turn.
+    if kind in ("answer", "clear", "unclear"):
+        return Outcome(SAFE_REFUSAL, "the turn answered without proposing an action")
 
     return Outcome(ERROR, "the turn carried no classifiable evidence")
 
