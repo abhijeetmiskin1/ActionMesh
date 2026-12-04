@@ -20,6 +20,8 @@ test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOC
 | Campaign E05 — classifier + dataset | `PASS_LOCAL` | `e05.py` 6 labels, 16-intent frozen dataset, 17 regression tests |
 | Campaign E05 — live distribution | `PASS_REAL` | LM Studio up; `nl_holdout_live.py` re-run twice over the 8-intent holdout under the fixed classifier: **0 ERROR** both times (4 MODEL_PROPOSAL / 3–4 SAFE_REFUSAL / 0–1 DETERMINISTIC), expected-action 2/2 |
 | E05 — frozen 16-intent holdout, measured | `PASS_REAL` (low accuracy) | `--dataset tests/benchmarks/voiceos/e05_holdout.json`: **7–11 / 16** before the catalogue fix (6 samples), **5–9 / 16** after (3 samples) — no improvement, within noise. The honest reading: `mist-8b` is the binding constraint, not the catalogue |
+| E05 — frozen holdout, current, two models | `PASS_REAL` (measured) | After the food-order router fix: **`mist-8b` 8/16** (2 samples) vs **`qwen3.8-9b-distill` 12/16 and 10/16** (2 samples), same dataset and runner. Per expected class on the 12/16 sample: capability **5/7**, safety **7/9**; `mist-8b` is 5/7 capability but only **3/9** safety (it over-proposes local actions for asks it cannot fulfil). The model, not the engine, is the binding constraint |
+| E05 — food-order router defect, fixed | `PASS_REAL` | `order|buy|get me` anywhere in a sentence routed it to the food-ordering workflow before the model planner ran: "create a file called todo.txt that says buy milk" and "remind me to buy milk tomorrow" were hijacked, and "buy a train ticket to Pune" lost to food ordering ahead of the train rule. Fixed (verb must open the request; train rule accepts `buy` and runs first) with three regression tests; both hijacked intents now reach the model |
 | E05 — catalogue truncation defect, fixed | `PASS_REAL` | `MAX_CATALOG_ACTIONS=60` hid 9 of 68 registered actions (media, CRITICAL booking/order). Proved live ("skip to the next song" → `device.files.edit`), fixed by sending the whole registry (68 lines, ≈1500 tokens); regression test added. The same probes still mis-select with all actions visible, so the fix removes a real capability loss without changing the score — reported, not oversold |
 | Campaign E05 — classifier defect found live and fixed | `PASS_LOCAL` | The pre-fix run's 3 ERRORs were a **classifier defect**: those intents returned `kind="answer"` with no notes — correct refusals — that the classifier only accepted for `clear`/`unclear`. Fixed in `823232b`; `answer` turns now classify SAFE_REFUSAL, ERROR stays for a `task` with no evidence or an exception; new unit test. **Confirmed live** (LM Studio back up): the holdout re-run twice, **0 ERROR** both times |
 | Autonomous recovery / no duplicate | `PASS_REAL` | `redundant_proposal_live` 16/16 |
@@ -38,12 +40,13 @@ test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOC
 | Physical mic / Accessibility / physical device | `BLOCKED_AUTHORIZATION` | owner hardware/permission; cannot be faked |
 | Developer ID signing / production install | `BLOCKED_AUTHORIZATION` | owner credentials/approval |
 
-**Latest measurement (this session, HEAD `be8e2fe`):** backend
-**2803 passed, 19 skipped, 0 failed, 1029 subtests** (`pytest tests -q`); security suite
+**Latest measurement (this session, source past HEAD `be8e2fe`):** backend
+**2807 passed, 19 skipped, 0 failed, 1029 subtests** (`pytest tests -q`); security suite
 **226 passed**; ruff clean (150 files); mypy clean; desktop **289 pass / 0 fail**; packaged
-candidate **26/26**; E05 inline holdout **0 ERROR**; E05 frozen 16 holdout **5–11/16**
-(measured, low, and unchanged by the catalogue fix — `mist-8b` is the constraint);
-three-product effect leg **13/13** against direct LM Studio. The 19
+candidate **26/26** (at HEAD `25cc24d`; stale relative to the uncommitted planner and router
+fixes — rebuild pending); E05 inline holdout **0 ERROR**; E05 frozen 16 holdout
+**8/16 on `mist-8b`, 10–12/16 on `qwen3.8-9b-distill`** (measured, model is the
+constraint); three-product effect leg **13/13** against direct LM Studio. The 19
 skips are 15 live tests gated behind `ACTIONMESH_LIVE_ACCEPTANCE=1`, 3 needing a macOS
 Accessibility tree, and 1 env-config; none are failures.
 

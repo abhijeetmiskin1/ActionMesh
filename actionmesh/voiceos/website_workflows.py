@@ -629,8 +629,15 @@ def _food_query_from(text: str) -> str:
     return " ".join(words) if words else ""
 
 
+# The ordering verb must OPEN the request (after an optional polite lead-in). An
+# `order|buy|get me` anywhere in the sentence used to route "create a file called
+# todo.txt that says buy milk" and "buy a train ticket to Pune" into the food-ordering
+# workflow before either the planner or the more specific train rule could see them.
 _FOOD_ORDER_RX = re.compile(
-    r"\b(?:order|buy|place an order for|get me)\b[^.]{0,60}", re.I
+    r"^(?:(?:please|hey|ok|okay|can you|could you|would you|i want to|i'd like to|"
+    r"i would like to)\s+)?"
+    r"(?:order|buy|place an order for|get me)\b[^.]{0,60}",
+    re.I,
 )
 _FOOD_DISCOVER_RX = re.compile(
     r"(?:\b(?:show|find|search|discover|look for|looking for|browse)\b[^.]{0,60}"
@@ -640,7 +647,7 @@ _FOOD_DISCOVER_RX = re.compile(
     re.I,
 )
 _TRAIN_BOOK_RX = re.compile(
-    r"\b(?:book|reserve|purchase)\b[^.]{0,24}?\b(?:train|trains|ticket)s?\b", re.I
+    r"\b(?:book|buy|reserve|purchase)\b[^.]{0,24}?\b(?:train|trains|ticket)s?\b", re.I
 )
 _TRAIN_SEARCH_RX = re.compile(
     r"\b(?:find|search|show|check|look for|see|what are|are there|trains? (?:from|to|around|at))\b"
@@ -700,10 +707,12 @@ def match_website_intent(text: str) -> str | None:
     cleaned = " ".join(text.lower().split())
     if _DEAL_SEARCH_RX.fullmatch(cleaned):
         return "deal.search"
-    if _FOOD_ORDER_RX.search(cleaned) and _food_query_from(cleaned):
-        return "food.order"
+    # Train booking is the more specific read of "buy a train ticket": let it claim the
+    # sentence before the generic food-order rule can.
     if _TRAIN_BOOK_RX.search(cleaned):
         return "train.book"
+    if _FOOD_ORDER_RX.search(cleaned) and _food_query_from(cleaned):
+        return "food.order"
     if _TRAIN_SEARCH_RX.search(cleaned):
         return "train.search"
     if _WEB_SEARCH_RX.search(cleaned):

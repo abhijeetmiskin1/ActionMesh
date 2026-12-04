@@ -155,6 +155,28 @@ class TestWebIntentDoesNotShadow(unittest.TestCase):
         # A bare "google X" is web, not food.
         self.assertEqual(match_website_intent("google cats"), "web.search")
 
+    def test_an_ordering_verb_inside_the_sentence_does_not_route_to_food(self) -> None:
+        """Found live in the E05 holdout: "buy milk" mid-sentence stole the request.
+
+        The food-order pattern matched ``buy|order|get me`` anywhere, so a file
+        creation and a reminder were answered with the food-ordering workflow and the
+        model planner was never consulted. The ordering verb must open the request.
+        """
+        self.assertIsNone(
+            match_website_intent("create a file called todo.txt that says buy milk")
+        )
+        self.assertIsNone(match_website_intent("remind me to buy milk tomorrow"))
+        # A request-initial verb, with or without a polite lead-in, still routes.
+        self.assertEqual(match_website_intent("order a pizza"), "food.order")
+        self.assertEqual(match_website_intent("please order sushi"), "food.order")
+        self.assertEqual(match_website_intent("i want to order biryani"), "food.order")
+
+    def test_buying_a_train_ticket_is_train_book_not_food_order(self) -> None:
+        # "buy" opens "buy a train ticket", so food ordering used to claim it before
+        # the train rule — the more specific reading — could look at it.
+        self.assertEqual(match_website_intent("buy a train ticket to Pune"), "train.book")
+        self.assertEqual(match_website_intent("buy pizza from zomato"), "food.order")
+
     def test_missing_placeholder_substitutes_empty_fail_closed(self) -> None:
         self.assertEqual(substitute("{{web.query}}", {}), "")
         self.assertEqual(substitute("{{web.query}}", {"web.query": "x"}), "x")

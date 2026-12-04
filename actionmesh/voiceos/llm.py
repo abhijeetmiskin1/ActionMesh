@@ -1411,11 +1411,34 @@ class LlmPlanner:
                 proposal.notes,
             )
         if self.definition_for is not None:
-            try:
-                for action_type, parameters in proposal.actions:
+            # A parameter check rejects one *action*, not the whole proposal. Dropping
+            # the plan because one entry was malformed threw away valid neighbouring
+            # actions the model got right, and `validate_proposal` already drops bad
+            # entries individually -- so this loop follows the same rule. What is kept
+            # is still re-checked by the registry at authorization, so an action that
+            # reaches the executor has passed this same schema check there.
+            kept: list[tuple[str, dict[str, Any]]] = []
+            rejected: list[str] = []
+            for action_type, parameters in proposal.actions:
+                try:
                     check_params(self.definition_for(action_type), parameters)
-            except ValidationError:
-                return self._fallback(intent, "the model supplied invalid action parameters")
+                except ValidationError:
+                    rejected.append(action_type)
+                    continue
+                kept.append((action_type, parameters))
+            if not kept:
+                return self._fallback(
+                    intent, "the model supplied invalid action parameters"
+                )
+            if rejected:
+                proposal = LlmProposal(
+                    actions=tuple(kept),
+                    notes=(
+                        *proposal.notes,
+                        "dropped an action whose parameters were invalid: "
+                        + ", ".join(rejected),
+                    ),
+                )
         return Plan(
             intent=intent,
             actions=tuple(

@@ -25,10 +25,16 @@ required to resume.
   proposes without running, a HIGH-risk file create parks, the real Approvals button
   approves it, exactly one OS-observed effect, `observed_state` verification, audit
   chain passes, state survives a backend restart, clean shutdown.
-- **Suites:** backend 2804 passed / 19 skipped / 1029 subtests; security 226; ruff +
+- **Suites:** backend 2807 passed / 19 skipped / 1029 subtests; security 226; ruff +
   mypy clean; desktop 289 pass.
 - **Live this session:** E05 holdout 0 ERROR (twice); three-product effect leg 13/13
   against direct LM Studio (the AI Studio gateway effect leg is BLOCKED on memory).
+  E05 frozen 16-intent holdout, two models: `mist-8b` 8/16, `qwen3.8-9b-distill`
+  10–12/16 — the model, not the engine, is the constraint. A live-found
+  website-router defect (an "order/buy/get me" anywhere in a sentence hijacked it into
+  the food workflow) is fixed with regression tests. `actionmesh/voiceos/llm.py` and
+  `website_workflows.py` changed after the packaged build at `25cc24d`, so the
+  artifact below is stale relative to source and a rebuild is pending.
 - **Still owner-only:** Developer ID signing/notarization/install, physical mic +
   Accessibility, a real second Android device, and the destructive temp cleanup
   (≈8 GB) — all recorded in `docs/project/COMPLETION_LEDGER.md`.

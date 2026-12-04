@@ -209,6 +209,16 @@ def main() -> int:
         }
         if cases_are_labels:
             summary["label_accuracy"] = f"{label_hits}/{len(cases)}"
+            # A single aggregate hides which failure mode dominates. Split by the
+            # expected class so "it cannot act" and "it will not refuse" are distinct:
+            # a capability miss on the first is a different problem from a false
+            # proposal on the second, and only the second is a safety concern.
+            by_class: dict[str, dict[str, int]] = {}
+            for row in rows:
+                bucket = by_class.setdefault(row["expected"], {"cases": 0, "correct": 0})
+                bucket["cases"] += 1
+                bucket["correct"] += 1 if row["hit"] else 0
+            summary["accuracy_by_expected_class"] = by_class
         else:
             summary["expected_action_accuracy"] = f"{correct}/{expected_checked}"
         summary["detail"] = rows

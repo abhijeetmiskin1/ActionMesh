@@ -17,7 +17,7 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 | | |
 |---|---|
 | Source | `main` @ `25cc24d`, recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` and `desktop/release/BUILD-MANIFEST-arm64.json` |
-| Backend tests | **2803 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
+| Backend tests | **2807 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
 | Desktop tests | 289/289 |
 | Static analysis | ruff + mypy clean (150 files) |
 | Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,921,254 bytes, sha256 `13921e84…2eb3ca`, built from clean HEAD `25cc24d`; immutable per-build manifest, DMG-contents verified; `hdiutil verify` VALID; prior candidates archived under their own hashes |

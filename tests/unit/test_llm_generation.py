@@ -183,6 +183,34 @@ class TestThePlannerStillPoliciesTheAnswer(unittest.TestCase):
                 )
                 self.assertTrue(all(a.parameters == {"app": "calculator"} for a in plan.actions))
 
+    def test_a_bad_action_is_dropped_without_discarding_its_valid_neighbours(self) -> None:
+        # A two-action plan whose second entry has invalid parameters must keep the
+        # first. Dropping the whole plan threw away an action the model got right --
+        # the same all-or-nothing mistake `validate_proposal` already avoids per entry,
+        # and the kept action is re-checked by the registry before it can execute.
+        from actionmesh.agent.definitions import register_device_actions
+        from actionmesh.core.registry import ActionRegistry
+
+        registry = ActionRegistry.with_seeds()
+        register_device_actions(registry)
+        planner = LlmPlanner(
+            provider=_desktop(),
+            fallback=RuleBasedPlanner(known_action=registry.has),
+            known_action=registry.has,
+            definition_for=registry.get,
+        )
+        raw = {"actions": [
+            {"type": "device.files.list", "parameters": {"path": "."}},
+            {"type": "device.files.create", "parameters": {"path": "x.txt"}},  # no content
+        ]}
+        with mock.patch("actionmesh.voiceos.llm.model_bridge.generate", return_value=raw):
+            plan = planner.plan("list my files and write one")
+        self.assertEqual([a.type for a in plan.actions], ["device.files.list"])
+        self.assertIn("dropped an action whose parameters were invalid", " ".join(plan.notes))
+        self.assertIn("device.files.create", " ".join(plan.notes))
+        # It is still a model result, not a silent fallback to the deterministic planner.
+        self.assertIn("planned by desktop", " ".join(plan.notes))
+
     def test_an_unregistered_action_never_reaches_the_plan(self) -> None:
         raw = {"actions": [{"type": "system.wipe_everything", "parameters": {}}]}
         with mock.patch("actionmesh.voiceos.llm.model_bridge.generate", return_value=raw):
