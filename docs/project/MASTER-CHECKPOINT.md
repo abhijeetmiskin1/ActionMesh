@@ -9,9 +9,14 @@ required to resume.
 ## Current release candidate (2026-12-04)
 
 - **Source:** HEAD `823232b77695b4bc3cbbf1867fea54565cef0d4c` (`git_tree 4c55c449`),
-  clean except this session's doc edits. HEAD carries one product fix made after the
-  first rebuild: the E05 classifier now labels a `kind="answer"` turn with no notes as
-  SAFE_REFUSAL instead of ERROR (proved by probe + `tests/unit/test_e05_classifier.py`).
+  clean except this session's edits. HEAD carries one product fix made after the first
+  rebuild: the E05 classifier now labels a `kind="answer"` turn with no notes as
+  SAFE_REFUSAL instead of ERROR (proved by a live holdout re-run — 0 ERROR — plus
+  `tests/unit/test_e05_classifier.py`). A second product fix is **committed after HEAD
+  (this session)**: the planner prompt now states file paths are workspace-relative (a
+  live model emitted `/workspace/x.txt` and failed closed; covered by a unit test).
+  **The packaged DMG below predates that fix** — rebuild from a newer HEAD for a release
+  that carries it; the source tree and all suites include it.
 - **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,920,645 bytes, SHA-256
   `f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac`, **unsigned**
   (ad-hoc). Prior candidates archived intact under their own hashes
@@ -21,8 +26,10 @@ required to resume.
   proposes without running, a HIGH-risk file create parks, the real Approvals button
   approves it, exactly one OS-observed effect, `observed_state` verification, audit
   chain passes, state survives a backend restart, clean shutdown.
-- **Suites:** backend 2802 passed / 19 skipped / 1029 subtests; security 226; ruff +
+- **Suites:** backend 2803 passed / 19 skipped / 1029 subtests; security 226; ruff +
   mypy clean; desktop 289 pass.
+- **Live this session:** E05 holdout 0 ERROR (twice); three-product effect leg 13/13
+  against direct LM Studio (the AI Studio gateway effect leg is BLOCKED on memory).
 - **Still owner-only:** Developer ID signing/notarization/install, physical mic +
   Accessibility, a real second Android device, and the destructive temp cleanup
   (≈8 GB) — all recorded in `docs/project/COMPLETION_LEDGER.md`.

@@ -97,9 +97,32 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
    is SAFE_REFUSAL, and ERROR is reserved for a `task` with no classifiable evidence or an
    exception. Covered by `tests/unit/test_e05_classifier.py`
    (`test_an_answer_turn_with_no_notes_is_a_refusal_not_an_error`). All three now classify
-   SAFE_REFUSAL. The live distribution was not re-run (LM Studio went down; restarting the
-   owner's application is their action), so only the classifier fix is verified — by probe
-   and unit test, not by a fresh holdout.
+   SAFE_REFUSAL. **Live re-run this session** (LM Studio back up): 8-intent holdout, twice —
+   0 ERROR both times (4 MODEL_PROPOSAL / 3–4 SAFE_REFUSAL / 0–1 DETERMINISTIC).
+
+7. **The planner prompt gave no path convention, so a live model wrote `/workspace/x.txt`.**
+   `_SYSTEM_PROMPT` said nothing about how file paths are interpreted. Looking at a real
+   `mist-8b` trace, the model reasoned aloud about whether to use `x.txt`, `workspace_root/x.txt`
+   or `/workspace/x.txt` and chose the last. A leading `/` is stripped to a workspace-
+   *relative* path, so `/workspace/x.txt` names a nonexistent `workspace/` subdirectory, and
+   `create` correctly refuses a missing parent (it does not make directory trees). The effect
+   failed closed — correct — but on a path the prompt invited. Fixed in `actionmesh/voiceos/llm.py`:
+   the prompt now states paths are workspace-relative and names the wrong form to avoid.
+   Covered by `tests/unit/test_llm_openai_compatible.py::test_the_system_prompt_says_file_paths_are_relative_to_the_workspace`.
+   Verified against `mist-8b`: 4/4 samples now propose a plain relative `hello-probe.txt`,
+   and the end-to-end effect lands.
+
+8. **The three-product harness could never exercise its own effect leg.** `three_product_live.py`
+   asked for a `device.files.create` (a *write*) but (a) recorded no `file.write` consent,
+   (b) assumed `allow_high_risk` could ride in the `/execute` body — it is deliberately
+   server-side-only and ignored, so the run always parked, and (c) read `record["verified"]`
+   at the top level, but verification lives in the per-node `results[<node>].verification`.
+   Fixed: the harness records operator consent through the real `/consents` route, approves
+   the parked action through the real `/approvals` route on the server-minted `act_…` id,
+   polls the record until it settles, and reads the node view. Also gives one frozen intent a
+   bounded number of samples (`PLAN_ATTEMPTS=4`) so a stochastic model's occasional
+   unregistered-type answer is recorded rather than read as a pipeline failure. Verified 13/13
+   twice against direct LM Studio.
 
 ## Older release candidate (superseded this session)
 
@@ -115,11 +138,11 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
 | AI Studio gateway auth matrix | **PASS_REAL** | 6/6 on 17801 (missing/invalid/wrong/valid bearer, `/api/status`, `/api/whoami`, `/api/jobs` no-auth → 401; master=true). Token never printed. Auth never disabled. |
 | AI Studio authenticated job (capability path) | **PASS_REAL** | `POST /api/jobs` (chat, qwen3.8-9b-distill) → QUEUED→COMPLETED, output `'pong'`. Required `X-Studio-Request: 1`. |
 | Vantage interop (real client) | **PASS_REAL** | `vantage_live.py` 12/12 under Vantage's own venv: 50 caps discovered, uncredentialed rejected, risk gate parks, approval = exactly one effect, revocation enforced. |
-| Three-product ActionMesh→AI Studio gateway→model→executor | **PASS_REAL (through the model)** | After the `Host` fix: planner reached the model and proposed `device.files.create{path,content}` via `planned by openai_compatible`. The full file-effect + verification legs still need a model that plans *and* an admittable model resident — see BLOCKED_EXTERNAL below. |
+| Three-product ActionMesh→AI Studio gateway→model→executor | **PASS_REAL (through the model) / BLOCKED_EXTERNAL (gateway effect leg)** | Two defects were found and fixed this session (see Defects #7–#8). The full effect leg now runs green **through direct LM Studio** (`three_product_live.py` 13/13, twice): the model plans `device.files.create{path,content}`, consent is recorded for `file.write`, the HIGH-risk action parks and is approved on its server-minted id, exactly one file lands with the requested bytes, and the record reports `verified=true` by `observed_state` (`simulated=false`). The **gateway** leg remains BLOCKED_EXTERNAL: every planner (`mist-8b` needs 6771 MB) is admission-refused while `lfm3-1.7b` (admissible) never emits a tool call at any budget, and the resident models holding the memory are the owner's. |
 | Campaign J — mission detection (managed process) | **PASS_REAL** | `campaign_j_mission_detection.py` 5/5 cycles (re-run this session): managed `proc_0001..0005` started+owned, mission `met`, killed via `device.server.stop`, transition `met`→`violated` measured on `time.monotonic()`: **p50 0.987 s, p95 0.995 s, max 0.995 s**. Negative control: unmanaged listener never `met`. |
 | Campaign E05 — classifier + frozen dataset | **PASS_LOCAL** | `actionmesh/voiceos/e05.py` (6 labels) + `tests/benchmarks/voiceos/e05_holdout.json` (16 frozen intents) + `tests/unit/test_e05_classifier.py` (17 tests). |
-| Campaign E05 — live distribution | **PASS_REAL** (pre-fix) | LM Studio back up; `nl_holdout_live.py` (model `mist-8b`, `openai_compatible`) over the 8-intent holdout: **4 MODEL_PROPOSAL, 1 DETERMINISTIC, 3 ERROR**, expected-action hit 1/2. Reported as a distribution, not tuned. |
-| Campaign E05 — classifier defect found from that run, fixed | **PASS_LOCAL** | The 3 ERRORs were a **classifier defect, not a planner failure**: probing the exact intents showed each returned `kind="answer"` with `notes: []` — a correct "I did not run anything" — which the classifier counted as ERROR because it only treated `clear`/`unclear` as conversational. Fixed in `823232b` (`answer` turns are SAFE_REFUSAL; ERROR stays for a `task` with no evidence or an exception), with `test_an_answer_turn_with_no_notes_is_a_refusal_not_an_error`. All 3 now classify **SAFE_REFUSAL** under the fixed classifier. The live distribution itself was **not re-run** — LM Studio went down and relaunching it is the owner's action — so the corrected labels are proven by the probe and unit tests, not by a new live holdout. |
+| Campaign E05 — live distribution (fixed classifier) | **PASS_REAL** | LM Studio back up; `nl_holdout_live.py` (model `mist-8b`) re-run over the 8-intent holdout, twice: **0 ERROR** both times — 4 MODEL_PROPOSAL / 3–4 SAFE_REFUSAL / 0–1 DETERMINISTIC, expected-action 2/2. The single DETERMINISTIC in one run is the model occasionally not naming a registered action on a reminder intent; it is counted apart, never merged into model results. |
+| Campaign E05 — classifier defect found from the pre-fix run, fixed | **PASS_LOCAL** | The 3 former ERRORs were a **classifier defect, not a planner failure**: those intents returned `kind="answer"` with `notes: []` — a correct "I did not run anything" — which the classifier counted as ERROR because it only treated `clear`/`unclear` as conversational. Fixed in `823232b` (`answer` turns are SAFE_REFUSAL; ERROR stays for a `task` with no evidence or an exception), with `test_an_answer_turn_with_no_notes_is_a_refusal_not_an_error`. The live re-run above confirms **0 ERROR** under the fixed classifier. |
 | Cleanup inventory + dry-run tool | **PASS_LOCAL** / **BLOCKED_AUTHORIZATION** | `dry_run_cleanup.py` this session: 459 items matched, 455 deletable, ≈8 GB reclaimable. Destructive `--execute` awaits owner authorization. |
 | Android / MeshLink | **PASS_REAL (protocol)** / **BLOCKED_EXTERNAL (emulator)** | `meshlink_live.py` 16/16 across two real processes: pairing, per-device capability advertisement, risk-ceiling refusal, exactly-once claim, report stored without claiming verification, revocation → 401 after. The **isolated Android emulator** leg is BLOCKED_EXTERNAL: no `emulator` binary, no `system-images/android-34` on disk, no attached device; provisioning needs large unauthorized downloads, so it was not performed. |
 | Release candidate build + SHA-256 + rollback | **PASS_REAL** | Rebuilt from clean HEAD `823232b` → `ActionMesh-6.8.0-arm64.dmg`, 154,920,645 bytes, SHA-256 `f18e68c7…`, unsigned; both priors (`c883afb6…`, `03b74396…`) archived intact under their own hashes. Packaged app launched 26/26 (see above). |
@@ -129,14 +152,16 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
 
 | Check | Command | Result |
 |---|---|---|
-| Full Python suite | `python -m pytest tests -q` | **2802 passed, 19 skipped, 1029 subtests** (after the E05 classifier fix; was 2801 before it) |
+| Full Python suite | `python -m pytest tests -q` | **2803 passed, 19 skipped, 1029 subtests** (2802 + the new prompt regression test) |
 | Security suite | `python -m pytest tests/security -q` | **226 passed, 41 subtests** |
 | AST dangerous-primitives guard | `pytest tests/security/test_dangerous_primitives.py` | **22 passed, 8 subtests** |
 | Lint | `ruff check actionmesh tests scripts` | **All checks passed** |
 | Types | `mypy actionmesh` | **no issues in 150 source files** |
 | Desktop suite | `cd desktop && npm test` | **289 pass, 0 fail** |
 | Packaged candidate | `node scripts/packaged-acceptance.js …` | **26/26** |
-| E05 live holdout | `scripts/acceptance/nl_holdout_live.py` | 4 MODEL_PROPOSAL / 1 DETERMINISTIC / 3 ERROR **pre-fix**; the 3 ERRORs were a classifier defect (all three are `kind="answer"` refusals) fixed in `823232b` — the live run was not repeated (LM Studio down) |
+| E05 live holdout | `scripts/acceptance/nl_holdout_live.py` | **re-run, 0 ERROR** both times: 4 MODEL_PROPOSAL / 3–4 SAFE_REFUSAL / 0–1 DETERMINISTIC; expected-action 2/2 |
+| Three-product (direct LM Studio) | `three_product_live.py` pointed at `127.0.0.1:1234` | **13/13, twice**: real effect + `observed_state` verification |
+| Three-product (AI Studio gateway) | `three_product_live.py` (default) | **BLOCKED_EXTERNAL**: every planner admission-refused on memory; `lfm3-1.7b` admissible but never tool-calls |
 | Campaign J | `scripts/acceptance/campaign_j_mission_detection.py` | **5/5 cycles PASS** (re-run this session); p50 **0.987 s**, p95 0.995 s, max 0.995 s, min 0.980 s |
 | AI Studio gateway auth matrix | `scripts/acceptance/ai_studio_gateway_live.py` | all_pass, master=true, 6/6 (token never printed) |
 | MeshLink | `scripts/acceptance/meshlink_live.py` | **16/16** |
@@ -149,16 +174,19 @@ from that clean HEAD, and the rebuilt candidate passed packaged acceptance 26/26
 
 ## BLOCKED_EXTERNAL notes
 
-- **LM Studio stopped mid-session.** The owner's LM Studio application and its
-  `llama-server` exited cleanly (its log: "cleaning up before exit… Server stopped").
-  No crash report, no jetsam/OOM line; swap was high (10.1/11 GB) but there was no
-  kill record. Restarting the owner's application is the owner's action. Until it is
-  up, anything needing a live local model (E05 live distribution, the model leg of the
-  three-product run, `lfm3-1.7b`/`qwen3.8-9b-distill` planning) is blocked there.
+- **LM Studio stopped mid-session, then came back.** The owner's LM Studio exited
+  cleanly earlier (its log: "cleaning up before exit… Server stopped"); it was back up for
+  this session, so the E05 live holdout and the three-product effect leg ran against it.
+  Relaunching it (if it exits again) is still the owner's action.
 - **Admission guard is correct, not a defect.** The AI Studio managed gateway (17807)
-  refused `qwen3.8-9b-distill` at "needs 7749 MB, have 7495 MB" while other models were
-  resident — real memory protection. The three-product harness now selects an admittable
-  model itself and reports `BLOCKED` (exit 0) rather than failing when none is.
+  refused every planner candidate on memory this session while the owner's own models were
+  resident: `mist-8b` needs 6771 MB, `qwen3.8-9b-distill` 7749 MB, `ternary-bonsai-2.5-27b`
+  9896 MB, `gemma-4-12b-it-heretic` 9653 MB — against 5038 MB admissible. Only `lfm3-1.7b`
+  is admitted, and it never emits a tool call at any token budget (it spends the whole budget
+  on `reasoning_content`). The gateway's effect leg is therefore BLOCKED_EXTERNAL; the same
+  script + pipeline pass 13/13 through direct LM Studio, so the pipeline is proven and only
+  the gateway's memory ceiling is the blocker. Freeing memory (unloading one of the owner's
+  resident models) or admitting a smaller planning-capable model is the owner's call.
 
 ## Real fixes' tests (all green)
 
@@ -201,15 +229,15 @@ ruff check actionmesh tests scripts         All checks passed
   permission the owner must grant; cannot be faked.
 - **Android emulator** — no `emulator` binary, no `android-34` system image, no attached
   device; provisioning is a large, unauthorized download.
-- **Restart LM Studio** — it exited mid-session; relaunching the owner's application is the
-  owner's action. The E05 live distribution and the three-product model leg need it.
-- **An admittable model for the AI Studio gateway** — the managed gateway refused every
-  candidate on memory. Freeing memory or admitting a smaller model is the owner's call;
-  the harness reports `BLOCKED` honestly until then.
+- **An admittable, planning-capable model for the AI Studio gateway** — every planner is
+  admission-refused on memory while the owner's models are resident; the only admitted model
+  (`lfm3-1.7b`) never tool-calls. Freeing memory (unloading a resident model) or admitting a
+  smaller planning model is the owner's call; the harness reports `BLOCKED` honestly until then.
+  The pipeline itself is proven through direct LM Studio (`three_product_live.py` 13/13).
 
 ## Next unblocked step
 
-Documentation and delivery are complete for this directive. Every requirement that could
-be executed without owner hardware, credentials, or a resident model is verified above;
-the next model-dependent work needs an admittable model resident in the AI Studio gateway
-or a restarted LM Studio, and everything else needs the owner's hardware or signature.
+Documentation and delivery are complete for this directive. Every requirement that could be
+executed without owner hardware, credentials, or a differently-resident model is verified
+above; the gateway model leg needs an admittable planning model, and everything else needs
+the owner's hardware or signature.

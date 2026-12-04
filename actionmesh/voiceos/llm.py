@@ -495,7 +495,10 @@ _SYSTEM_PROMPT = (
     "You turn a person's spoken request into actions on the computers ActionMesh "
     "registers. Answer only by calling the propose_plan tool. Do not explain, and do "
     "not invent action types. If the request names something no listed action can do, "
-    "return an empty actions list and say so in notes."
+    "return an empty actions list and say so in notes. A file path parameter is "
+    "relative to the workspace root: give 'notes.txt', never '/notes.txt' or "
+    "'/workspace/notes.txt' -- a leading slash names the filesystem root, which is "
+    "outside the workspace and is refused. Never put a file's contents in a path."
 )
 
 

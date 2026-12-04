@@ -12,13 +12,13 @@ test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOC
 | AI Studio text inference | `PASS_REAL` | OpenAI-compatible transport + first-generation local model answer |
 | AI Studio gateway auth matrix | `PASS_REAL` (was BLOCKED_EXTERNAL) | 6/6 on **17801**: missing/invalid/wrong/valid bearer, `/api/status`, `/api/whoami`, `/api/jobs` no-auth → 401; master=true. Token never printed, auth never disabled |
 | AI Studio authenticated job | `PASS_REAL` | `POST /api/jobs` chat → COMPLETED, output `pong` |
-| Three-product workflow (AM→AI Studio gateway→model→executor) | `PASS_REAL` (model leg) / `BLOCKED_EXTERNAL` (effect leg) | This session: the gateway answered `/v1/models` 200 with 10 models, but the managed gateway refused every planner model on memory (real admission control). The earlier model-leg pass through the gateway stands; the full file-effect leg again needs an admittable model resident — nothing faked |
+| Three-product workflow (AM→AI Studio gateway→model→executor) | `PASS_REAL` (direct LM Studio) / `BLOCKED_EXTERNAL` (gateway effect leg) | The **full effect leg now passes** through direct LM Studio (`three_product_live.py` 13/13, twice): model plans `device.files.create`, `file.write` consent recorded, HIGH-risk parks and is approved on its server-minted id, one file lands with the requested bytes, `verified=true` by `observed_state` (`simulated=false`). Two defects fixed to get there — the planner prompt gave no path convention (a live model wrote `/workspace/x.txt`) and the harness never recorded consent / read verification from the wrong place. The **gateway** leg is still BLOCKED_EXTERNAL: every planner is admission-refused on memory (owner's models resident) and the only admitted model (`lfm3-1.7b`) never tool-calls |
 | Guided onboarding → first verified action | `PASS_REAL` (human-in-loop) | fresh profile → starter policy → restart → mission `met` on artifact c381348 |
 | Real model planning | `PASS_REAL` | NL holdout; model proposes registered actions |
 | Real model → real effect | `PASS_REAL` | real file read/create/process, `simulated=false`, 8/8 |
 | Campaign J — mission detection | `PASS_REAL` | managed `proc_0001..0005`, `met`→`violated` on `time.monotonic()`: p50 0.987 s, p95 0.995 s, max 0.995 s (re-run this session); unmanaged listener never `met` |
 | Campaign E05 — classifier + dataset | `PASS_LOCAL` | `e05.py` 6 labels, 16-intent frozen dataset, 17 regression tests |
-| Campaign E05 — live distribution | `PASS_REAL` (pre-fix) | LM Studio up; `nl_holdout_live.py` over the 8-intent holdout: 4 MODEL_PROPOSAL, 1 DETERMINISTIC, 3 ERROR; expected-action 1/2. Reported as a distribution, not tuned |
+| Campaign E05 — live distribution | `PASS_REAL` | LM Studio up; `nl_holdout_live.py` re-run twice over the 8-intent holdout under the fixed classifier: **0 ERROR** both times (4 MODEL_PROPOSAL / 3–4 SAFE_REFUSAL / 0–1 DETERMINISTIC), expected-action 2/2 |
 | Campaign E05 — classifier defect found live and fixed | `PASS_LOCAL` | The 3 ERRORs were a **classifier defect**: those intents returned `kind="answer"` with no notes — correct refusals — that the classifier only accepted for `clear`/`unclear`. Fixed in `823232b`; `answer` turns now classify SAFE_REFUSAL, ERROR stays for a `task` with no evidence or an exception; new unit test. **All 3 now SAFE_REFUSAL.** The live run was not repeated (LM Studio went down; restarting it is the owner's), so only the fix is unit-verified |
 | Autonomous recovery / no duplicate | `PASS_REAL` | `redundant_proposal_live` 16/16 |
 | Verification semantics | `PASS_LOCAL` | `all_verified` empty-set fixed; 5 tests |
@@ -36,12 +36,12 @@ test suite) · `PASS_SIMULATED` (harness/fixture) · `BLOCKED_EXTERNAL` · `BLOC
 | Physical mic / Accessibility / physical device | `BLOCKED_AUTHORIZATION` | owner hardware/permission; cannot be faked |
 | Developer ID signing / production install | `BLOCKED_AUTHORIZATION` | owner credentials/approval |
 
-**Latest measurement (this session, HEAD `823232b`):** backend
-**2802 passed, 19 skipped, 0 failed, 1029 subtests** (`pytest tests -q`; 2802 is after
-the E05 classifier fix); security suite **226 passed**; ruff clean (150 files); mypy
-clean; desktop **289 pass / 0 fail**; packaged candidate **26/26**. The 19 skips are 15
-live tests gated behind `ACTIONMESH_LIVE_ACCEPTANCE=1`, 3 needing a macOS Accessibility
-tree, and 1 env-config; none are failures.
+**Latest measurement (this session, HEAD `823232b` + uncommitted prompt fix):** backend
+**2803 passed, 19 skipped, 0 failed, 1029 subtests** (`pytest tests -q`); security suite
+**226 passed**; ruff clean (150 files); mypy clean; desktop **289 pass / 0 fail**; packaged
+candidate **26/26**; E05 live holdout **0 ERROR**; three-product effect leg **13/13** against
+direct LM Studio. The 19 skips are 15 live tests gated behind `ACTIONMESH_LIVE_ACCEPTANCE=1`,
+3 needing a macOS Accessibility tree, and 1 env-config; none are failures.
 
 # V7 completion tracker
 

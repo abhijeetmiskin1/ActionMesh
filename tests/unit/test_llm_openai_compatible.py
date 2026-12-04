@@ -159,6 +159,15 @@ class TestPayloadShape(unittest.TestCase):
 
     def test_max_tokens_is_capped(self) -> None:
         self.assertEqual(_provider(max_tokens=10_000).payload("x")["max_tokens"], 8192)
+
+    def test_the_system_prompt_says_file_paths_are_relative_to_the_workspace(self) -> None:
+        # A live model given no guidance about paths emits "/workspace/x.txt" (meaning a
+        # subdirectory, which the engine refuses because create never makes dirs, or an
+        # absolute path, which confinement refuses). The prompt must state the convention
+        # so a request for a root-level file lands at the root.
+        system = _provider().payload("x")["messages"][0]["content"]
+        self.assertIn("relative to the workspace root", system)
+        self.assertIn("/workspace/", system)  # names the exact wrong form to avoid
         self.assertEqual(_provider(max_tokens=0).payload("x")["max_tokens"], 1)
 
     def test_the_credential_never_appears_in_the_payload(self) -> None:
