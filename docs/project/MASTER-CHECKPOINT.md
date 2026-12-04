@@ -8,22 +8,24 @@ required to resume.
 
 ## Current release candidate (2026-12-04)
 
-- **Source:** HEAD `be8e2fe70a0486ae924c578c2644f01b9822f380` (`git_tree 9b224e12`).
-  Two product fixes since the first rebuild: the E05 classifier labels a `kind="answer"`
-  turn with no notes as SAFE_REFUSAL (live re-run: 0 ERROR) and the planner prompt states
-  file paths are workspace-relative (a live model had emitted `/workspace/x.txt` and
-  failed closed). The artifact below was rebuilt from this HEAD and carries both.
-- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,920,953 bytes, SHA-256
-  `6a75c6cf7dbca83515d3750f6732953674d8236bdacc848fd57b128e551e98bd`, **unsigned**
+- **Source:** HEAD `25cc24d8dce71f0281be69577cb695be64cb3a66`. Three product fixes
+  since the first rebuild: the E05 classifier labels a `kind="answer"` turn with no notes
+  as SAFE_REFUSAL (live re-run: 0 ERROR); the planner prompt states file paths are
+  workspace-relative (a live model had emitted `/workspace/x.txt` and failed closed); and
+  the catalogue now sends every registered action instead of dropping 9 of 68 (a live model
+  answered "skip to the next song" with a file edit). The artifact was rebuilt from this
+  HEAD and carries all three.
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,921,254 bytes, SHA-256
+  `13921e8446ba39fcedf6346406b78611945daa07ae9ffa4c58be2965972eb3ca`, **unsigned**
   (ad-hoc). Three prior candidates archived intact under their own hashes
   (`…c883afb6…` head `0819e855`, `…03b74396…` head `1db2099`, `…f18e68c7…` head
   `823232b`); all DMGs `hdiutil verify` VALID; the packaged `voiceos/llm.py` hash-equals
-  source (carries both fixes).
+  source and has no `MAX_CATALOG_ACTIONS` cap.
 - **Packaged acceptance:** 26/26 against the DMG-extracted bundle — typed VoiceOS
   proposes without running, a HIGH-risk file create parks, the real Approvals button
   approves it, exactly one OS-observed effect, `observed_state` verification, audit
   chain passes, state survives a backend restart, clean shutdown.
-- **Suites:** backend 2803 passed / 19 skipped / 1029 subtests; security 226; ruff +
+- **Suites:** backend 2804 passed / 19 skipped / 1029 subtests; security 226; ruff +
   mypy clean; desktop 289 pass.
 - **Live this session:** E05 holdout 0 ERROR (twice); three-product effect leg 13/13
   against direct LM Studio (the AI Studio gateway effect leg is BLOCKED on memory).
@@ -555,7 +557,7 @@ authorization boundary).
   `NOT_STARTED` — not present; the generic OpenAI-compatible transport is the model path,
   and **real production inference** (real `mist-8b`, 14/14) is proven on this machine.
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  154,920,953 bytes, sha256 `6a75c6cf…1e98bd`, built from `be8e2fe`, ad-hoc signed;
+  154,921,254 bytes, sha256 `13921e84…2eb3ca`, built from `25cc24d`, ad-hoc signed;
   immutable per-build manifest plus `BUILD-MANIFEST-arm64.json` in `desktop/release/`,
   and a copy in `docs/project/release/`. Built network-independently from the
   verified local Electron dist (the ECONNRESET workaround is now in the canonical script).
