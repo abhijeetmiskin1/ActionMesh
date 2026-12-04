@@ -509,11 +509,7 @@ class TestAnthropicProviderIsReallyWired(unittest.TestCase):
         self.assertNotIn("password", message["content"].lower())
 
     def test_the_catalogue_sends_names_descriptions_and_required_keys(self) -> None:
-        from actionmesh.voiceos.llm import (
-            MAX_CATALOG_ACTIONS,
-            _catalogue_text,
-            build_catalogue,
-        )
+        from actionmesh.voiceos.llm import _catalogue_text, build_catalogue
 
         class _Action:
             def __init__(self, name: str, description: str, required=None) -> None:
@@ -540,12 +536,18 @@ class TestAnthropicProviderIsReallyWired(unittest.TestCase):
         clipped = build_catalogue([_Action("a.b", "x" * 400)])()
         self.assertEqual(len(clipped[0][1]), 160)
 
-        # The truncation applies where the text is rendered, which is what reaches
-        # the model.
-        rows = [(f"a.{i}", "d", ()) for i in range(MAX_CATALOG_ACTIONS + 5)]
+    def test_the_catalogue_is_never_truncated(self) -> None:
+        # Truncating the catalogue is a silent capability loss: a live model given 59 of
+        # 68 actions answered "pause the music" with nothing and "skip to the next song"
+        # with a file edit, because media.pause/media.next were not in its list. Every
+        # registered action must reach the model, however large the registry is.
+        from actionmesh.voiceos.llm import _catalogue_text
+
+        rows = [(f"a.{i}", "d", ()) for i in range(200)]
         text = _catalogue_text(rows)
-        self.assertEqual(len(text.splitlines()), MAX_CATALOG_ACTIONS)
-        self.assertIn("6 more registered actions omitted", text.splitlines()[-1])
+        self.assertEqual(len(text.splitlines()), 200)
+        self.assertNotIn("omitted", text)
+        self.assertIn("- a.199 — d", text)
 
     def test_a_tool_use_block_is_the_only_accepted_answer(self) -> None:
         from actionmesh.voiceos.llm import LlmError, _tool_input

@@ -117,10 +117,6 @@ ANTHROPIC_VERSION = "2023-06-01"
 #: ``ENV_MODEL``; there is no hidden fallback chain of deprecated model names.
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
-#: How many registered actions the catalogue description may carry. A deployment with
-#: hundreds of actions should summarise them rather than mail the whole registry.
-MAX_CATALOG_ACTIONS = 60
-
 #: The operator's explicit opt-in for the direct OpenAI-compatible transport: the API
 #: base URL of the server to dial, e.g. ``http://127.0.0.1:1234/v1`` for a local LM
 #: Studio runtime. Unset means the transport dials nothing — the same closed default
@@ -517,17 +513,22 @@ def _entry_parts(entry: Sequence[Any]) -> tuple[str, str, tuple[str, ...]]:
 
 
 def _catalogue_text(catalog: Sequence[Sequence[Any]]) -> str:
+    """The registry as the model sees it: every registered action, one line each.
+
+    Truncating the list is a silent capability loss, not a size optimisation. Forcing a
+    real 68-action registry under a 60-line cap dropped `media.pause`/`media.next`/
+    `media.volume` and the CRITICAL `booking.submit`/`order.place` -- and a live model
+    then answered "pause the music" with nothing, "skip to the next song" with a file
+    edit, and "book the flight to Tokyo" with `calendar.create`. A model can only select
+    from what it is told about, so the whole registry travels. The cost is real but
+    bounded: these are name-plus-description lines, and the description is already cut
+    to 160 chars in ``build_catalogue``.
+    """
     rows: list[str] = []
     for entry in catalog:
         name, description, keys = _entry_parts(entry)
         suffix = f" [requires: {', '.join(keys)}]" if keys else ""
         rows.append(f"- {name}{suffix} — {description}".rstrip(" —"))
-    if len(rows) > MAX_CATALOG_ACTIONS:
-        # One line of the budget is spent on the omission count, so a large registry is
-        # summarised at the stated size rather than one over it.
-        omitted = len(rows) - (MAX_CATALOG_ACTIONS - 1)
-        rows = rows[: MAX_CATALOG_ACTIONS - 1]
-        rows.append(f"- ({omitted} more registered actions omitted)")
     return "\n".join(rows) or "- (this deployment registers no actions)"
 
 
