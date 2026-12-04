@@ -31,7 +31,10 @@ required to resume.
 - **Suites:** backend 2807 passed / 19 skipped / 1029 subtests; security 226; ruff +
   mypy clean; desktop 290 pass.
 - **Live this session:** E05 holdout 0 ERROR (twice); three-product effect leg 13/13
-  against direct LM Studio (the AI Studio gateway effect leg is BLOCKED on memory).
+  against direct LM Studio, and now also 13/13 through the real AI Studio gateway
+  (`lfm3-1.7b`, port 17807); the earlier "gateway BLOCKED" was a 256-token probe
+  ceiling on a reasoning model, raised to 2048. Other planners remain admission-refused
+  on memory, which is the owner's resident-model condition.
   E05 frozen 16-intent holdout, two models: `mist-8b` 8/16, `qwen3.8-9b-distill`
   10–12/16 — the model, not the engine, is the constraint. A live-found
   website-router defect (an "order/buy/get me" anywhere in a sentence hijacked it into

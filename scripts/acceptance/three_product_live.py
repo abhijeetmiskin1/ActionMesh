@@ -126,7 +126,11 @@ def _gw_chat(token: str, model: str, intent: str) -> tuple[int, dict]:
     """One plan-shaped chat call straight through the gateway (tool calling)."""
     body = {
         "model": model,
-        "max_tokens": 256,
+        # A reasoning model spends most of its budget before it can emit a tool call:
+        # lfm3-1.7b used ~925 reasoning tokens on this exact request. A 256-token probe
+        # budget reported it as "answered but no tool call", which read as a model
+        # limitation when it was the probe's own ceiling.
+        "max_tokens": 2048,
         "temperature": 0,
         "tool_choice": "required",
         "tools": [{
@@ -231,9 +235,13 @@ def main() -> int:
 
     policy = os.path.join(work, "policy.json")
     with open(policy, "w", encoding="utf-8") as handle:
+        # Both spellings are registered aliases of the same file-write capability
+        # (`device.file.write` and `device.files.create`); a model may name either, and
+        # a policy that allows only one would deny a perfectly valid plan.
         json.dump({
             "rules": [
                 {"action": "device.files.create", "decision": "allow"},
+                {"action": "device.file.write", "decision": "allow"},
                 {"action": "device.files.list", "decision": "allow"},
                 {"action": "device.files.info", "decision": "allow"},
             ],
