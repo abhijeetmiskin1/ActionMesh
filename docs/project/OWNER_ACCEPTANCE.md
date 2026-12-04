@@ -16,17 +16,17 @@ cd desktop && ./node_modules/.bin/electron . --actionmesh-profile /tmp/am-accept
 
 | | |
 |---|---|
-| Source | `main`, frozen release commit recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` |
-| Backend tests | **2760 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
-| Desktop tests | 277/277 |
-| Static analysis | ruff + mypy clean (148 files) |
-| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,906,354 bytes, sha256 `cc9f052…44026de`, packaged from `9fafd73`; source-bound manifest, DMG-contents verified; `hdiutil verify` VALID; built network-independently via the verified local Electron dist |
-| Packaged runtime | **launched and exercised** in an isolated profile (OA-01): backend reachable, real mission → repair → approval → verification → receipt, restart persistence, no-effect reject |
+| Source | `main` @ `823232b`, recorded in `docs/project/release/ActionMesh-6.8.0-arm64.manifest.json` and `desktop/release/BUILD-MANIFEST-arm64.json` |
+| Backend tests | **2802 passed, 19 skipped, 0 failed** (+1029 subtests) full suite; `tests/security` 226 passed |
+| Desktop tests | 289/289 |
+| Static analysis | ruff + mypy clean (150 files) |
+| Artifact | `desktop/release/ActionMesh-6.8.0-arm64.dmg` — 154,920,645 bytes, sha256 `f18e68c7…d19dac`, built from clean HEAD `823232b`; immutable per-build manifest, DMG-contents verified; `hdiutil verify` VALID; prior candidates archived under their own hashes |
+| Packaged runtime | **launched and exercised** in an isolated profile (OA-01, B9): 26/26 — typed VoiceOS, approval via the real UI button, one OS-observed effect, `observed_state` verification, audit, restart persistence |
 | Signing | **unsigned / ad-hoc** — no Developer ID on this machine |
 
 Gates G01–G21 carry live/integration evidence; see `docs/V7_COMPLETION.md`. The items
-below are what that file marks `BLOCKED_EXTERNAL`, plus the packaged-launch step you
-declined under DMG-only authorization.
+below are what that file marks `BLOCKED_EXTERNAL`, plus the packaged-launch step under
+DMG-only authorization.
 
 ---
 
@@ -208,7 +208,8 @@ failures 0, 0.818s) whose answer was a real proposal — not the deterministic f
 ## B9 — Packaged candidate re-acceptance (2026-12-04)
 
 Ran against the rebuilt artifact `ActionMesh-6.8.0-arm64.dmg`
-(SHA-256 `03b74396…`, HEAD `1db2099`), extracted from the DMG and launched in a
+(SHA-256 `f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac`, HEAD
+`823232b`), extracted from the DMG and launched in a
 disposable profile — never the installed app.
 
 | Step | Result |

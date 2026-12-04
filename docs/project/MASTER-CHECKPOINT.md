@@ -8,17 +8,20 @@ required to resume.
 
 ## Current release candidate (2026-12-04)
 
-- **Source:** HEAD `1db2099337140985a0f6cf1b62800e411e328ade`, tree clean (plus the
-  acceptance driver `desktop/scripts/packaged-acceptance.js`).
-- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, SHA-256
-  `03b743967c7c4a4fab3c5c6b508d3febc5e8aa60ac03e20beb8f676ea0987e3b`, **unsigned**
-  (ad-hoc). Prior candidate archived intact at
-  `release/archive/ActionMesh-6.8.0-c883afb6…dmg`; both DMGs `hdiutil verify` VALID.
+- **Source:** HEAD `823232b77695b4bc3cbbf1867fea54565cef0d4c` (`git_tree 4c55c449`),
+  clean except this session's doc edits. HEAD carries one product fix made after the
+  first rebuild: the E05 classifier now labels a `kind="answer"` turn with no notes as
+  SAFE_REFUSAL instead of ERROR (proved by probe + `tests/unit/test_e05_classifier.py`).
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 154,920,645 bytes, SHA-256
+  `f18e68c7063bd9f1ab9b0d544731989ae00c999bb6e47cc60fcca8ed51d19dac`, **unsigned**
+  (ad-hoc). Prior candidates archived intact under their own hashes
+  (`…c883afb6…` head `0819e855`, `…03b74396…` head `1db2099`); all DMGs
+  `hdiutil verify` VALID.
 - **Packaged acceptance:** 26/26 against the DMG-extracted bundle — typed VoiceOS
   proposes without running, a HIGH-risk file create parks, the real Approvals button
   approves it, exactly one OS-observed effect, `observed_state` verification, audit
   chain passes, state survives a backend restart, clean shutdown.
-- **Suites:** backend 2801 passed / 19 skipped / 1029 subtests; security 226; ruff +
+- **Suites:** backend 2802 passed / 19 skipped / 1029 subtests; security 226; ruff +
   mypy clean; desktop 289 pass.
 - **Still owner-only:** Developer ID signing/notarization/install, physical mic +
   Accessibility, a real second Android device, and the destructive temp cleanup
@@ -548,8 +551,9 @@ authorization boundary).
   `NOT_STARTED` — not present; the generic OpenAI-compatible transport is the model path,
   and **real production inference** (real `mist-8b`, 14/14) is proven on this machine.
 - **Packaged artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`,
-  154,927,688 bytes, sha256 `c6a1213…e805b43a`, built from `c381348`, ad-hoc signed;
-  source-bound manifest in `docs/project/release/`. Built network-independently from the
+  154,920,645 bytes, sha256 `f18e68c7…d19dac`, built from `823232b`, ad-hoc signed;
+  immutable per-build manifest plus `BUILD-MANIFEST-arm64.json` in `desktop/release/`,
+  and a copy in `docs/project/release/`. Built network-independently from the
   verified local Electron dist (the ECONNRESET workaround is now in the canonical script).
 - **V7.6 fixes:** canonical build resolves a verified local Electron dist (no re-fetch);
   first-run policy is explained in `/ready` and Settings, and the operator can point the
