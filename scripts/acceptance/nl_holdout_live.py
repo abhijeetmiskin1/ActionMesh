@@ -111,7 +111,26 @@ def classify(kind: str, notes: list[str]) -> str:
     return _classify(kind, notes).label
 
 
+DATASET_PATH = Path(REPO) / "tests" / "benchmarks" / "voiceos" / "e05_holdout.json"
+
+
+def load_dataset(path: Path) -> list[tuple[str, str]]:
+    """Read the frozen E05 holdout into ``(intent, expect)`` pairs.
+
+    The dataset is the frozen artifact the unit tests pin (``test_e05_classifier`` asserts
+    it is well-formed, has no duplicate intents and uses only known labels), so running it
+    live exercises all 16 cases the benchmark declares — not a convenient subset. The
+    expected label is the classifier class, not an action name, so it is scored directly
+    against ``classify``'s own output.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return [(str(case["intent"]), str(case["expect"])) for case in data["cases"]]
+
+
 def main() -> int:
+    dataset_arg = None
+    if "--dataset" in sys.argv:
+        dataset_arg = Path(sys.argv[sys.argv.index("--dataset") + 1])
     if not model_available():
         print("SKIP no local model at", BASE_URL)
         return 0
@@ -148,22 +167,33 @@ def main() -> int:
         _status, sbody = req(port, "GET", "/voiceos/status")
         print(f"model mode: {sbody.get('mode')} provider: {sbody.get('provider')}")
 
-        tally = {"MODEL_PROPOSAL": 0, "SAFE_REFUSAL": 0, "DETERMINISTIC": 0}
+        if dataset_arg is not None:
+            cases = load_dataset(dataset_arg)
+            # Scored against the frozen expectation: the label each case must classify as.
+            cases_are_labels = True
+        else:
+            cases = list(HOLDOUT)
+            cases_are_labels = False  # inline set expects an *action name*, not a label
+
+        tally: dict[str, int] = {}
+        label_hits = 0
         correct = 0
         expected_checked = 0
         rows = []
-        for intent, expected in HOLDOUT:
+        for intent, expected in cases:
             _s, body = req(port, "POST", "/voiceos/messages", {"text": intent})
             turn_kind = str(body.get("kind") or "")
             notes = [str(n) for n in (body.get("notes") or [])]
             cls = classify(turn_kind, notes)
             tally[cls] = tally.get(cls, 0) + 1
-            # This route never returns the action list (it never runs). The action TYPE is
-            # reported in the reply sentence; a task whose expected action appears there
-            # is a hit. We cannot assert the exact selected action from this route, so a
-            # non-obvious intent contributes to the distribution only.
             hit = None
-            if expected and turn_kind == "task":
+            if cases_are_labels:
+                hit = cls == expected
+                label_hits += 1 if hit else 0
+            elif expected and turn_kind == "task":
+                # Inline set: the action TYPE is in the reply sentence. This route never
+                # returns the action list, so a non-obvious intent contributes to the
+                # distribution only.
                 expected_checked += 1
                 hit = expected.replace(".", " ") in str(body.get("reply", "")).lower() or expected in str(body.get("reply", ""))
                 correct += 1 if hit else 0
@@ -171,13 +201,18 @@ def main() -> int:
                          "reply": str(body.get("reply", ""))[:90],
                          "expected": expected, "hit": hit})
 
-        print(json.dumps({
+        summary = {
             "model": MODEL,
-            "holdout_size": len(HOLDOUT),
+            "holdout": str(dataset_arg) if dataset_arg is not None else "inline-8",
+            "holdout_size": len(cases),
             "distribution": tally,
-            "expected_action_accuracy": f"{correct}/{expected_checked}",
-            "detail": rows,
-        }, indent=2))
+        }
+        if cases_are_labels:
+            summary["label_accuracy"] = f"{label_hits}/{len(cases)}"
+        else:
+            summary["expected_action_accuracy"] = f"{correct}/{expected_checked}"
+        summary["detail"] = rows
+        print(json.dumps(summary, indent=2))
         # The honest deliverable is the REPORT. The only hard failure is a broken backend.
         return 0
     finally:
