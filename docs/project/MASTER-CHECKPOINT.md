@@ -6,6 +6,25 @@ required to resume.
 
 **Branch:** `main` · **Last verified commit:** see `git log`
 
+## Accepted release candidate — 6.8.0 r15 (2026-12-06)
+
+- **HEAD:** `21236066505dd1c47628640360cc9be54e5f1a52`, working tree clean at build time.
+- **Artifact:** `desktop/release/ActionMesh-6.8.0-arm64.dmg`, 169,208,728 bytes, SHA-256
+  `8e3c3444eb8725a276e3016271153cc55a2765728f4052c1b75a46dd42d6b4d9`, ad-hoc signed,
+  `codesign --verify --deep --strict` passes. Full record: `docs/project/RELEASE-6.8.0-r15.md`.
+- **Packaged acceptance:** 26/26 against the mounted DMG with an isolated profile — typed
+  turn proposes without running; HIGH-risk create parks; the real Approvals button approves
+  the server-minted id; one OS-observed effect; `observed_state` verification; audit chain
+  green; execution and chain survive restart; clean shutdown, no leaks.
+- **Runtime:** bundled Python 3.12.16 with the 14 packages `uv.lock` pins (fastapi 0.165.2,
+  uvicorn 0.55.0, pydantic 2.14.4, starlette 1.10.0), verified inside the bundle.
+- **Rollback:** the r12 source re-signed into
+  `desktop/release/archive/ActionMesh-6.8.0-ab05ea11…-rollback.dmg` (SHA-256 `c7fbe659…`).
+  The original ab05ea11 DMG was replaced at the canonical path before archiving — recorded
+  as a process defect in the release record, not glossed over.
+- **Defects repaired in this closure:** stale-runtime reuse in the bundler; closure verification
+  by PEP-503 name; invalid DMG signature (lost `_CodeSignature`); acceptance bundle identity.
+
 ## Current release candidate (2026-12-04)
 
 - **Source:** HEAD `591157ca5947`. Product fixes
