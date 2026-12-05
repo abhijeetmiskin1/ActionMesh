@@ -62,6 +62,13 @@ function main() {
   // copy lost Contents/_CodeSignature/CodeResources in r14.
   const dmgName = `ActionMesh-${packageInfo.version}-arm64.dmg`;
   const dmgPath = path.join(outputRoot, dmgName);
+  // A preserved image at this path is evidence of an earlier accepted build, not
+  // output to replace silently. Move it aside before packaging the new one.
+  if (fs.existsSync(dmgPath)) {
+    const preserved = `${dmgPath}.preserved-${fs.statSync(dmgPath).mtime.toISOString().replace(/[:.]/g, '-')}`;
+    fs.renameSync(dmgPath, preserved);
+    process.stdout.write(`Preserved existing image at ${preserved}\n`);
+  }
   run(process.execPath, [path.join(__dirname, 'package_dmg.js'), '--app', appPath, '--out', dmgPath], desktopRoot);
   const dmgSha256 = crypto.createHash('sha256').update(fs.readFileSync(dmgPath)).digest('hex');
   const dmgBytes = fs.statSync(dmgPath).size;
