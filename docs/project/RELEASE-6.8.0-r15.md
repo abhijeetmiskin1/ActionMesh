@@ -61,7 +61,9 @@ Verified inside the packaged app, not only the lock.
 2. **Closure verification** — the post-install check compared 14 packages against a four-attribute
    probe and PEP-503 names differ (`pydantic_core`). Now reads `importlib.metadata` and normalizes.
 3. **Invalid DMG signature** — electron-builder's DMG copy lost `_CodeSignature/CodeResources`.
-   The shippable image is now staged from the strict-verified `.app` and re-signed before writing.
+   The shippable image is now produced by `desktop/scripts/package_dmg.js`, which stages the
+   strict-verified `.app`, re-signs it from its real tree, and re-verifies the mounted result;
+   the r15 builder calls it and records the image hash in `DMG-MANIFEST-arm64.json`.
 4. **Acceptance identity** — the harness requires `com.actionmesh.voiceos`; the r14 bundle used a
    suffix. r15 carries the production identity.
 
