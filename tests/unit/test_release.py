@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -65,6 +66,44 @@ class TestRuntimeDependenciesAreLocked(unittest.TestCase):
             name, _, version = entry.partition("==")
             self.assertTrue(name and version, entry)
             self.assertRegex(version, r"^\d", entry)
+
+    def test_installed_names_are_normalized_like_lock_names(self) -> None:
+        """``importlib.metadata`` spells names with underscores, uv.lock with dashes.
+
+        The build compared those two spellings directly, so ``pydantic_core``
+        and ``typing_extensions`` never matched their locked pins and every
+        build from a correct runtime failed its own post-install check.
+        """
+        bundle = _bundle_runtime()
+        python = ROOT / "desktop" / "runtime" / "python" / "bin" / "python3"
+        if not python.exists():
+            self.skipTest("the bundled runtime is not staged on this machine")
+        installed = bundle._installed_versions(python)
+        self.assertIn("pydantic-core", installed)
+        self.assertIn("typing-extensions", installed)
+        self.assertNotIn("pydantic_core", installed)
+
+    def test_a_duplicate_name_with_a_different_version_is_refused(self) -> None:
+        """uv.lock lists a project twice when it is resolved for two environments.
+
+        Keeping the last entry silently would ship a version the build never
+        verified, so the parse must fail loudly instead.
+        """
+        bundle = _bundle_runtime()
+        original = bundle.ROOT
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "uv.lock"
+            lock.write_text(
+                '[[package]]\nname = "fastapi"\nversion = "0.165.2"\n\n'
+                '[[package]]\nname = "fastapi"\nversion = "0.162.2"\n',
+                encoding="utf-8",
+            )
+            bundle.ROOT = Path(tmp)
+            try:
+                with self.assertRaises(SystemExit):
+                    bundle.locked_runtime_requirements()
+            finally:
+                bundle.ROOT = original
 
 
 if __name__ == "__main__":

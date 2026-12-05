@@ -200,19 +200,28 @@ def locked_runtime_requirements() -> list[str] | None:
         elif current is None:
             continue
         elif line.startswith("name = "):
-            current["name"] = line[len("name = "):].strip().strip('"')
-            if current["name"]:
-                packages[str(current["name"])] = current
+            name = line[len("name = "):].strip().strip('"')
+            if name:
+                # The same project can appear twice with different versions when
+                # the lock is resolved for more than one environment marker.
+                # Keeping the last one silently would ship a version the build
+                # never checked against, so make it an explicit failure.
+                if name in packages and packages[name]["version"] != current["version"]:
+                    raise SystemExit(
+                        f"uv.lock lists {name!r} more than once with different versions"
+                    )
+                current["name"] = name
+                packages[name] = current
         elif line.startswith("version = "):
             current["version"] = line[len("version = "):].strip().strip('"')
-        elif line == "dependencies = [":
-            in_deps = True
         elif in_deps and line.startswith("    { name = "):
             # "{ name = \"anyio\", marker = ... }," -> anyio. Split on the
             # closing quote rather than the comma: the quote cannot appear in a
             # package name, while the comma can be followed by other fields.
             dep = line.split('"')[1]
             current["deps"].append(dep)
+        elif line == "dependencies = [":
+            in_deps = True
         elif in_deps and line == "]":
             in_deps = False
     roots = {"fastapi", "uvicorn"}
@@ -235,12 +244,16 @@ def _normalize(name: str) -> str:
 
 
 def _installed_versions(python: Path) -> dict[str, str]:
-    """Every installed distribution's version, keyed by normalized name."""
+    """Every installed distribution's version, keyed by PEP 503 normalized name."""
+    # importlib.metadata reports keys as the distribution spells them
+    # (``pydantic_core``, ``typing_extensions``). Callers compare against
+    # uv.lock names, which spell them with dashes, so normalize here.
     probe = subprocess.run(
         [
             str(python), "-c",
-            "import json, importlib.metadata as m; "
-            "print(json.dumps({d.metadata['Name'].lower(): d.version "
+            "import json, re, importlib.metadata as m; "
+            "n=lambda s: re.sub(r'[-_.]+', '-', s).lower(); "
+            "print(json.dumps({n(d.metadata['Name']): d.version "
             "for d in m.distributions() if d.metadata['Name']}))",
         ],
         capture_output=True,
