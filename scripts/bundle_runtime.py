@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "desktop"
@@ -185,8 +187,8 @@ def locked_runtime_requirements() -> list[str] | None:
     lock = ROOT / "uv.lock"
     if not lock.exists():
         return None
-    packages: dict[str, dict[str, object]] = {}
-    current: dict[str, object] | None = None
+    packages: dict[str, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
     in_deps = False
     for line in lock.read_text(encoding="utf-8").splitlines():
         # Match at column 0 only. Substring matching read the ``version =
@@ -210,7 +212,7 @@ def locked_runtime_requirements() -> list[str] | None:
             # closing quote rather than the comma: the quote cannot appear in a
             # package name, while the comma can be followed by other fields.
             dep = line.split('"')[1]
-            current["deps"].append(dep)  # type: ignore[union-attr]
+            current["deps"].append(dep)
         elif in_deps and line == "]":
             in_deps = False
     roots = {"fastapi", "uvicorn"}
@@ -221,21 +223,25 @@ def locked_runtime_requirements() -> list[str] | None:
         if pkg in closure or pkg not in packages:
             continue
         closure.add(pkg)
-        for dep in packages[pkg]["deps"]:  # type: ignore[union-attr]
+        for dep in packages[pkg]["deps"]:
             if dep not in closure:
                 frontier.append(dep)
     return [f"{name}=={packages[name]['version']}" for name in sorted(closure)] or None
 
 
+def _normalize(name: str) -> str:
+    """PEP 503: ``pydantic_core`` and ``pydantic-core`` are the same project."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def _installed_versions(python: Path) -> dict[str, str]:
-    """The versions of the runtime's critical packages, or empty if unusable."""
+    """Every installed distribution's version, keyed by normalized name."""
     probe = subprocess.run(
         [
             str(python), "-c",
-            "import json, fastapi, uvicorn, pydantic, starlette; "
-            "print(json.dumps({'fastapi': fastapi.__version__, "
-            "'uvicorn': uvicorn.__version__, 'pydantic': pydantic.__version__, "
-            "'starlette': starlette.__version__}))",
+            "import json, importlib.metadata as m; "
+            "print(json.dumps({d.metadata['Name'].lower(): d.version "
+            "for d in m.distributions() if d.metadata['Name']}))",
         ],
         capture_output=True,
         text=True,
@@ -243,9 +249,10 @@ def _installed_versions(python: Path) -> dict[str, str]:
     if probe.returncode != 0:
         return {}
     try:
-        return json.loads(probe.stdout.strip().splitlines()[-1])
+        raw = json.loads(probe.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {}
+    return {_normalize(name): version for name, version in raw.items()}
 
 
 def pip_install(python: Path, requirements: list[str]) -> None:
@@ -268,13 +275,13 @@ def pip_install(python: Path, requirements: list[str]) -> None:
     """
     locked = locked_runtime_requirements()
     expected = {
-        entry.split("==")[0]: entry.split("==")[1] for entry in (locked or [])
+        _normalize(entry.split("==")[0]): entry.split("==")[1] for entry in (locked or [])
     }
     installed = _installed_versions(python)
     if expected and installed:
-        if all(installed.get(name) == version for name, version in expected.items()
-               if name in installed):
-            print(f"locked dependencies already present (fastapi {installed['fastapi']})")
+        matches = all(installed.get(name) == version for name, version in expected.items())
+        if matches:
+            print(f"locked dependencies already present (fastapi {installed.get('fastapi')})")
             return
         print(
             f"replacing stale runtime dependencies "
