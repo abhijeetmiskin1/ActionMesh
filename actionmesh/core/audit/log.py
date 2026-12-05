@@ -10,19 +10,66 @@ whole store — that requires anchoring outside the store (an append-only medium
 a signed checkpoint, or write-once storage). The residual risk is recorded as
 such in ``docs/security.md`` rather than papered over.
 
-Nothing here logs secrets: ``payload`` is caller-supplied and the log performs
-no redaction, so callers must not put credentials in it.
+Nothing here logs secrets deliberately: callers still must not pass credentials.
+As a last line of defence every payload string is scrubbed by
+:func:`redact_payload` before hashing, so a careless caller cannot seal a live
+token into an append-only chain whose whole value is that it never changes.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
 
 from actionmesh.core.audit.anchor import AuditAnchor, verify_anchor
 from actionmesh.protocol.models import GENESIS_HASH, AuditRecord, MeshEvent
+
+#: Credential-shaped strings that must never reach the permanent chain. Deliberately
+#: narrow -- a false positive costs a readout, a false negative costs a leaked key.
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Authorization headers: "Bearer <token>", "Basic <b64>".
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 [redacted]"),
+    # Common key/token assignments: "api_key=...", "token: '...'", "password=...".
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|"
+            r"password|passwd|authorization|auth[_-]?token)\b\s*[:=]\s*"
+            r"[\"']?[^\s\"',;]{6,}[\"']?"
+        ),
+        r"\1 [redacted]",
+    ),
+    # Well-known token shapes.
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "[redacted]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "[redacted]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}\b"), "[redacted]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"), "[redacted]"),
+)
+
+
+def _redact_text(text: str) -> str:
+    out = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def redact_payload(value: Any) -> Any:
+    """Recursively scrub credential-shaped strings from an audit payload.
+
+    Preserves the JSON shape (dicts, lists, scalars) so an existing reader keeps
+    working; only string *contents* change. Numbers and booleans pass untouched.
+    """
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        return {key: redact_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_payload(item) for item in value]
+    return value
 
 
 class AuditError(RuntimeError):
@@ -183,6 +230,24 @@ class AuditLog:
             self._anchor.seal(*snapshot)
         return snapshot
 
+    def prune(self, keep: int) -> int:
+        """Drop all but the newest ``keep`` records. Zero or negative is a no-op.
+
+        Only a durable backend can be trimmed; an in-memory log is already bounded
+        by the process. Trimming keeps the surviving tail verifiable, but it does
+        irreversibly forget history -- that is why it is opt-in through
+        ``ACTIONMESH_AUDIT_MAX_RECORDS`` rather than a default.
+        """
+        if keep <= 0 or self._backend is None:
+            return 0
+        prune = getattr(self._backend, "prune", None)
+        if not callable(prune):
+            return 0
+        removed = int(prune(keep))
+        if removed:
+            self._records = list(self._backend.read_all())
+        return removed
+
     def append(
         self,
         *,
@@ -213,7 +278,7 @@ class AuditLog:
                 decision=decision,
                 result=result,
                 reason=reason,
-                payload=dict(payload or {}),
+                payload=redact_payload(dict(payload or {})),
                 prev_hash=prev_hash,
             )
             record.record_hash = compute_hash(record)
@@ -284,16 +349,35 @@ class AuditLog:
         """
         records = list(self._backend.read_all()) if self._backend is not None else self._records
         total = len(records)
+        # A retained tail after pruning legitimately starts at a non-zero seq, so
+        # the first record's link is taken as given; every link after it and every
+        # content hash are still checked. ``last_seq`` must be strictly
+        # increasing from that first value, or reordering is caught.
+        last_seq = records[0].seq if records else 0
         for index, record in enumerate(records):
-            if record.seq != index:
+            if index == 0:
+                if record.seq != 0 and record.prev_hash == GENESIS_HASH:
+                    return ChainStatus(
+                        False, total, 0,
+                        f"sequence mismatch at 0: found {record.seq}",
+                    )
+                if record.record_hash != compute_hash(record):
+                    return ChainStatus(
+                        False, total, 0,
+                        "record 0 content does not match its hash",
+                    )
+                continue
+            # Contiguous from the surviving base: a fresh chain counts from 0, a
+            # pruned tail from whatever seq it kept. A hole in the middle of
+            # either is a deletion and must read as one.
+            if record.seq != last_seq + 1:
                 return ChainStatus(
                     False, total, index,
-                    f"sequence mismatch at {index}: found {record.seq}",
+                    f"sequence mismatch at {index}: found {record.seq}, expected "
+                    f"{last_seq + 1}",
                 )
-            expected_prev = (
-                GENESIS_HASH if index == 0 else records[index - 1].record_hash
-            )
-            if record.prev_hash != expected_prev:
+            last_seq = record.seq
+            if record.prev_hash != records[index - 1].record_hash:
                 return ChainStatus(
                     False, total, index,
                     f"record {index} is not linked to its predecessor",

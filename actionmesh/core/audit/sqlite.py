@@ -130,6 +130,32 @@ class SqliteAuditBackend:
         ).fetchone()
         return int(row[0]) if row else 0
 
+    @guarded
+    def prune(self, keep: int) -> int:
+        """Delete all but the newest ``keep`` records; return how many went.
+
+        Chain-preserving: the surviving suffix still links from its own first row's
+        ``prev_hash``, so :func:`compute_hash` and ``verify`` remain valid. Callers
+        must have verified the chain *before* calling, or a broken prefix would be
+        deleted and its damage forgotten. Returns 0 when nothing needed dropping.
+        """
+        if keep < 0:
+            raise ValueError("keep cannot be negative")
+        row = self.connection.execute(
+            "SELECT MAX(seq) FROM audit_records"
+        ).fetchone()
+        newest = row[0] if row else None
+        if newest is None:
+            return 0
+        cutoff = newest - keep
+        if cutoff < 0:
+            return 0
+        cursor = self.connection.execute(
+            "DELETE FROM audit_records WHERE seq < ?", (cutoff + 1,)
+        )
+        self.connection.commit()
+        return cursor.rowcount
+
     @staticmethod
     def _to_record(row: tuple) -> AuditRecord:
         return AuditRecord(

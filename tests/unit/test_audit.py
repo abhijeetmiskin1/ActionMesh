@@ -454,3 +454,117 @@ class TestTwoBackendsShareOneFile(unittest.TestCase):
                 self.assertEqual(status.records, 2)
             finally:
                 verifier_backend.close()
+
+
+class TestPayloadRedaction(unittest.TestCase):
+    """S3: a careless caller must not be able to seal a live secret."""
+
+    def test_token_shaped_values_are_masked_on_append(self) -> None:
+        log = AuditLog()
+        record = log.append(
+            kind="event",
+            payload={
+                "note": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc123def456.ghi789jkl012",
+                "api_key": "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+                "harmless": "the action was allowed",
+            },
+        )
+        self.assertNotIn("sk-proj", str(record.payload))
+        self.assertNotIn("abc123def456", str(record.payload))
+        self.assertEqual(record.payload["harmless"], "the action was allowed")
+
+    def test_nested_structures_are_scrubbed_and_shape_preserved(self) -> None:
+        log = AuditLog()
+        record = log.append(
+            kind="event",
+            payload={
+                "list": ["password=hunter2hunter2", 7, {"token": "ghp_" + "a" * 24}],
+                "count": 3,
+                "ok": True,
+            },
+        )
+        self.assertIsInstance(record.payload["list"], list)
+        self.assertEqual(record.payload["list"][1], 7)
+        self.assertNotIn("hunter2", str(record.payload))
+        self.assertNotIn("ghp_", str(record.payload))
+        self.assertEqual(record.payload["count"], 3)
+        self.assertTrue(record.payload["ok"])
+
+    def test_redacted_chain_still_verifies(self) -> None:
+        # The scrub happens before hashing, so the chain is internally consistent.
+        log = AuditLog()
+        log.append(kind="event", payload={"api_key": "sk-live-0123456789abcdefghij"})
+        log.append(kind="event", payload={"harmless": 1})
+        status = log.verify()
+        self.assertTrue(status.ok, status.problem)
+
+
+class TestRetentionPrune(unittest.TestCase):
+    """S4: opt-in audit retention that preserves the surviving chain."""
+
+    def test_prune_keeps_the_tail_and_it_still_verifies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = SqliteAuditBackend(Path(tmp) / "audit.db")
+            log = AuditLog.open(backend)
+            try:
+                for i in range(10):
+                    log.append(kind="event", subject=f"s{i}")
+                removed = log.prune(4)
+                self.assertEqual(removed, 6)
+                self.assertEqual(len(log), 4)
+                self.assertEqual(log.records[0].subject, "s6")
+                self.assertEqual(log.records[-1].subject, "s9")
+                status = log.verify()
+                self.assertTrue(status.ok, status.problem)
+            finally:
+                backend.close()
+
+    def test_prune_is_a_noop_when_already_within_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = SqliteAuditBackend(Path(tmp) / "audit.db")
+            log = AuditLog.open(backend)
+            try:
+                log.append(kind="event", subject="one")
+                self.assertEqual(log.prune(100), 0)
+                self.assertEqual(len(log), 1)
+            finally:
+                backend.close()
+
+    def test_prune_zero_keeps_everything(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = SqliteAuditBackend(Path(tmp) / "audit.db")
+            log = AuditLog.open(backend)
+            try:
+                log.append(kind="event")
+                self.assertEqual(log.prune(0), 0)
+                self.assertEqual(len(log), 1)
+            finally:
+                backend.close()
+
+    def test_pruning_then_resealing_the_anchor_lets_a_restart_succeed(self) -> None:
+        # Measured defect: pruning is sanctioned truncation, but an anchor sealed
+        # before it made the next open read the operator's own retention policy
+        # as an attack ("history was truncated") and refuse to start.
+        from actionmesh.core.audit import FileAuditAnchor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = SqliteAuditBackend(root / "audit.db")
+            anchor = FileAuditAnchor(root / "anchor.json")
+            log = AuditLog.open(backend, anchor=anchor)
+            try:
+                for i in range(10):
+                    log.append(kind="event", subject=f"s{i}")
+                log.seal()
+                self.assertEqual(log.prune(4), 6)
+                log.seal()  # what the app's startup does after pruning
+            finally:
+                backend.close()
+
+            backend2 = SqliteAuditBackend(root / "audit.db")
+            try:
+                reopened = AuditLog.open(backend2, anchor=FileAuditAnchor(root / "anchor.json"))
+                self.assertEqual(len(reopened), 4)
+                self.assertTrue(reopened.verify().ok)
+            finally:
+                backend2.close()

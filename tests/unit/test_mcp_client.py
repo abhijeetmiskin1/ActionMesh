@@ -226,6 +226,31 @@ class TestTimeoutAndDisconnect(ClientCase):
 
         run(scenario())
 
+    def test_pump_crash_surfaces_a_transport_error_to_a_waiting_call(self) -> None:
+        # S9: an exception escaping the pump used to be swallowed, so a call in
+        # flight could hang until its own timeout instead of failing at once.
+
+        class _ExplodingReader:
+            async def readline(self) -> bytes:
+                raise RuntimeError("pipe exploded")
+
+        async def scenario() -> None:
+            from actionmesh.voiceos.mcp_client import _Pending
+
+            async def _never() -> asyncio.subprocess.Process:
+                raise AssertionError("spawn is never reached in this test")
+
+            client = McpClient("exploding", spawn=_never)
+            loop = asyncio.get_running_loop()
+            waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
+            client._pending = {1: _Pending(waiter)}  # type: ignore[attr-defined]
+            await client._pump(_ExplodingReader())  # type: ignore[arg-type]
+            self.assertTrue(waiter.done(), "a waiting call must fail, not stay pending")
+            with self.assertRaises(McpTransportError):
+                waiter.result()
+
+        run(scenario())
+
 
 class TestRevocation(ClientCase):
     def test_revoke_is_terminal(self) -> None:

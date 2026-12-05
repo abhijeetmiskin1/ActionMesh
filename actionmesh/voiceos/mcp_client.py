@@ -414,7 +414,11 @@ class McpClient:
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            # The pump cannot continue, so every request still waiting for a reply
+            # must fail rather than hang until its own timeout -- and the caller needs
+            # the reason, not a silent close. The `finally` below still runs and its
+            # fail is a no-op once the queue is already drained.
+            self._fail_pending(McpTransportError("MCP server output pump failed"))
         finally:
             self._fail_pending(McpTransportError("MCP server closed its output"))
 

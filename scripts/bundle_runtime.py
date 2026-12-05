@@ -172,8 +172,73 @@ def stage_python(target: str, offline: Path | None) -> Path:
     return marker
 
 
+def locked_runtime_requirements() -> list[str] | None:
+    """The runtime's pinned ``name==version`` list from ``uv.lock``.
+
+    Only packages reachable from the ``fastapi``/``uvicorn`` roots are shipped;
+    dev tools (pytest, ruff, mypy, httpx) and the project itself are left out of
+    the runtime, which is what ``RUNTIME_DEPS`` always meant. Read from the
+    lock's own records rather than a hand-kept subset, so a dependency added to
+    ``pyproject.toml`` and re-locked cannot be silently omitted.
+    """
+    lock = ROOT / "uv.lock"
+    if not lock.exists():
+        return None
+    packages: dict[str, dict[str, object]] = {}
+    current: dict[str, object] | None = None
+    in_deps = False
+    for line in lock.read_text(encoding="utf-8").splitlines():
+        # Match at column 0 only. Substring matching read the ``version =
+        # "0.165.2"`` inside a wheel's URL as a package version and corrupted
+        # the record, so the whole parse has to be anchored to the line start.
+        if line == "[[package]]":
+            current = {"deps": [], "name": "", "version": ""}
+            in_deps = False
+        elif current is None:
+            continue
+        elif line.startswith("name = "):
+            current["name"] = line[len("name = "):].strip().strip('"')
+            if current["name"]:
+                packages[str(current["name"])] = current
+        elif line.startswith("version = "):
+            current["version"] = line[len("version = "):].strip().strip('"')
+        elif line == "dependencies = [":
+            in_deps = True
+        elif in_deps and line.startswith("    { name = "):
+            # "{ name = \"anyio\", marker = ... }," -> anyio. Split on the
+            # closing quote rather than the comma: the quote cannot appear in a
+            # package name, while the comma can be followed by other fields.
+            dep = line.split('"')[1]
+            current["deps"].append(dep)  # type: ignore[union-attr]
+        elif in_deps and line == "]":
+            in_deps = False
+    roots = {"fastapi", "uvicorn"}
+    closure: set[str] = set()
+    frontier = list(roots)
+    while frontier:
+        pkg = frontier.pop()
+        if pkg in closure or pkg not in packages:
+            continue
+        closure.add(pkg)
+        for dep in packages[pkg]["deps"]:  # type: ignore[union-attr]
+            if dep not in closure:
+                frontier.append(dep)
+    return [f"{name}=={packages[name]['version']}" for name in sorted(closure)] or None
+
+
 def pip_install(python: Path, requirements: list[str]) -> None:
-    """Install the runtime dependencies into the bundled interpreter itself."""
+    """Install the runtime dependencies into the bundled interpreter itself.
+
+    ``uv.lock`` is installed from when present, so a rebuild ships the exact
+    versions this repository resolved and tested against rather than whatever
+    ranges happen to be newest on build day. The drift this prevents was
+    measured: the release accepted on one build carried ``fastapi 0.162.2``,
+    while a fresh resolve of the same ``>=0.115`` range produced ``0.165.2``.
+
+    A bundled interpreter has no compiler, so a source distribution that pip
+    would otherwise build would fail late and confusingly. ``--only-binary``
+    makes that a clear "no wheel" error instead.
+    """
     probe = subprocess.run(
         [str(python), "-c", "import fastapi, uvicorn; print(fastapi.__version__)"],
         capture_output=True,
@@ -182,8 +247,16 @@ def pip_install(python: Path, requirements: list[str]) -> None:
     if probe.returncode == 0:
         print(f"dependencies already present (fastapi {probe.stdout.strip()})")
         return
-    print("installing runtime dependencies")
-    command = [str(python), "-m", "pip", "install", "--no-warn-script-location", *requirements]
+    locked = locked_runtime_requirements()
+    if locked:
+        print(f"installing {len(locked)} runtime packages from uv.lock")
+        command = [
+            str(python), "-m", "pip", "install", "--no-warn-script-location",
+            "--only-binary", ":all:", *locked,
+        ]
+    else:
+        print("installing runtime dependencies from version ranges (no uv.lock)")
+        command = [str(python), "-m", "pip", "install", "--no-warn-script-location", *requirements]
     result = subprocess.run(command)
     if result.returncode != 0:
         raise SystemExit("pip install failed; the bundled runtime is not usable")
@@ -211,11 +284,16 @@ def write_manifest(target: str) -> None:
     version = subprocess.run(
         [str(RUNTIME / TARGETS[target][1]), "--version"], capture_output=True, text=True
     ).stdout.strip()
+    # Record what the runtime actually carries: the resolved, locked pins when
+    # there are any, so a shipped bundle's runtime.json can be compared against
+    # uv.lock rather than showing the unresolved ranges it was installed from.
+    locked = locked_runtime_requirements()
     manifest = {
         "target": target,
         "python": version,
         "standalone": True,
-        "dependencies": RUNTIME_DEPS,
+        "dependencies": locked if locked else RUNTIME_DEPS,
+        "lockfile": "uv.lock" if locked else None,
         "sidecar": "app/sidecar.py",
     }
     (RUNTIME / "runtime.json").write_text(json.dumps(manifest, indent=2) + "\n")

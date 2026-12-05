@@ -348,3 +348,25 @@ async def test_detect_gate_on_titles() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ---------------------------------------------------------------------------
+# S8: redaction is behaviour, not a convention -- pin it with a test.
+# ---------------------------------------------------------------------------
+
+def test_redact_masks_credential_shaped_page_text() -> None:
+    page = (
+        "Welcome back. Authorization: Bearer abcdef1234567890xyz "
+        "api_key=sk-live-9f8e7d6c5b4a password: hunter2hunter2 "
+        "Your card 4111 1111 1111 1111 was saved."
+    )
+    safe = _redact(page)
+    for secret in ("abcdef1234567890", "sk-live-9f8e7d6c5b4a", "hunter2hunter2", "4111 1111 1111 1111"):
+        assert secret not in safe
+    assert "Welcome back" in safe
+
+
+def test_redact_caps_length_and_strips_control_characters() -> None:
+    safe = _redact("a\x00b\x07c " + "x" * 50, limit=20)
+    assert len(safe) <= 20
+    assert "\x00" not in safe and "\x07" not in safe

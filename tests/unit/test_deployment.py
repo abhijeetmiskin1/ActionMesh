@@ -54,7 +54,7 @@ class TestProductionStartup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             env = {
                 "ACTIONMESH_ENV": "production",
-                "ACTIONMESH_API_KEY": "edge-key",
+                "ACTIONMESH_API_KEY": "edge-key-" + "0" * 23,
                 "ACTIONMESH_SECRET_KEY": "a-long-durable-secret",
                 "ACTIONMESH_DATABASE_URL": f"sqlite:///{Path(directory) / 'app.db'}",
                 "ACTIONMESH_AUDIT_DB": str(Path(directory) / "audit.db"),
@@ -65,7 +65,7 @@ class TestProductionStartup(unittest.TestCase):
                 app = create_app()
             self.addCleanup(app.state.engine.store.close)
             self.addCleanup(app.state.audit_backend.close)
-            body = TestClient(app, client=LOCAL, headers={"x-api-key": "edge-key"}).get("/ready").json()
+            body = TestClient(app, client=LOCAL, headers={"x-api-key": "edge-key-" + "0" * 23}).get("/ready").json()
             self.assertEqual(body["mode"], "production")
             self.assertTrue(body["durable_execution"])
             self.assertTrue(body["durable_audit"])

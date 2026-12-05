@@ -239,6 +239,46 @@ ruff check actionmesh tests scripts         All checks passed
   a child of the system temp dir, and the candidate ran from the staged bundle — never
   the owner's install. No production process was signalled; no production state touched.
 
+## Security + docs pass (2026-12-05, uncommitted)
+
+`PROJECT_AUDIT.md` was produced as a read-only audit; its P0/P1 findings were then
+repaired in the working tree:
+
+| Audit finding | Repair | Pinned by |
+|---|---|---|
+| S1 Dockerfile served a public, keyless backend | Dockerfile documents the required runtime key; `AppConfig.validate()` refuses a keyless public bind in every mode (opt-out `ACTIONMESH_ALLOW_INSECURE_BIND=1`) | `test_config.py::TestPublicBindWithoutKey` |
+| S2 development could bind publicly with no key | same rule, mode-independent | `test_config.py` |
+| S6 a one-character key guarded a LAN plane | 32-char minimum outside development (`MIN_API_KEY_CHARS`) | `test_config.py::TestApiKeyLength` |
+| S3 audit payloads stored unredacted | recursive `redact_payload` (Bearer/Basic, key=/token=/password=, `sk-`, `gh*_`, `xox*`, `AKIA`, JWT) before hashing | `test_audit.py::TestPayloadRedaction` |
+| S4 no audit retention | opt-in `ACTIONMESH_AUDIT_MAX_RECORDS`; `AuditLog.prune` + `SqliteAuditBackend.prune`; surviving tail still verifies, middle deletions still detected | `test_audit.py::TestRetentionPrune`, `TestTamperDetection` |
+| S8 browser redaction unpinned | helper tests mask tokens/passwords/card numbers and cap length | `test_browser_agent.py` (S8 section) |
+| S9 `mcp_client` swallowed output-pump errors | pump failure fails every waiting call with `McpTransportError` | `test_mcp_client.py::TestTimeoutAndDisconnect` |
+
+Docs drift (R12) repaired: `PROJECT.md`, `CURRENT_STATUS.md`, `AGENTS.md` re-counted from
+source; `API_REFERENCE.md` regenerated from 135 decorators; `test_docs_freshness.py` gained
+both-directions coverage for that file and resolves every `docs/…` link in `AGENTS.md`.
+
+Verification after the changes: backend 2831 passed / 19 skipped / 1034 subtests; desktop
+290 pass; `ruff` and `mypy` clean. Nothing committed. The accepted DMG
+(`ab05ea11…`, head `591157c`) predates these changes and must be rebuilt from a committed
+HEAD before it can ship.
+
+## Second pass (2026-12-05, uncommitted) — own fixes re-checked
+
+Re-inspecting the repairs above found one defect *in them* and closed two open
+audit items with evidence rather than assertion:
+
+| Item | Evidence | State |
+|---|---|---|
+| Retention made the next start refuse ("history was truncated") | reproduced against a sealed anchor, then fixed by re-sealing after prune; restart test added | **fixed** |
+| S7 `/metrics`, `/capabilities` reachable without a key | 135 route/method pairs probed with an empty body, zero non-401/405 answers; test added | **closed** |
+| R9 no lockfile; rebuild could ship untested versions | `uv.lock` committed; runtime installs its `fastapi`/`uvicorn` closure from it; Dockerfile built and run — ships `fastapi 0.165.2`, `uvicorn 0.55.0`; keyless container exits 1, keyed container serves and gates `/devices` | **fixed and proven** |
+| R11 "metrics/logs untested" | `test_observability.py`, `test_reliability_phase2.py:255`, `test_release.py` already cover them | **claim was stale** |
+| Key rotation on restart | old key 401s, new key 200s | **no defect** |
+
+Suites: backend 2837 passed / 19 skipped / 1034 subtests; desktop 290; ruff,
+mypy clean. Nothing committed; the accepted DMG still predates all of this.
+
 ## Remaining owner-only actions
 
 - **Developer ID signing / notarization / production install** — no Developer ID identity

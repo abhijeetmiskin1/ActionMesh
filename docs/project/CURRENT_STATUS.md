@@ -1,7 +1,7 @@
 # Current Status
 
 *Evidence-based inventory. Status labels are kept separate — never
-combined. Numbers re-verified against source 2026-11-04 (Phase 4 P0-4).*
+combined. Numbers re-verified against source 2026-12-05.*
 
 | Feature | Source exists | Registered | Connected | UI usable | Automated tests | Live verified | Status |
 |---|---|---|---|---|---|---|---|
@@ -11,8 +11,8 @@ combined. Numbers re-verified against source 2026-11-04 (Phase 4 P0-4).*
 | Verification + compensation | ✓ | ✓ | ✓ | ✓ | ✓ | — | **COMPLETE** |
 | Event streaming (SSE, tickets) | ✓ | ✓ | ✓ | ✓ (stream pill) | ✓ | — | **COMPLETE** |
 | Persistence (SQLite) | ✓ | ✓ | ✓ | — | ✓ | — | **COMPLETE** |
-| HTTP API (49 routes) | ✓ | ✓ | ✓ | ✓ | ✓ | — | **COMPLETE** |
-| Device agent (laptop provider, 60 ops) | ✓ | ✓ | ✓ | ✓ (devices view) | ✓ | — | **INTEGRATED** (not live-verified in this pass) |
+| HTTP API (135 routes) | ✓ | ✓ | ✓ | ✓ | ✓ | — | **COMPLETE** |
+| Device agent (laptop provider, 68 ops) | ✓ | ✓ | ✓ | ✓ (devices view) | ✓ | — | **INTEGRATED** (not live-verified in this pass) |
 | Electron app | ✓ | ✓ | ✓ | ✓ | ✓ (desktop tests) | — | **INTEGRATED** |
 | VoiceOS (sessions, orchestration, diagnosis) | ✓ | ✓ | ✓ | ✓ (voice view) | ✓ | — | **INTEGRATED** |
 | AI providers: Anthropic (Python) | ✓ | ✓ | ✓ | ✓ | ✓ | — | **INTEGRATED** (needs API key) |
@@ -36,27 +36,28 @@ combined. Numbers re-verified against source 2026-11-04 (Phase 4 P0-4).*
 
 | Number | Value | Command / source |
 |---|---|---|
-| Implemented ops | 60 | `.venv/bin/python -c "from actionmesh.agent.definitions import IMPLEMENTED; print(len(IMPLEMENTED))"` → `60` |
-| `SUPPORTED == IMPLEMENTED` | True | `.venv/bin/python` — `LaptopProvider.SUPPORTED == IMPLEMENTED` |
-| HTTP routes | 49 | `grep "@app\.\(get\|post\|put\|delete\|websocket\)" actionmesh/api.py \| wc -l` → `49` (middleware excluded) |
+| Implemented ops | 68 | `.venv/bin/python -c "from actionmesh.agent.definitions import IMPLEMENTED; print(len(IMPLEMENTED))"` → `68` |
+| `SUPPORTED == IMPLEMENTED` | True (68) | `.venv/bin/python` — `LaptopProvider.SUPPORTED == IMPLEMENTED` |
+| HTTP routes | 135 | AST count of `@app.get/post/put/delete/patch/websocket` in `actionmesh/api.py` (middleware excluded); pinned by `tests/unit/test_docs_freshness.py` |
 | CSP | Present | `desktop/ui/index.html:5` |
-| Python providers | 2 (`anthropic`, `desktop`) | `actionmesh/voiceos/llm.py:115` |
-| Desktop JS providers | 5 listed, 4 `implemented: true`, 1 `false` (`ollama`) | `desktop/app/providers.js:49-91` |
-| `.deb` size | 150 MB | `ls -lh desktop/release/ActionMesh-0.1.0-amd64.deb` |
-| Focused test | 40 passed | `.venv/bin/python -m pytest tests/unit/test_voiceos.py -q` |
+| Python providers | 3 (`anthropic`, `desktop`, `openai_compatible`) | `actionmesh/voiceos/llm.py:151` |
+| Desktop JS providers | 5 listed, 4 `implemented: true`, 1 `false` (`ollama`) | `desktop/app/providers.js` (`SPECS`) |
+| macOS package | `ActionMesh-6.8.0-arm64.dmg` | `desktop/release/` — per-build manifest gates the shipped files |
+| Focused test | 48 passed | `.venv/bin/python -m pytest tests/unit/test_voiceos.py -q` |
 
 Python/JS provider split: JS implements 4 transports (`anthropic`,
 `openai`, `gemini`, `openai_compatible`); Python's `AVAILABLE_PROVIDERS`
-exposes only `anthropic` directly plus `desktop`, which routes back into JS
-via the C41 bridge. The extra JS transports are not Python providers.
+exposes `anthropic`, `desktop` (which routes back into JS via the C41
+bridge) and `openai_compatible`. The `openai`/`gemini` JS transports are
+not Python providers.
 
 ## What is NOT done / BLOCKED
 
 - **Real booking / ordering (P1-2)** — handler refuses (`PERMANENT`, no payment backend). Needs a real vendor + credentials.
 - **Real vendor integrations (P1-1, C13)** — NOT IMPLEMENTED by design; `RealProviderBase` boundary only.
-- **Second Python AI provider (P1-3)** — OpenAI/Gemini Python transports NOT IMPLEMENTED; JS transports exist but are only reachable via the desktop bridge.
-- **Live device pairing, live provider calls, fresh AppImage/NSIS/dmg/APK installs** — not recorded in this pass.
-- **Dark theme** — explicitly out of scope (light only).
+- **OpenAI / Gemini Python providers (P1-3)** — NOT IMPLEMENTED; `openai_compatible` covers generic OpenAI-shaped endpoints. The dedicated JS transports are reachable only via the desktop bridge.
+- **Live device pairing, live provider calls, fresh dmg/APK installs of the current candidate** — not recorded in this pass.
+- **Dark theme** — light is the default; a dark token set now exists behind the explicit theme switch (`[data-theme="dark"]` / `system`), added 2026-12-05 at the owner's request.
 
 ## Known discrepancies (doc vs. source) — resolved this pass
 
@@ -66,7 +67,7 @@ via the C41 bridge. The extra JS transports are not Python providers.
    [TESTING_AND_ACCEPTANCE.md](TESTING_AND_ACCEPTANCE.md).
 2. ~~CSP was not verified in source during this documentation pass~~ —
    **verified**: `desktop/ui/index.html:5` (see table above).
-3. ~~HTTP routes shown as 47~~ — actual **49** (`api.py`, excl. middleware).
+3. ~~HTTP routes shown as 47 / 49~~ — actual **135** route decorators (`api.py`, excl. middleware; re-counted 2026-12-05 from the AST, not a grep).
 4. The repository is a **reconstruction** (original tree + `.git` lost);
    git history is authoritative only from the first reconstruction commit.
 5. The C42 execution contract (`docs/c42-execution-contract.md`) is

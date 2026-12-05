@@ -41,6 +41,19 @@ ENV_POLICY_FILE = "ACTIONMESH_POLICY_FILE"
 ENV_MISSION_READINESS_S = "ACTIONMESH_MISSION_READINESS_S"
 ENV_ALLOW_REMOTE_PAIRING = "ACTIONMESH_ALLOW_REMOTE_PAIRING"
 ENV_TRUSTED_PROXIES = "ACTIONMESH_TRUSTED_PROXIES"
+#: The one way to run a non-loopback bind with no key: an operator typing this
+#: acknowledges that every executor route is open to the network. Without it a
+#: keyless public bind is a startup error in *every* mode, because the Dockerfile
+#: default (``0.0.0.0``, no key) otherwise produced a reachable control plane.
+ENV_ALLOW_INSECURE_BIND = "ACTIONMESH_ALLOW_INSECURE_BIND"
+#: Retention for the audit chain: keep at most this many records, dropping the
+#: oldest. Zero (the default) keeps everything. Trimming is chain-preserving --
+#: the surviving tail still verifies; see :meth:`AuditLog.prune`.
+ENV_AUDIT_MAX_RECORDS = "ACTIONMESH_AUDIT_MAX_RECORDS"
+
+#: Shortest API key accepted outside development. Presence alone let a one-character
+#: key guard a LAN control plane; 32 characters is the length a random hex token has.
+MIN_API_KEY_CHARS = 32
 ENV_SECRET_KEY = "ACTIONMESH_SECRET_KEY"
 ENV_SECRET_FILE = "ACTIONMESH_SECRET_FILE"
 
@@ -73,6 +86,14 @@ def _float(raw: str, default: float) -> float:
     """
     try:
         return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(raw: str, default: int) -> int:
+    """An integer setting, or the default when it is absent or unparseable."""
+    try:
+        return int(str(raw).strip())
     except (TypeError, ValueError):
         return default
 
@@ -111,6 +132,10 @@ class AppConfig:
     database_url: str
     allow_remote_pairing: bool
     trusted_proxies: tuple[str, ...]
+    #: Explicit acknowledgement that a keyless non-loopback bind is intended.
+    allow_insecure_bind: bool = False
+    #: Maximum audit records to retain; 0 keeps the whole chain.
+    audit_max_records: int = 0
     #: Whether a durable signing key is configured. Computed from the same env the
     #: rest of the config reads, so `validate` is a pure function of this record.
     secret_durable: bool = False
@@ -152,7 +177,27 @@ class AppConfig:
         # A shared key is the minimum for any non-loopback reach; without it the
         # first person on the network is the operator.
         if self.mode in (DeploymentMode.LAN, DeploymentMode.PRODUCTION) and not self.api_key:
-            problems.append(f"{self.mode.value} mode requires ACTIONMESH_API_KEY")
+            problems.append(f"{self.mode.value} mode requires {ENV_API_KEY}")
+        # ...and that same rule holds for a public bind in *any* mode. Development
+        # merely *defaults* to loopback; widening that default without a key used
+        # to need nothing but a host variable (the Dockerfile's 0.0.0.0 default).
+        if self.binds_publicly and not self.api_key and not self.allow_insecure_bind:
+            problems.append(
+                f"binding to {self.host!r} without {ENV_API_KEY} exposes every "
+                f"executor route to the network; set a key or, to accept that, "
+                f"{ENV_ALLOW_INSECURE_BIND}=1"
+            )
+        if (
+            self.api_key
+            and self.mode in (DeploymentMode.LAN, DeploymentMode.PRODUCTION)
+            and len(self.api_key) < MIN_API_KEY_CHARS
+        ):
+            problems.append(
+                f"{ENV_API_KEY} must be at least {MIN_API_KEY_CHARS} characters "
+                f"outside development (got {len(self.api_key)})"
+            )
+        if self.audit_max_records < 0:
+            problems.append(f"{ENV_AUDIT_MAX_RECORDS} cannot be negative")
 
         if self.mode is DeploymentMode.PRODUCTION:
             if not self.durable_execution:
@@ -223,6 +268,10 @@ class AppConfig:
                 0.0, _float(source.get(ENV_MISSION_READINESS_S, ""), 8.0)
             ),
             allow_remote_pairing=_truthy(source.get(ENV_ALLOW_REMOTE_PAIRING, "")),
+            allow_insecure_bind=_truthy(source.get(ENV_ALLOW_INSECURE_BIND, "")),
+            audit_max_records=max(
+                0, _int(source.get(ENV_AUDIT_MAX_RECORDS, ""), 0)
+            ),
             trusted_proxies=proxies,
             secret_durable=bool(source.get(ENV_SECRET_KEY, "").strip())
             or bool(source.get(ENV_SECRET_FILE, "").strip()),
@@ -234,8 +283,11 @@ class AppConfig:
 __all__ = [
     "DEFAULT_HOST",
     "DEFAULT_PORT",
+    "ENV_ALLOW_INSECURE_BIND",
+    "ENV_AUDIT_MAX_RECORDS",
     "ENV_MODE",
     "ENV_TRUSTED_PROXIES",
+    "MIN_API_KEY_CHARS",
     "AppConfig",
     "ConfigError",
     "DeploymentMode",

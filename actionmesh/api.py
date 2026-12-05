@@ -1453,6 +1453,12 @@ def create_app(
             audit_backend = SqliteAuditBackend(audit_path)
             try:
                 audit = AuditLog.open(audit_backend, anchor=anchor)
+                if audit.prune(app_config.audit_max_records) and anchor is not None:
+                    # Retention is the one *sanctioned* truncation. Without moving
+                    # the anchor too, the next start would compare the retained
+                    # chain against the pre-prune seal and refuse to start, reading
+                    # the operator's own policy as an attack.
+                    audit.seal()
             except Exception:
                 audit_backend.close()
                 raise

@@ -45,6 +45,51 @@ required to resume.
   Accessibility, a real second Android device, and the destructive temp cleanup
   (≈8 GB) — all recorded in `docs/project/COMPLETION_LEDGER.md`.
 
+## Second pass, same day: defects found by re-checking my own fixes
+
+- **Retention vs. anchor (measured, fixed).** Pruning the audit chain kept
+  `verify()` green but left the pre-prune anchor in place, so the *next start*
+  refused with "history was truncated". Startup now re-seals after a prune
+  (`api.py`); pinned by `TestRetentionPrune::test_pruning_then_resealing_the_anchor_lets_a_restart_succeed`.
+- **Key rotation (hypothesis disproven).** A seeded app accepts a changed
+  `ACTIONMESH_API_KEY` on restart; the old key 401s. No defect.
+- **S7 residual (measured, closed).** Probing all 135 route/method pairs with an
+  empty body and no key yields only 401/405 — no 422 schema leak. Pinned by
+  `test_security_api.py::test_every_route_and_method_refuses_an_unkeyed_request`.
+- **R9 lockfile (real, fixed and proven).** `uv.lock` added; the runtime build
+  installs its `fastapi`/`uvicorn` closure from it (dev tools excluded) and
+  records the pins in `runtime.json`. The Dockerfile exports from the lock and
+  was **built and run**: it ships `fastapi 0.165.2 / uvicorn 0.55.0 /
+  pydantic 2.14.4 / starlette 1.10.0`; keyless it exits 1 with the ConfigError;
+  with a key, `/health` 200, `/devices` 401 without the key and 200 with it.
+- **R11 (stale claim).** Metrics and logging are already tested
+  (`test_observability.py`, `test_reliability_phase2.py`, `test_release.py`).
+- **Suites after this pass:** backend 2837 passed / 19 skipped / 1034 subtests;
+  desktop 290; ruff and mypy clean.
+
+## Working tree after 2026-12-05 (uncommitted — no commit was requested)
+
+- **Security fixes from `PROJECT_AUDIT.md` (P0/P1):** keyless public bind refused in every
+  deployment mode unless `ACTIONMESH_ALLOW_INSECURE_BIND=1`; the Dockerfile now documents
+  that a runtime `ACTIONMESH_API_KEY` is required; API keys must be ≥ 32 chars outside
+  development; audit payloads are scrubbed of credential-shaped strings before hashing;
+  opt-in audit retention (`ACTIONMESH_AUDIT_MAX_RECORDS`) prunes the oldest records while
+  keeping the surviving tail verifiable; MCP output-pump exceptions surface as
+  `McpTransportError` to waiting calls instead of a silent close.
+- **Docs drift (R12) repaired:** `PROJECT.md`, `CURRENT_STATUS.md` and `AGENTS.md` now
+  state source-verified counts (135 routes, 68 ops, 3 Python providers); `API_REFERENCE.md`
+  is regenerated from the decorators; `tests/unit/test_docs_freshness.py` pins the
+  reference table and every `docs/…` link in `AGENTS.md`.
+- **Desktop UI overhaul** (`desktop/ui/`): ambient visual layer, hero flow diagram,
+  entrance/flow/sheen animations with reduced-motion overrides, dark token set behind the
+  explicit theme switch. All property ids preserved; 290 desktop tests pass.
+- **Suites after the changes:** backend 2831 passed / 19 skipped / 1034 subtests; desktop
+  290; ruff and mypy clean. `PROJECT_AUDIT.md` (untracked) carries the full findings.
+- **Rebuild required to ship:** the per-build manifest hashes `ui/app.js`, `ui/index.html`
+  and `ui/styles.css`, so the accepted DMG (`ab05ea11…`, head `591157c`) no longer matches
+  this tree. Nothing here has been committed; a rebuild from a committed HEAD is the next
+  delivery step and needs the owner's go-ahead to commit.
+
 ## Where the work stands
 
 Verified live (real OS, real engine, no test harness constructing anything):

@@ -388,6 +388,11 @@ function requireBackend() {
 // ---------------------------------------------------------------------------
 async function refreshHome() {
   await refreshAppState();
+  const pulseDot = byId('homePulseDot');
+  if (pulseDot) {
+    pulseDot.className = `dot ${state.backendReady ? 'online' : 'offline'}`;
+    pulseDot.dataset.state = state.backendReady ? 'ready' : 'stopped';
+  }
   if (!state.backendReady) {
     byId('homeBackend').textContent = '—';
     byId('homeBackendNote').textContent = 'backend offline';
@@ -476,7 +481,10 @@ async function refreshHome() {
 
   renderHomeProviderKv();
   const hour = new Date().getHours();
-  byId('homeGreeting').textContent = `${hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'}. What should we work on?`;
+  const greeting = byId('homeGreeting');
+  if (greeting) {
+    greeting.textContent = `${hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'}. What should we work on?`;
+  }
   await Promise.all([approvals, tasks]);
 }
 

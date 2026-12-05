@@ -9,20 +9,20 @@ confirms. Audit remembers.*
 
 **Start with the [project overview](docs/project/PROJECT_OVERVIEW.md).**
 
-## Verified facts (2026-11-04, Phase 4 P0-4)
+## Verified facts (2026-12-05)
 
 | Fact | Value | Source |
 |---|---|---|
-| Implemented laptop ops | 60 | `actionmesh/agent/definitions.py` (`IMPLEMENTED`); `SUPPORTED == IMPLEMENTED` |
-| HTTP routes | 49 | `@app.get/post/put/delete/websocket` in `actionmesh/api.py` (excl. middleware) |
+| Implemented laptop ops | 68 | `actionmesh/agent/definitions.py` (`IMPLEMENTED`); `SUPPORTED == IMPLEMENTED` |
+| HTTP routes | 135 | `@app.get/post/put/delete/patch/websocket` in `actionmesh/api.py` (excl. middleware) — pinned by `tests/unit/test_docs_freshness.py` |
 | Renderer CSP | Present | `desktop/ui/index.html:5` — `default-src 'none'; script-src 'self'; … connect-src 'none'` |
-| Python AI providers | 2 (`anthropic`, `desktop`) | `actionmesh/voiceos/llm.py:115` |
-| Desktop JS providers | 5 listed, 4 `implemented: true` | `desktop/app/providers.js:49-91` (`ollama` is `implemented: false`) |
-| Linux package | 150 MB `.deb` | `desktop/release/ActionMesh-0.1.0-amd64.deb` |
-| `booking.submit` / `order.place` | Fail-closed `PERMANENT` refusal | `actionmesh/agent/provider.py:_submit` (~1941) — no payment backend |
-| MPRIS | **NOT live-verified** | `actionmesh/agent/media.py:326-328` |
+| Python AI providers | 3 (`anthropic`, `desktop`, `openai_compatible`) | `actionmesh/voiceos/llm.py:151` |
+| Desktop JS providers | 5 listed, 4 `implemented: true` | `desktop/app/providers.js` (`SPECS`; `ollama` is `implemented: false`) |
+| macOS package | `ActionMesh-6.8.0-arm64.dmg` | `desktop/release/` — integrity-gated by the per-build manifest |
+| `booking.submit` / `order.place` | Fail-closed `PERMANENT` refusal | `actionmesh/agent/provider.py:_submit` (~2202) — no payment backend |
+| MPRIS | live-accepted 2026-11-08 (mpv, Debian) | `actionmesh/agent/media.py:327` |
 | Live acceptance | Opt-in `ACTIONMESH_LIVE_ACCEPTANCE=1` | `tests/e2e/test_phase2_live_acceptance.py:4,32` |
-| Focused test | `test_voiceos.py` 40 passed | `.venv/bin/python -m pytest tests/unit/test_voiceos.py -q` |
+| Focused test | `test_voiceos.py` 48 passed | `.venv/bin/python -m pytest tests/unit/test_voiceos.py -q` |
 
 Full evidence table: [README.md](README.md). Historical C42 counts
 (1,758 / 3 / 888; desktop 106) are labeled historical in
@@ -31,10 +31,9 @@ current claims.
 
 ## What is NOT done / BLOCKED
 
-- **MPRIS live verification** (P0-1): driver tested only with `FakeMediaDriver`; needs a real player + session bus.
 - **Live browser acceptance** (P0-2): fixture-tested only; e2e live slice is opt-in and BLOCKED without a bridge.
 - **Real booking / ordering**: definitions + gates exist; the handler refuses — no payment backend, nothing submitted. Real vendor integrations (C13) are **NOT IMPLEMENTED** (boundary only).
-- **Second Python AI provider** (P1-3): OpenAI/Gemini transports exist in desktop JS but are not exposed as Python providers; only `anthropic` + `desktop` bridge.
+- **OpenAI / Gemini Python providers** (P1-3): OpenAI/Gemini transports exist in desktop JS and are not exposed as Python providers; Python exposes `anthropic`, `desktop` (C41 bridge) and `openai_compatible`.
 - **Live device pairing / fresh multi-format packaging / live provider calls**: not recorded in this pass.
 - Labels: **LIVE** ≠ **INTEGRATED** (fakes/fixtures) ≠ **BLOCKED** (needs external prereq) ≠ **NOT IMPLEMENTED**. See [CURRENT_STATUS.md](docs/project/CURRENT_STATUS.md).
 
@@ -51,7 +50,7 @@ current claims.
 | [INTEGRATIONS.md](docs/project/INTEGRATIONS.md) | Browser, files, media, AI providers, external services |
 | [DESKTOP_APPLICATION.md](docs/project/DESKTOP_APPLICATION.md) | Electron architecture, IPC channels, theme tokens |
 | [DEVELOPMENT_GUIDE.md](docs/project/DEVELOPMENT_GUIDE.md) | Setup, adding capabilities, debugging, packaging |
-| [API_REFERENCE.md](docs/project/API_REFERENCE.md) | All 49 routes + SSE formats |
+| [API_REFERENCE.md](docs/project/API_REFERENCE.md) | All 135 routes + SSE formats (generated from the decorators; freshness-tested) |
 | [DATA_AND_EVENTS.md](docs/project/DATA_AND_EVENTS.md) | SQLite schema, events, tickets, audit chain |
 | [TESTING_AND_ACCEPTANCE.md](docs/project/TESTING_AND_ACCEPTANCE.md) | Suite map; historical counts (labeled) |
 | [CURRENT_STATUS.md](docs/project/CURRENT_STATUS.md) | Evidence-based implementation inventory |

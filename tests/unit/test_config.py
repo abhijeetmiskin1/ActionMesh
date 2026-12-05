@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import unittest
 
-from actionmesh.core.config import AppConfig, ConfigError, DeploymentMode, _sqlite_path
+from actionmesh.core.config import (
+    MIN_API_KEY_CHARS,
+    AppConfig,
+    ConfigError,
+    DeploymentMode,
+    _sqlite_path,
+)
 
 # A fully-formed, safe production environment; individual tests break one piece.
 GOOD_PROD = {
     "ACTIONMESH_ENV": "production",
-    "ACTIONMESH_API_KEY": "shared-edge-key",
+    "ACTIONMESH_API_KEY": "shared-edge-key-" + "0" * (32 - len("shared-edge-key-")),
     "ACTIONMESH_DATABASE_URL": "sqlite:////var/lib/actionmesh/app.db",
     "ACTIONMESH_AUDIT_DB": "/var/lib/actionmesh/audit.db",
     "ACTIONMESH_SECRET_KEY": "a-long-enough-secret",
@@ -40,7 +46,7 @@ class TestParsing(unittest.TestCase):
         config = AppConfig.from_env(
             {
                 "ACTIONMESH_ENV": "lan",
-                "ACTIONMESH_API_KEY": "k",
+                "ACTIONMESH_API_KEY": "k" * MIN_API_KEY_CHARS,
                 "ACTIONMESH_HOST": "192.168.1.10",
                 "ACTIONMESH_PORT": "9000",
                 "ACTIONMESH_MAX_REQUEST_BYTES": "4096",
@@ -62,6 +68,95 @@ class TestParsing(unittest.TestCase):
         with self.assertRaises(ConfigError):
             AppConfig.from_env({"ACTIONMESH_PORT": "http"})
 
+
+class TestPublicBindWithoutKey(unittest.TestCase):
+    """S1/S2: the Dockerfile default was `0.0.0.0` + no key + development."""
+
+    def test_public_bind_without_a_key_is_refused_in_every_mode(self) -> None:
+        for mode in ("development", "lan", "production"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ConfigError) as ctx:
+                    AppConfig.from_env(
+                        {"ACTIONMESH_ENV": mode, "ACTIONMESH_HOST": "0.0.0.0"}
+                    )
+                self.assertIn("ACTIONMESH_API_KEY", str(ctx.exception))
+
+    def test_the_dockerfile_environment_is_refused(self) -> None:
+        # Exactly what the image sets: host/port/mode, no key.
+        with self.assertRaises(ConfigError) as ctx:
+            AppConfig.from_env(
+                {
+                    "ACTIONMESH_ENV": "development",
+                    "ACTIONMESH_HOST": "0.0.0.0",
+                    "ACTIONMESH_PORT": "8080",
+                }
+            )
+        self.assertIn("ACTIONMESH_API_KEY", str(ctx.exception))
+
+    def test_explicit_insecure_bind_opt_in_is_honoured(self) -> None:
+        config = AppConfig.from_env(
+            {
+                "ACTIONMESH_ENV": "development",
+                "ACTIONMESH_HOST": "0.0.0.0",
+                "ACTIONMESH_ALLOW_INSECURE_BIND": "1",
+            }
+        )
+        self.assertTrue(config.binds_publicly)
+        self.assertTrue(config.allow_insecure_bind)
+
+    def test_a_public_bind_with_a_key_needs_no_opt_in(self) -> None:
+        AppConfig.from_env(
+            {
+                "ACTIONMESH_ENV": "development",
+                "ACTIONMESH_HOST": "0.0.0.0",
+                "ACTIONMESH_API_KEY": "k" * MIN_API_KEY_CHARS,
+            }
+        )
+
+    def test_loopback_without_a_key_stays_valid(self) -> None:
+        AppConfig.from_env({"ACTIONMESH_HOST": "127.0.0.1"})
+        AppConfig.from_env({"ACTIONMESH_HOST": "::1"})
+        AppConfig.from_env({"ACTIONMESH_HOST": "localhost"})
+
+
+class TestApiKeyLength(unittest.TestCase):
+    def test_short_key_is_refused_outside_development(self) -> None:
+        for mode in ("lan", "production"):
+            with self.subTest(mode=mode):
+                env = dict(GOOD_PROD) if mode == "production" else {"ACTIONMESH_ENV": "lan"}
+                env["ACTIONMESH_API_KEY"] = "k"
+                with self.assertRaises(ConfigError) as ctx:
+                    AppConfig.from_env(env)
+                self.assertIn(str(MIN_API_KEY_CHARS), str(ctx.exception))
+
+    def test_short_key_is_allowed_in_development(self) -> None:
+        # The dev default is loopback and keyless; a short one there is no worse.
+        AppConfig.from_env({"ACTIONMESH_ENV": "development", "ACTIONMESH_API_KEY": "k"})
+
+    def test_key_at_the_minimum_is_accepted(self) -> None:
+        AppConfig.from_env(
+            {"ACTIONMESH_ENV": "lan", "ACTIONMESH_API_KEY": "k" * MIN_API_KEY_CHARS}
+        )
+
+
+class TestAuditRetentionSetting(unittest.TestCase):
+    def test_defaults_to_keeping_everything(self) -> None:
+        self.assertEqual(AppConfig.from_env({}).audit_max_records, 0)
+
+    def test_reads_a_positive_retention(self) -> None:
+        config = AppConfig.from_env({"ACTIONMESH_AUDIT_MAX_RECORDS": "5000"})
+        self.assertEqual(config.audit_max_records, 5000)
+
+    def test_unparseable_or_negative_retention_falls_back_to_unbounded(self) -> None:
+        self.assertEqual(
+            AppConfig.from_env({"ACTIONMESH_AUDIT_MAX_RECORDS": "lots"}).audit_max_records,
+            0,
+        )
+        self.assertEqual(
+            AppConfig.from_env({"ACTIONMESH_AUDIT_MAX_RECORDS": "-3"}).audit_max_records,
+            0,
+        )
+
     def test_sqlite_url_forms_resolve_to_a_path(self) -> None:
         self.assertEqual(_sqlite_path("sqlite:////var/x.db"), "/var/x.db")
         self.assertEqual(_sqlite_path("sqlite:///relative.db"), "relative.db")
@@ -76,8 +171,13 @@ class TestLanMode(unittest.TestCase):
             AppConfig.from_env({"ACTIONMESH_ENV": "lan"})
         self.assertIn("ACTIONMESH_API_KEY", str(ctx.exception))
 
+    def test_lan_defaults_to_loopback(self) -> None:
+        AppConfig.from_env({"ACTIONMESH_ENV": "lan", "ACTIONMESH_API_KEY": "k" * MIN_API_KEY_CHARS})
+
     def test_lan_with_a_key_is_allowed_without_durable_state(self) -> None:
-        AppConfig.from_env({"ACTIONMESH_ENV": "lan", "ACTIONMESH_API_KEY": "k"})
+        AppConfig.from_env(
+            {"ACTIONMESH_ENV": "lan", "ACTIONMESH_API_KEY": "k" * MIN_API_KEY_CHARS}
+        )
 
 
 class TestProductionHardening(unittest.TestCase):

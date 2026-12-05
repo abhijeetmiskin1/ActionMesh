@@ -146,18 +146,116 @@
     <!-- HOME ------------------------------------------------------------ -->
     <section class="view" data-view="home" hidden>
       <div class="hero">
-        <h1 id="homeGreeting">Good morning. What should we work on?</h1>
-        <p class="hero-sub">Your AI computer workspace.</p>
-        <div class="btn-row">
-          <button class="btn primary" data-goto="voice" type="button">Start Voice Command</button>
-          <button class="btn ghost" data-goto="visual" type="button">Inspect Screen</button>
-          <button class="btn ghost" data-goto="tasks" type="button">Task Center</button>
-          <button class="btn ghost" data-goto="approvals" type="button">Review Approvals</button>
-          <button class="btn ghost" data-goto="providers" type="button">Providers</button>
+        <div class="hero-copy">
+          <div class="eyebrow hero-eyebrow">
+            <span class="orb orb-sm" aria-hidden="true"><span class="orb-core"></span></span>
+            Trusted execution layer
+          </div>
+          <h1 id="homeGreeting">Good morning. What should we work on?</h1>
+          <p class="hero-sub">Your AI computer workspace. Ask in plain words — you approve
+            anything that touches your machine.</p>
+          <div class="btn-row hero-actions">
+            <button class="btn primary hero-cta" data-goto="voice" type="button">
+              <span class="cta-glyph" aria-hidden="true">◎</span>Start Voice Command
+            </button>
+            <button class="btn ghost" data-goto="visual" type="button">Inspect Screen</button>
+            <button class="btn ghost" data-goto="tasks" type="button">Task Center</button>
+            <button class="btn ghost" data-goto="approvals" type="button">Review Approvals</button>
+            <button class="btn ghost" data-goto="providers" type="button">Providers</button>
+          </div>
+        </div>
+
+        <div class="hero-art" aria-hidden="true">
+          <svg class="hero-svg" viewBox="0 0 320 240" role="presentation" focusable="false">
+            <defs>
+              <linearGradient id="heroEdge" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="var(--accent-a)"/>
+                <stop offset="1" stop-color="var(--accent-b)"/>
+              </linearGradient>
+              <radialGradient id="heroHalo" cx="50%" cy="50%" r="50%">
+                <stop offset="0" stop-color="var(--accent-glow)"/>
+                <stop offset="1" stop-color="transparent"/>
+              </radialGradient>
+            </defs>
+            <circle cx="160" cy="120" r="112" fill="url(#heroHalo)"/>
+            <circle class="orbit orbit-a" cx="160" cy="120" r="86"/>
+            <circle class="orbit orbit-b" cx="160" cy="120" r="62"/>
+            <g class="edge-group">
+              <path class="edge" d="M160 120 L92 66"/>
+              <path class="edge" d="M160 120 L228 66"/>
+              <path class="edge" d="M160 120 L92 178"/>
+              <path class="edge" d="M160 120 L228 178"/>
+            </g>
+            <circle class="spark spark-1" cx="160" cy="120" r="3.4"/>
+            <circle class="spark spark-2" cx="160" cy="120" r="3.4"/>
+            <circle class="spark spark-3" cx="160" cy="120" r="3.4"/>
+            <text x="160" y="119" text-anchor="middle" class="svg-label">intent</text>
+            <text x="160" y="133" text-anchor="middle" class="svg-label svg-label-dim">policy → executor</text>
+            <g class="node" transform="translate(92 66)"><circle r="17"/><text y="4">plan</text></g>
+            <g class="node" transform="translate(228 66)"><circle r="17"/><text y="4">approve</text></g>
+            <g class="node" transform="translate(92 178)"><circle r="17"/><text y="4">verify</text></g>
+            <g class="node" transform="translate(228 178)"><circle r="17"/><text y="4">audit</text></g>
+          </svg>
         </div>
       </div>
 
-      <div class="grid four">
+      <div class="pulse-strip" id="homePulse" aria-label="Live system pulse">
+        <div class="pulse-item">
+          <div class="pulse-top">
+            <span class="orb orb-xs" aria-hidden="true"><span class="orb-core"></span></span>
+            <span class="pulse-label">Computers</span>
+          </div>
+          <div class="pulse-read"><span class="pulse-value" id="homeDevices">—</span><span class="pulse-note" id="homeDevicesNote">–</span></div>
+        </div>
+        <div class="pulse-sep" aria-hidden="true"></div>
+        <div class="pulse-item">
+          <div class="pulse-top">
+            <span class="dot" id="homePulseDot"></span>
+            <span class="pulse-label">Engine</span>
+          </div>
+          <div class="pulse-read"><span class="pulse-value" id="homeBackend">—</span><span class="pulse-note" id="homeBackendNote">–</span></div>
+        </div>
+        <div class="pulse-sep" aria-hidden="true"></div>
+        <div class="pulse-item">
+          <div class="pulse-top">
+            <span class="pulse-glyph warn" aria-hidden="true">✓</span>
+            <span class="pulse-label">Approvals</span>
+          </div>
+          <div class="pulse-read"><span class="pulse-value" id="homeApprovals">—</span><span class="pulse-note">waiting on you</span></div>
+        </div>
+        <div class="pulse-sep" aria-hidden="true"></div>
+        <div class="pulse-item">
+          <div class="pulse-top">
+            <span class="pulse-glyph" aria-hidden="true">↻</span>
+            <span class="pulse-label">Automations</span>
+          </div>
+          <div class="pulse-read"><span class="pulse-value" id="homeAudit">—</span><span class="pulse-note" id="homeAuditNote">–</span></div>
+        </div>
+      </div>
+
+      <div class="flow-card">
+        <div class="flow-head">
+          <h2 class="flow-title">How an action travels</h2>
+          <span class="flow-badge">every step audited</span>
+        </div>
+        <div class="flow" aria-label="Execution pipeline">
+          <div class="flow-step" data-step="intent"><span class="flow-dot"></span><span class="flow-name">Intent</span><span class="flow-tip">model proposes</span></div>
+          <div class="flow-link" aria-hidden="true"></div>
+          <div class="flow-step" data-step="plan"><span class="flow-dot"></span><span class="flow-name">Plan</span><span class="flow-tip">typed &amp; validated</span></div>
+          <div class="flow-link" aria-hidden="true"></div>
+          <div class="flow-step" data-step="policy"><span class="flow-dot"></span><span class="flow-name">Policy</span><span class="flow-tip">decides allow</span></div>
+          <div class="flow-link" aria-hidden="true"></div>
+          <div class="flow-step" data-step="approve"><span class="flow-dot"></span><span class="flow-name">You approve</span><span class="flow-tip">when risk asks</span></div>
+          <div class="flow-link" aria-hidden="true"></div>
+          <div class="flow-step" data-step="execute"><span class="flow-dot"></span><span class="flow-name">Execute</span><span class="flow-tip">one effect</span></div>
+          <div class="flow-link" aria-hidden="true"></div>
+          <div class="flow-step" data-step="verify"><span class="flow-dot"></span><span class="flow-name">Verify</span><span class="flow-tip">world re-read</span></div>
+          <div class="flow-link" aria-hidden="true"></div>
+          <div class="flow-step" data-step="audit"><span class="flow-dot"></span><span class="flow-name">Audit</span><span class="flow-tip">chain sealed</span></div>
+        </div>
+      </div>
+
+      <div class="grid four stat-grid">
         <article class="card stat">
           <div class="stat-label">Connected computers</div>
           <div class="stat-value" id="homeDevices">—</div>
