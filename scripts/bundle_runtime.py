@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -226,6 +227,27 @@ def locked_runtime_requirements() -> list[str] | None:
     return [f"{name}=={packages[name]['version']}" for name in sorted(closure)] or None
 
 
+def _installed_versions(python: Path) -> dict[str, str]:
+    """The versions of the runtime's critical packages, or empty if unusable."""
+    probe = subprocess.run(
+        [
+            str(python), "-c",
+            "import json, fastapi, uvicorn, pydantic, starlette; "
+            "print(json.dumps({'fastapi': fastapi.__version__, "
+            "'uvicorn': uvicorn.__version__, 'pydantic': pydantic.__version__, "
+            "'starlette': starlette.__version__}))",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        return {}
+    try:
+        return json.loads(probe.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {}
+
+
 def pip_install(python: Path, requirements: list[str]) -> None:
     """Install the runtime dependencies into the bundled interpreter itself.
 
@@ -235,24 +257,37 @@ def pip_install(python: Path, requirements: list[str]) -> None:
     measured: the release accepted on one build carried ``fastapi 0.162.2``,
     while a fresh resolve of the same ``>=0.115`` range produced ``0.165.2``.
 
+    A staged interpreter that merely *has* the packages is not proof it has the
+    locked ones -- a previous build's venv survived and shipped 0.162.2 into a
+    candidate whose runtime.json claimed 0.165.2. So the check is version
+    equality, not import success; a mismatch reinstalls.
+
     A bundled interpreter has no compiler, so a source distribution that pip
     would otherwise build would fail late and confusingly. ``--only-binary``
     makes that a clear "no wheel" error instead.
     """
-    probe = subprocess.run(
-        [str(python), "-c", "import fastapi, uvicorn; print(fastapi.__version__)"],
-        capture_output=True,
-        text=True,
-    )
-    if probe.returncode == 0:
-        print(f"dependencies already present (fastapi {probe.stdout.strip()})")
-        return
     locked = locked_runtime_requirements()
+    expected = {
+        entry.split("==")[0]: entry.split("==")[1] for entry in (locked or [])
+    }
+    installed = _installed_versions(python)
+    if expected and installed:
+        if all(installed.get(name) == version for name, version in expected.items()
+               if name in installed):
+            print(f"locked dependencies already present (fastapi {installed['fastapi']})")
+            return
+        print(
+            f"replacing stale runtime dependencies "
+            f"(fastapi {installed.get('fastapi')} -> {expected.get('fastapi')})"
+        )
+    elif installed:
+        print(f"dependencies already present (fastapi {installed.get('fastapi')})")
+        return
     if locked:
         print(f"installing {len(locked)} runtime packages from uv.lock")
         command = [
             str(python), "-m", "pip", "install", "--no-warn-script-location",
-            "--only-binary", ":all:", *locked,
+            "--only-binary", ":all:", "--upgrade", *locked,
         ]
     else:
         print("installing runtime dependencies from version ranges (no uv.lock)")
@@ -260,6 +295,15 @@ def pip_install(python: Path, requirements: list[str]) -> None:
     result = subprocess.run(command)
     if result.returncode != 0:
         raise SystemExit("pip install failed; the bundled runtime is not usable")
+    after = _installed_versions(python)
+    if expected:
+        wrong = {
+            name: (after.get(name), version)
+            for name, version in expected.items()
+            if after.get(name) != version
+        }
+        if wrong:
+            raise SystemExit(f"locked runtime versions were not installed: {wrong}")
 
 
 def copy_app() -> None:
