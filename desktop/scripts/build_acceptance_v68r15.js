@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -55,6 +56,19 @@ function main() {
   };
   fs.writeFileSync(path.join(outputRoot, 'BUILD-MANIFEST-arm64.json'), `${JSON.stringify(releaseManifest, null, 2)}\n`);
   if (strict.status !== 0) throw new Error(`bundle signature verification failed: ${strict.output}`);
+
+  // Package the exact app the gate just verified, through the wrapper that
+  // regenerates the signature from present files. electron-builder's own DMG
+  // copy lost Contents/_CodeSignature/CodeResources in r14.
+  const dmgName = `ActionMesh-${packageInfo.version}-arm64.dmg`;
+  const dmgPath = path.join(outputRoot, dmgName);
+  run(process.execPath, [path.join(__dirname, 'package_dmg.js'), '--app', appPath, '--out', dmgPath], desktopRoot);
+  const dmgSha256 = crypto.createHash('sha256').update(fs.readFileSync(dmgPath)).digest('hex');
+  const dmgBytes = fs.statSync(dmgPath).size;
+  const dmgManifest = { name: dmgName, path: path.relative(desktopRoot, dmgPath), bytes: dmgBytes, sha256: dmgSha256, format: 'UDZO', arch: 'arm64' };
+  fs.writeFileSync(path.join(outputRoot, 'DMG-MANIFEST-arm64.json'), `${JSON.stringify(dmgManifest, null, 2)}\n`);
+  process.stdout.write(`Verified image: ${dmgPath}\n`);
+  process.stdout.write(`sha256 ${dmgSha256}  ${dmgBytes} bytes\n`);
   process.stdout.write(`Verified package: ${appPath}\n`);
 }
 
