@@ -149,6 +149,12 @@ async function startBridge(options) {
   const providers = source.providers;
   const getStatus = typeof source.getStatus === 'function' ? source.getStatus : null;
   const noteTestResult = typeof source.noteTestResult === 'function' ? source.noteTestResult : null;
+  // Awaited before the key is read. Decryption is deliberately off the startup path
+  // (see main.js), so the first request after launch may arrive while it is still
+  // settling; reading the key before it lands would send an unauthenticated call and
+  // report a configured lane as broken. Only a key that is actually stored is waited
+  // for, and a request with no stored key is never delayed by the keychain at all.
+  const ensureSecrets = typeof source.ensureSecrets === 'function' ? source.ensureSecrets : null;
 
   if (!socketPath) throw new Error('The provider bridge needs a socket path.');
   if (!token) throw new Error('The provider bridge needs a token.');
@@ -499,6 +505,16 @@ async function startBridge(options) {
     if (typeof request.system !== 'string' || typeof request.user !== 'string') {
       counters.malformed += 1;
       return { ok: false, state: 'malformed', detail: BAD_PROMPT_DETAIL };
+    }
+
+    // Decryption settles off the startup path, so wait for it before the lane is read.
+    // Only a launch that has a stored key is delayed, and only until that read lands;
+    // a bridge with no stored secret (the acceptance profile, a fresh install) is not
+    // delayed at all — `hasStoredSecret` is true only for ciphertext on disk.
+    if (ensureSecrets) {
+      if (typeof settings.hasStoredSecret !== 'function' || settings.hasStoredSecret()) {
+        try { await ensureSecrets('provider request'); } catch { /* fail closed below */ }
+      }
     }
 
     // Live reads, every request. A cached config would keep serving the previous

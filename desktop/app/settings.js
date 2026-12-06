@@ -99,21 +99,62 @@ const DEFAULTS = {
 };
 
 class SettingsStore {
-  constructor({ userDataDir, safeStorage }) {
+  constructor({ userDataDir, safeStorage, decryptSecrets = true }) {
     this.file = path.join(userDataDir, 'settings.json');
     this.safeStorage = safeStorage;
     this.values = { ...DEFAULTS };
     this.secrets = {}; // in-memory copy, decrypted
-    this.secretStatus = {}; // key -> 'stored' | 'unavailable' | 'unreadable'
+    this.secretStatus = {}; // key -> 'stored' | 'unavailable' | 'unreadable' | 'deferred' | 'cleared'
+    this.sealedSecrets = {}; // on-disk ciphertext, decrypted by loadSecrets()
+    this.pendingSecrets = {}; // typed before the keychain answer was known; memory only
+    this.secretsLoaded = false;
+    this.encryptionKnown = undefined; // undefined while the async warm-up is pending
+    this.encryptionPending = null;
     this.load();
+    // Decryption is the Keychain read that can block on a macOS authorization prompt,
+    // and a blocked Keychain thread is never joined during teardown. Ordinary launches
+    // ask for it here, deliberately off the startup path (main.js warms the answer
+    // first). `decryptSecrets: false` skips even that; the packaged acceptance uses it
+    // because those Keychain calls need an authorization this harness must not fake.
+    if (decryptSecrets) void this.loadSecrets();
   }
 
   encryptionAvailable() {
-    try {
-      return Boolean(this.safeStorage && this.safeStorage.isEncryptionAvailable());
-    } catch {
-      return false;
-    }
+    // Cache only. The synchronous `safeStorage.isEncryptionAvailable()` is a Keychain
+    // query that blocks on a macOS authorization prompt, and the renderer asks for
+    // provider status during boot; running it here froze the whole shell. Until the
+    // one async warm-up answers, the honest answer is "not available", which fails
+    // closed and lets the UI paint.
+    return this.encryptionKnown === true;
+  }
+
+  /**
+   * Warm the keychain answer without blocking the main thread.
+   *
+   * On a fresh macOS security session the first Keychain query can show an
+   * authorization prompt and stay blocked until it is answered. That prompt also
+   * parks a Security framework thread, and Chromium's teardown joins its worker
+   * threads — which is why an app that touched the Keychain could answer `app.exit()`
+   * and still never terminate. One asynchronous query at startup keeps the answer a
+   * cache hit; callers that need more than the cache use `loadSecrets()` after this
+   * settles.
+   */
+  async warmEncryptionStatus() {
+    if (this.encryptionKnown !== undefined) return this.encryptionKnown;
+    if (this.encryptionPending) return this.encryptionPending;
+    this.encryptionPending = (async () => {
+      try {
+        const available = this.safeStorage && this.safeStorage.isAsyncEncryptionAvailable
+          ? await this.safeStorage.isAsyncEncryptionAvailable()
+          : this.safeStorage.isEncryptionAvailable();
+        this.encryptionKnown = Boolean(available);
+      } catch {
+        this.encryptionKnown = false;
+      }
+      this.encryptionPending = null;
+      return this.encryptionKnown;
+    })();
+    return this.encryptionPending;
   }
 
   load() {
@@ -127,6 +168,28 @@ class SettingsStore {
       if (key in raw) this.values[key] = raw[key];
     }
     const sealed = raw.secrets && typeof raw.secrets === 'object' ? raw.secrets : {};
+    this.sealedSecrets = sealed;
+    for (const key of SECRET_KEYS) {
+      if (key in sealed) this.secretStatus[key] = 'unreadable';
+    }
+  }
+
+  /**
+   * Decrypt the stored secrets, once, after the Keychain has been warmed.
+   *
+   * `secret()` is synchronous for every caller, so the plaintext has to be in
+   * memory before it is asked for — but decrypting inside the constructor is what
+   * froze launch: the first Keychain touch can block on a macOS authorization
+   * prompt. `main.js` awaits this off the startup path and re-publishes identity
+   * when it settles, so a prompt that is slow or refused only makes secrets
+   * unavailable for that launch instead of preventing the app from starting.
+   */
+  async loadSecrets() {
+    await this.warmEncryptionStatus();
+    await this.resolvePendingSecrets();
+    if (this.secretsLoaded) return;
+    this.secretsLoaded = true;
+    const sealed = this.sealedSecrets || {};
     for (const key of SECRET_KEYS) {
       if (!(key in sealed)) continue;
       try {
@@ -138,8 +201,12 @@ class SettingsStore {
       }
     }
   }
-
   save() {
+    this.writeFile();
+  }
+
+  /** Write the file. Only plaintext already in memory is encrypted here. */
+  writeFile() {
     const sealed = {};
     for (const key of SECRET_KEYS) {
       if (!this.secrets[key]) continue;
@@ -165,8 +232,22 @@ class SettingsStore {
   }
 
   /**
+   * Whether any launch has ciphertext on disk, i.e. whether the keychain read is
+   * worth waiting for. A profile with no stored credential (a fresh install, the
+   * acceptance profile) answers false and is never delayed by the keychain.
+   */
+  hasStoredSecret() {
+    return Object.keys(this.sealedSecrets || {}).length > 0
+      || Object.keys(this.pendingSecrets).length > 0;
+  }
+
+  /**
    * Save a preference or a secret. Returns the settings the renderer may see —
-   * which is every preference plus, per secret, whether one is held.
+   * every preference plus, per secret, whether one is held.
+   *
+   * A secret with no keychain answer yet is parked in `pendingSecrets` and resolved
+   * by `resolvePendingSecrets()` once the warm-up settles; callers that show the user
+   * an answer first (`purpose:configure`) await that warm-up themselves.
    */
   update(patch) {
     if (!patch || typeof patch !== 'object') return this.public();
@@ -176,8 +257,12 @@ class SettingsStore {
       } else if (SECRET_KEYS.includes(key)) {
         if (value === '' || value === null) {
           delete this.secrets[key];
+          delete this.pendingSecrets[key];
           this.secretStatus[key] = 'cleared';
-        } else if (this.encryptionAvailable()) {
+        } else if (this.encryptionKnown === undefined) {
+          this.pendingSecrets[key] = String(value);
+          this.secretStatus[key] = 'deferred';
+        } else if (this.encryptionKnown) {
           this.secrets[key] = String(value);
           this.secretStatus[key] = 'stored';
         } else {
@@ -186,6 +271,32 @@ class SettingsStore {
         }
       }
     }
+    this.save();
+    return this.public();
+  }
+
+  /**
+   * Persist deferred secrets once the keychain answer is known.
+   *
+   * The warm-up can fail (a declined or unreachable prompt). Then the honest answer
+   * is refusal: the secret is dropped from memory and the status stays unavailable,
+   * exactly as if the save had happened after a known refusal. Nothing is written in
+   * plain text, and the ciphertext already on disk is untouched.
+   */
+  async resolvePendingSecrets() {
+    if (!Object.keys(this.pendingSecrets).length) return this.public();
+    await this.warmEncryptionStatus();
+    if (this.encryptionKnown) {
+      for (const [key, value] of Object.entries(this.pendingSecrets)) {
+        this.secrets[key] = value;
+        this.secretStatus[key] = 'stored';
+      }
+    } else {
+      // The warm-up was refused or failed. Refusal is the honest answer, and the
+      // deferred value is dropped from memory; it was never written in the clear.
+      for (const key of Object.keys(this.pendingSecrets)) this.secretStatus[key] = 'unavailable';
+    }
+    this.pendingSecrets = {};
     this.save();
     return this.public();
   }

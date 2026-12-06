@@ -983,7 +983,7 @@ function registerIpc() {
 
   ipcMain.handle('provider:status', () => providerStatus());
 
-  ipcMain.handle('provider:configure', (_event, patch) => {
+  ipcMain.handle('provider:configure', async (_event, patch) => {
     if (!patch || typeof patch !== 'object') return { ok: false, error: 'no configuration' };
     const spec = providers.specFor(String(patch.provider || ''));
     if (!spec) return { ok: false, error: 'unknown provider' };
@@ -1001,6 +1001,9 @@ function registerIpc() {
     // An empty box means "leave the stored key alone"; removal is its own call.
     const key = typeof patch.apiKey === 'string' ? patch.apiKey.trim() : '';
     if (key) {
+      // The warm-up, not a lazy synchronous Keychain query: that query is what froze
+      // launch when the renderer asked for status during boot.
+      await settings.warmEncryptionStatus();
       if (!settings.encryptionAvailable()) {
         return { ok: false, error: 'The OS keyring is unavailable, so the key was not stored. Nothing was written in plain text.' };
       }
@@ -1096,7 +1099,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('purpose:configure', (_event, payload) => {
+  ipcMain.handle('purpose:configure', async (_event, payload) => {
     if (!payload || typeof payload !== 'object') return { ok: false, error: 'no configuration' };
     const p = validPurpose(payload.purpose);
     if (!p) return { ok: false, error: 'unknown purpose' };
@@ -1131,6 +1134,7 @@ function registerIpc() {
     // key is written only when the keyring can encrypt it — never as plain text.
     const key = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
     if (key) {
+      await settings.warmEncryptionStatus();
       if (!settings.encryptionAvailable()) {
         return { ok: false, error: 'The OS keyring is unavailable, so the key was not stored. Nothing was written in plain text.' };
       }
@@ -1527,7 +1531,23 @@ app.whenReady().then(async () => {
   settings = new SettingsStore({
     userDataDir: app.getPath('userData'),
     safeStorage,
+    // The Keychain calls behind both decryption and the availability probe can block
+    // on a macOS authorization prompt, and the harness's isolated profile must not
+    // depend on (or fake) that authorization. The surface under test is the pipeline,
+    // not credential storage; this flag never weakens it.
+    decryptSecrets: !acceptanceSessionId,
   });
+  // Keychain work is deliberately off the startup path. The first touch can block
+  // on a macOS authorization prompt, and doing it here — during window construction —
+  // froze the whole shell: no runtime identity was ever published and no backend was
+  // started. Warming first, then decrypting, lets a slow or refused prompt cost only
+  // the stored secrets for that launch. Identity is re-published once they settle so
+  // a reader is not left with the pre-decryption view.
+  void settings.warmEncryptionStatus()
+    .then(() => settings.resolvePendingSecrets())
+    .then(() => settings.loadSecrets())
+    .then(() => { if (acceptanceSessionId) persistRuntimeIdentity(); })
+    .catch(() => {});
   // C41: the bridge comes up *before* the backend, because the backend's environment is
   // built once at spawn and the socket it dials must already be under way. A failure to
   // listen is not fatal: the app runs, VoiceOS reports why it is on the deterministic
@@ -1541,6 +1561,7 @@ app.whenReady().then(async () => {
       settings,
       providers,
       getStatus: providerStatus,
+      ensureSecrets: () => settings.loadSecrets(),
       noteTestResult(state, { purpose, provider, model, baseUrl }) {
         const lane = purpose === 'legacy' ? 'chat' : purpose;
         lastPurposeTests.set(lane, { provider, model, baseUrl, state, at: new Date().toISOString() });
@@ -1630,14 +1651,41 @@ app.on('window-all-closed', () => {
 });
 
 let quitting = false;
+let shutdownFinished = false;
 app.on('before-quit', async (event) => {
-  if (quitting) return;
+  // A second quit request (a repeated SIGTERM, a dock "Quit") during cleanup means
+  // the graceful path is not making progress. Honour it rather than ignoring the
+  // signal: an app that will not exit on request is not a safety property, and the
+  // backend has already been asked to stop by the time this can arrive.
+  if (quitting) {
+    if (shutdownFinished) return;
+    app.exit(0);
+    return;
+  }
   event.preventDefault();
   quitting = true;
   stopStream();
+  // The harness (and a user) expects a bounded shutdown. Every step below is best
+  // effort; if any await wedges, the app must still exit rather than leave a second
+  // copy blocked on its single-instance lock.
+  //
+  // The last step is a self-SIGKILL, and it is not belt-and-braces: the synchronous
+  // Keychain warm-up parks a Security framework thread inside a macOS authorization
+  // prompt, and Chromium's teardown joins its worker threads. `app.exit(0)` and even
+  // `process.exit(0)` return while such a thread is blocked — the main thread idles
+  // forever — so an app that ever touched the Keychain could not be stopped with
+  // SIGTERM. SIGKILL is the only signal that cannot be ignored or deferred.
+  const hardExitTimer = setTimeout(() => {
+    try { app.exit(0); } catch { /* already exiting */ }
+    try { process.exit(0); } catch { /* already exiting */ }
+    try { process.kill(process.pid, 'SIGKILL'); } catch { /* already exiting */ }
+  }, 10_000);
   try {
     await backend.stop();
-  } finally {
+  } catch {
+    /* a wedged child must not hold the app open */
+  }
+  try {
     // The bridge holds a listening socket in the profile directory; leaving it behind
     // would make the next launch have to clean up after this one.
     if (providerBridge) {
@@ -1657,7 +1705,19 @@ app.on('before-quit', async (event) => {
       browserBridge = null;
     }
     globalShortcut.unregisterAll();
-    app.quit();
+  } finally {
+    clearTimeout(hardExitTimer);
+    shutdownFinished = true;
+    // `app.quit()` runs Electron's own teardown, which can wait on pending async
+    // IPC indefinitely. Every owned resource has already been closed above, so a
+    // direct exit is both safe and the only thing that reliably honours SIGTERM.
+    app.exit(0);
+    process.exit(0);
+    // Both exits above are cooperative and can return while a joined worker thread
+    // (a pinned Keychain query) stays blocked. Nothing is left to flush: the audit
+    // lives in the backend's own process, and that child was stopped above. The
+    // timer is the bound; this line makes the common case immediate.
+    try { process.kill(process.pid, 'SIGKILL'); } catch { /* already exiting */ }
   }
 });
 
