@@ -25,6 +25,24 @@ required to resume.
 - **Defects repaired in this closure:** stale-runtime reuse in the bundler; closure verification
   by PEP-503 name; invalid DMG signature (lost `_CodeSignature`); acceptance bundle identity.
 
+### Post-acceptance hardening (HEAD `5f7597b`, 2026-12-06)
+
+- `desktop/scripts/package_dmg.js` (3 tests) is now the canonical image gate; the r15 builder
+  calls it and writes `DMG-MANIFEST-arm64.json`, preserving (not overwriting) a prior image.
+- `_installed_versions()` now PEP-503 normalizes both sides — the underscore/dash mismatch could
+  fail every correct build; the closure parser refuses duplicate names with differing versions.
+- Rebuilt image: `desktop/release/actionmesh-v6-8-r15/ActionMesh-6.8.0-arm64.dmg`, SHA-256
+  `dec2f4ea…`, 169,209,124 bytes, 162-file manifest, mounted app strict-verifies. The accepted
+  canonical image above is untouched and remains the rollback.
+- **Blocked on an owner action:** a packaged launch of the rebuilt image stalls before `/ready`
+  because the shell's synchronous keychain read waits on a macOS **SecurityAgent** authorization
+  prompt (open since 2026-12-06 04:45; main thread sampled in `SecItemCopyMatching`). The bundled
+  backend itself answers `/ready` 200 with the correct profile identity. Clear the prompt, then
+  re-run `node scripts/packaged-acceptance.js --app <mounted app> --profile <fresh temp dir>`.
+- Suites at `5f7597b`: backend 2,839 passed / 19 skipped / 1,034 subtests (one isolated
+  port-race failure seen once in `test_agent_provider`, clean on isolation and rerun);
+  security 226; desktop 293; ruff and mypy clean; Docker installs the locked 14 pins.
+
 ## Current release candidate (2026-12-04)
 
 - **Source:** HEAD `591157ca5947`. Product fixes
