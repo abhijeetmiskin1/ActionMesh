@@ -34,14 +34,20 @@ required to resume.
 - Rebuilt image: `desktop/release/actionmesh-v6-8-r15/ActionMesh-6.8.0-arm64.dmg`, SHA-256
   `dec2f4ea…`, 169,209,124 bytes, 162-file manifest, mounted app strict-verifies. The accepted
   canonical image above is untouched and remains the rollback.
-- **Blocked on an owner action:** a packaged launch of the rebuilt image stalls before `/ready`
-  because the shell's synchronous keychain read waits on a macOS **SecurityAgent** authorization
-  prompt (open since 2026-12-06 04:45; main thread sampled in `SecItemCopyMatching`). The bundled
-  backend itself answers `/ready` 200 with the correct profile identity. Clear the prompt, then
-  re-run `node scripts/packaged-acceptance.js --app <mounted app> --profile <fresh temp dir>`.
-- Suites at `5f7597b`: backend 2,839 passed / 19 skipped / 1,034 subtests (one isolated
-  port-race failure seen once in `test_agent_provider`, clean on isolation and rerun);
-  security 226; desktop 293; ruff and mypy clean; Docker installs the locked 14 pins.
+- **Keychain launch blocker — resolved at `4677006`.** The rebuilt image had stalled before `/ready`
+  (synchronous `SecItemCopyMatching` on the launch path waiting on a SecurityAgent prompt) and would
+  not terminate after SIGTERM (the same blocked thread is joined by Chromium teardown). Repaired:
+  availability is cache-only/fail-closed behind one async warm-up; secrets typed before the answer
+  are held in memory, committed or refused, never written in the clear; the acceptance profile makes
+  no Keychain call (`decryptSecrets: false`); `before-quit` is bounded and self-SIGKILLs if a joined
+  thread blocks cooperative exits. Control run: same app without Keychain calls exits in 1 s.
+- **Final r15 image (current):** `desktop/release/actionmesh-v6-8-r15/ActionMesh-6.8.0-arm64.dmg`,
+  SHA-256 `8d622297…`, 169,214,151 bytes, manifest source revision `4677006`. Mounted app strict
+  verifies; **packaged acceptance 26/26** from the mounted DMG with a fresh profile, including all
+  three shutdown checks. Prior rebuilds preserved under timestamped `release/actionmesh-v6-8-r15.*`.
+- Suites at `4677006`: backend **2,839 passed / 19 skipped / 1,034 subtests**; security **226
+  passed**; desktop **298/298** (settings 9); ruff and mypy clean; Docker installs the locked 14
+  pins (measured at `5f7597b`, unchanged by this commit — no packaging code changed).
 
 ## Current release candidate (2026-12-04)
 

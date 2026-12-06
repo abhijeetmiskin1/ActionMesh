@@ -2,6 +2,12 @@
 
 *Produced 2026-12-06 from committed HEAD. Light/dark desktop shell, bundled Python backend, ad-hoc signature (unsigned by design — Developer ID is owner-only).*
 
+> **Current candidate (supersedes the artifact table below).** Built from committed HEAD `4677006`
+> after the Keychain launch/shutdown repair: `desktop/release/actionmesh-v6-8-r15/ActionMesh-6.8.0-arm64.dmg`,
+> SHA-256 `8d6222972f6b019dbff993f7d2b3be26c6db724ae58cc5167c0e8f49c944488b`, 169,214,151 bytes,
+> packaged acceptance **26/26**. The table below records the earlier accepted build at the canonical
+> path `desktop/release/ActionMesh-6.8.0-arm64.dmg`, which remains the rollback and is unchanged.
+
 ## Artifact
 
 | Field | Value |
@@ -97,17 +103,64 @@ The previously accepted image at the canonical path is untouched and remains the
 this rebuild. The `release/actionmesh-v6-8-r15-beta` copy of the earlier output was kept aside, not
 deleted.
 
-### Launch status of the rebuilt image (owner action required)
+### Keychain launch blocker — root cause found and repaired
 
-The rebuilt image mounts and its app strict-verifies, but a packaged launch on this machine now
-blocks before `/ready`: the shell's synchronous keychain read (`safeStorage.decryptString` →
-`SecItemCopyMatching`) is waiting on a **macOS SecurityAgent authorization prompt** that has been
-open since 2026-12-06 04:45 (pid 77047, parented to launchd). A process sample confirms the main
-thread blocked in `mach_msg` under `SecItemCopyMatching`; the bundled backend itself starts and
-answers `/ready` 200 with the correct profile identity when asked directly. Approving or
-dismissing that prompt is an owner action (a macOS permission decision); it is not bypassed here.
-Once it is cleared, re-run `node scripts/packaged-acceptance.js --app <mounted app> --profile
-<fresh temp dir>`.
+The rebuilt image launched but stalled before `/ready`, and after SIGTERM it ran its whole cleanup
+(`app.exit(0)`, `process.exit(0)`) and still never terminated. Both symptoms were one cause, found
+by control experiment and a process sample:
+
+- The shell touched the macOS Keychain synchronously during boot. `safeStorage.isEncryptionAvailable()`
+  is a blocking `SecItemCopyMatching`; `SettingsStore.load()` also called `decryptString` in the
+  constructor. On a security session with an unanswered authorization prompt, both wait indefinitely,
+  so no runtime identity was published and the shell froze.
+- The same prompt parks a Security framework worker thread. Chromium's teardown **joins its worker
+  threads**, so cooperative exits return while the process stays alive. This is why the fix has to
+  avoid the Keychain on the launch path *and* bound shutdown.
+
+Evidence: a process sample showed one thread parked in `SecItemCopyMatching_osx` while the main
+thread idled in `ElectronMain`/`mach_msg_msg2_trap`. In a control run with the Keychain calls removed,
+the identical instrumented app exited **1 s** after SIGTERM; with them it hung until SIGKILL. Three diagnostic copies with Keychain calls were still alive on this
+machine hours later as direct evidence; they were stopped with SIGKILL (their evidence directories
+are kept).
+
+Repair (`4677006`):
+
+- `settings.encryptionAvailable()` is cache-only and fails closed; one async warm-up answers it.
+  Secrets typed before the answer stay in memory and are committed (or refused) when it settles —
+  never written in the clear. `loadSecrets()` is opt-out (`decryptSecrets: false`) so the isolated
+  acceptance profile makes no Keychain call at all.
+- `provider_bridge` awaits that one-time read before resolving a lane that has a stored key, so a
+  configured provider is never reported broken while decryption is settling.
+- `main.js` `before-quit` bounds cleanup and, if cooperative exits return with a thread still joined,
+  self-SIGKILLs after 10 s. Nothing is left to flush: the audit lives in the backend's own process,
+  which is stopped first.
+
+The acceptance profile no longer depends on a macOS authorization owner action. Ordinary launches
+still ask for Keychain access when they need it, and are bounded if the prompt is never answered.
+
+### Final rebuilt image (this section supersedes the one above)
+
+Rebuilt from committed HEAD `4677006` through the canonical builder after the repair:
+
+| Field | Value |
+|---|---|
+| Image | `desktop/release/actionmesh-v6-8-r15/ActionMesh-6.8.0-arm64.dmg` |
+| SHA-256 | `8d6222972f6b019dbff993f7d2b3be26c6db724ae58cc5167c0e8f49c944488b` |
+| Bytes | 169,214,151 |
+| Source revision (in manifest) | `4677006e2c76a7c0168c98ec20bdb86efde0dc6d` |
+| Build manifest | `desktop/release/actionmesh-v6-8-r15/BUILD-MANIFEST-arm64.json` |
+| Image manifest | `desktop/release/actionmesh-v6-8-r15/DMG-MANIFEST-arm64.json` |
+| Mounted app | `codesign --verify --deep --strict` **passes** |
+| Runtime | exactly the 14 locked pins (verified in the staged interpreter) |
+
+**Packaged acceptance: 26/26 against the mounted DMG with a fresh isolated profile**, including
+the typed VoiceOS turn proposing without running, the HIGH-risk creation parking for approval,
+one OS-observed effect, `observed_state` verification, a green 17-record audit chain, survival
+across a backend restart, and all three shutdown checks (owned backend exited with the app, debug
+port clear, backend port released).
+
+Prior candidate outputs are preserved under timestamped `release/actionmesh-v6-8-r15.*` names; the
+previously accepted canonical image is untouched and remains the rollback for this rebuild.
 
 Additional hardening in this pass, independent of the launch blocker:
 
