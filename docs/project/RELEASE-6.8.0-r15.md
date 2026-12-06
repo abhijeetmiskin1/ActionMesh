@@ -48,10 +48,14 @@ Verified inside the packaged app, not only the lock.
 
 - backend **2837 passed** / 19 skipped / 1034 subtests
 - security **226 passed**
-- desktop **290 passed**
+- desktop **293 passed** (290 at first acceptance + 3 DMG-gate tests)
 - `ruff` clean; `mypy` clean (150 files)
 - Docker image built from the lock and exercised: keyless exits 1 with the config error;
-  keyed serves `/health` 200, `/devices` 401 without the key and 200 with it
+  keyed serves `/health` 200 and `/ready` 401 unkeyed / 200 keyed on the container's own port
+  8080; installed versions read back as fastapi 0.165.2, uvicorn 0.55.0, pydantic 2.14.4,
+  starlette 1.10.0
+- runtime closure reproduced from the committed lock: 14 pins
+  (`scripts/bundle_runtime.locked_runtime_requirements()`)
 
 ## Defects found and repaired during this closure
 
@@ -66,6 +70,54 @@ Verified inside the packaged app, not only the lock.
    the r15 builder calls it and records the image hash in `DMG-MANIFEST-arm64.json`.
 4. **Acceptance identity** — the harness requires `com.actionmesh.voiceos`; the r14 bundle used a
    suffix. r15 carries the production identity.
+5. **Runtime version probe (post-acceptance hardening)** — `_installed_versions()` keyed names by
+   `lower()` while the expected pins were PEP-503 normalized, so `pydantic_core` and
+   `typing_extensions` could never match `pydantic-core`/`typing-extensions`; repeated here
+   against the bundled interpreter (it reports the underscore names) and fixed with `_normalize()`
+   applied on both sides. The closure parser also now refuses a duplicate package name carrying a
+   different version instead of silently keeping the last. Regression tests:
+   `tests/unit/test_release.py::TestRuntimeDependenciesAreLocked`.
+
+## Post-acceptance rebuild (candidate produced by the repaired build path)
+
+After defects 3 and 5 were repaired, the candidate was rebuilt from committed HEAD through
+`desktop/scripts/build_acceptance_v68r15.js`, which now also writes the DMG:
+
+| Field | Value |
+|---|---|
+| Image | `desktop/release/actionmesh-v6-8-r15/ActionMesh-6.8.0-arm64.dmg` |
+| SHA-256 | `dec2f4ea33893bf645fb97a771780adaa7f6b02f78743b718750cd158dc7668e` |
+| Bytes | 169,209,124 |
+| Build manifest | `desktop/release/actionmesh-v6-8-r15/BUILD-MANIFEST-arm64.json` (162 files) |
+| Image manifest | `desktop/release/actionmesh-v6-8-r15/DMG-MANIFEST-arm64.json` |
+| Mounted app | `codesign --verify --deep --strict` **passes** (the r14 failure did not recur) |
+| Runtime | exactly the 14 locked pins (verified in the staged interpreter) |
+
+The previously accepted image at the canonical path is untouched and remains the rollback for
+this rebuild. The `release/actionmesh-v6-8-r15-beta` copy of the earlier output was kept aside, not
+deleted.
+
+### Launch status of the rebuilt image (owner action required)
+
+The rebuilt image mounts and its app strict-verifies, but a packaged launch on this machine now
+blocks before `/ready`: the shell's synchronous keychain read (`safeStorage.decryptString` →
+`SecItemCopyMatching`) is waiting on a **macOS SecurityAgent authorization prompt** that has been
+open since 2026-12-06 04:45 (pid 77047, parented to launchd). A process sample confirms the main
+thread blocked in `mach_msg` under `SecItemCopyMatching`; the bundled backend itself starts and
+answers `/ready` 200 with the correct profile identity when asked directly. Approving or
+dismissing that prompt is an owner action (a macOS permission decision); it is not bypassed here.
+Once it is cleared, re-run `node scripts/packaged-acceptance.js --app <mounted app> --profile
+<fresh temp dir>`.
+
+Additional hardening in this pass, independent of the launch blocker:
+
+- `desktop/scripts/package_dmg.js` + `scripts/package_dmg.test.js` (3 tests) — the image gate.
+- `desktop/scripts/build_acceptance_v68r15.js` — packages its own DMG, preserves a prior image
+  under a timestamped name instead of overwriting or aborting.
+- Hand review of `binds_publicly`, audit `verify`/`prune`/`seal`, and the backend claim protocol
+  found no defect: link/seq/content checks are per-record; a deleted middle record fails the
+  strict contiguity check; stale claims recover via an `EPERM`-aware liveness test and `wx`
+  claim creation.
 
 ## Owner-only actions (unchanged)
 
